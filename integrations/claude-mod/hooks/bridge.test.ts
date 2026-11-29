@@ -46,6 +46,17 @@ function fake(on: On, opts: Opts = {}) {
   mock.env(on, o.env ?? {})
   on('fs.exists', (_, e) => ({ value: norm(e.path) in files }))
   on('fs.read', (_, e) => ({ value: files[norm(e.path)] ?? '' }))
+  // Lists only the fake files under the directory, so no real folder is read. `listed` records the directories asked for.
+  const listed: string[] = []
+  on('fs.list', (_, e) => {
+    const dir = norm(e.path)
+    listed.push(dir)
+    const prefix = `${dir}/`
+    const value = Object.keys(files)
+      .filter(p => p.startsWith(prefix) && !p.slice(prefix.length).includes('/'))
+      .map(p => ({ name: p.slice(prefix.length), kind: 'file' as const, size: 0, mtimeMs: 0, isLink: false }))
+    return { value }
+  })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.id', () => ({ value: ME }))
   on('ui.log', (_, e) => {
@@ -98,25 +109,26 @@ function fake(on: On, opts: Opts = {}) {
     return reply(404, 'not found')
   }
 
-  return { o, reqs, log, submitted, transcript, sent, clock }
+  return { o, reqs, log, submitted, transcript, sent, clock, listed }
 }
 
 const posts = (reqs: Req[], path: string) => reqs.filter(r => r.method === 'POST' && new URL(r.url).pathname === path)
 const messagesPosted = (reqs: Req[]) => posts(reqs, '/api/messages').map(r => r.body)
 const completion = (turnId: string, answer: string) => ({ answer, durationMs: 1_000, isAborted: false, turnId, reason: 'answer' as const })
 
-test('peer name: AGENT_BRIDGE_PEER beats the config files', async ($: Engine, on) => {
-  const { reqs, clock } = fake(on, {
+test('peer name: AGENT_BRIDGE_PEER beats the config files, and the session registry is not read', async ($: Engine, on) => {
+  const { reqs, listed, clock } = fake(on, {
     env: { AGENT_BRIDGE_PEER: 'env-peer' },
     files: { [FILE('.agent-bridge.local.json')]: JSON.stringify({ peers: { claude: 'local-peer' } }) },
   })
   await $.session.start(START)
   await clock.settle()
   expect(posts(reqs, '/api/peers/register')[0]!.body.peer).toBe('env-peer')
+  expect(listed).toEqual([])
 })
 
 test('peer name: .agent-bridge.local.json beats .agent-bridge.json, and bridge_url comes from the config', async ($: Engine, on) => {
-  const { reqs, clock } = fake(on, {
+  const { reqs, listed, clock } = fake(on, {
     files: {
       [FILE('.agent-bridge.local.json')]: JSON.stringify({ peers: { claude: 'local-peer' }, bridge_url: 'http://127.0.0.1:9999' }),
       [FILE('.agent-bridge.json')]: JSON.stringify({ peer: 'flat-peer', bridge_url: 'http://127.0.0.1:7788' }),
@@ -127,15 +139,51 @@ test('peer name: .agent-bridge.local.json beats .agent-bridge.json, and bridge_u
   const reg = posts(reqs, '/api/peers/register')[0]!
   expect(reg.url).toBe('http://127.0.0.1:9999/api/peers/register')
   expect(reg.body.peer).toBe('local-peer')
+  expect(listed).toEqual([])
 })
 
-test('peer name: with no config it is claude-<workspace basename> on the default URL', async ($: Engine, on) => {
+test('peer name: with no config and no registry record for this session it is claude-<workspace basename> on the default URL', async ($: Engine, on) => {
   const { reqs, clock } = fake(on)
   await $.session.start(START)
   await clock.settle()
   const reg = posts(reqs, '/api/peers/register')[0]!
   expect(reg.url).toBe('http://127.0.0.1:7788/api/peers/register')
   expect(reg.body).toEqual({ peer: SELF, runtime: 'claude', handle: ME, workspace: CWD })
+})
+
+test('peer name: with no config, this session\'s name in its registry record is the peer name', async ($: Engine, on) => {
+  const { reqs, listed, clock } = fake(on, {
+    env: { CLAUDE_CONFIG_DIR: '/cfg' },
+    files: {
+      '/cfg/sessions/101.json': JSON.stringify({ sessionId: 'another-session', name: 'other-name', pid: 101 }),
+      '/cfg/sessions/102.json': JSON.stringify({ sessionId: ME, name: 'app-lead', pid: 102 }),
+      '/cfg/sessions/notes.txt': 'not a record',
+    },
+  })
+  await $.session.start(START)
+  await clock.settle()
+  expect(listed).toEqual(['/cfg/sessions'])
+  expect(posts(reqs, '/api/peers/register')[0]!.body).toEqual({ peer: 'app-lead', runtime: 'claude', handle: ME, workspace: CWD })
+})
+
+test('peer name: a session whose record has no name is claude-<workspace basename>', async ($: Engine, on) => {
+  const { reqs, clock } = fake(on, {
+    env: { CLAUDE_CONFIG_DIR: '/cfg' },
+    files: { '/cfg/sessions/102.json': JSON.stringify({ sessionId: ME, name: null, pid: 102 }) },
+  })
+  await $.session.start(START)
+  await clock.settle()
+  expect(posts(reqs, '/api/peers/register')[0]!.body.peer).toBe(SELF)
+})
+
+test('peer name: a name the Bridge refuses (a Windows device name) is not used', async ($: Engine, on) => {
+  const { reqs, clock } = fake(on, {
+    env: { CLAUDE_CONFIG_DIR: '/cfg' },
+    files: { '/cfg/sessions/102.json': JSON.stringify({ sessionId: ME, name: 'CON.txt', pid: 102 }) },
+  })
+  await $.session.start(START)
+  await clock.settle()
+  expect(posts(reqs, '/api/peers/register')[0]!.body.peer).toBe(SELF)
 })
 
 test('a send to a Bridge peer goes to the Bridge; a reply to a delivered request carries reply_to, once', async ($: Engine, on) => {

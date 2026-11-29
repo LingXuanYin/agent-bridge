@@ -20,8 +20,10 @@ Resolved in this order:
 1. The `AGENT_BRIDGE_PEER` environment variable.
 2. `.agent-bridge.local.json` in the session's working directory.
 3. `.agent-bridge.json` in the same directory.
+4. The session's own name: the `name` of its record in `<CLAUDE_CONFIG_DIR or ~/.claude>/sessions/` (the name ListAgents and SendMessage use). It is read once, at session start, and a name the Bridge would refuse does not count.
+5. `claude-<workspace folder name>`, only when the session's name cannot be read.
 
-Both files may set `"peers": { "claude": "<name>" }` or a flat `"peer": "<name>"`, and `"bridge_url"`. The default URL is `http://127.0.0.1:7788`. With none of these set, the peer name is `claude-<workspace folder name>`.
+Both files may set `"peers": { "claude": "<name>" }` or a flat `"peer": "<name>"`, and `"bridge_url"`. The default URL is `http://127.0.0.1:7788`.
 
 ## Test
 

@@ -41,14 +41,50 @@ async function readJson($: EngineInterface, path: string): Promise<any> {
   }
 }
 
-// Spec §4: AGENT_BRIDGE_PEER, then .agent-bridge.local.json, then .agent-bridge.json (peers.claude or
-// a flat peer; bridge_url), then claude-<workspace basename>.
-async function identity($: EngineInterface, cwd: string): Promise<Identity> {
+// Peer names: the Bridge's rule (service.py _peer_name) and the characters it does not take.
+const UNSAFE = /[\\/:*?"<>|\u0000-\u001f]/g
+const DEVICE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i
+
+// A name usable as a peer name, or undefined: unsafe characters become '-'; '', '.', '..' and Windows device names are refused.
+function usable(raw: string): string | undefined {
+  const name = raw.replace(UNSAFE, '-').trim()
+  if (name === '' || name === '.' || name === '..' || DEVICE.test(name.split('.')[0]!.trim())) return undefined
+  return name
+}
+
+// The config directory: CLAUDE_CONFIG_DIR, else ~/.claude (the folder claude agents reads sessions/ from).
+async function configDir($: EngineInterface): Promise<string> {
+  return (await $.env.get('CLAUDE_CONFIG_DIR')) || `${(await $.env.get('USERPROFILE')) ?? (await $.env.get('HOME')) ?? ''}/.claude`
+}
+
+// The session's own name, as ListAgents and SendMessage spell it: the `name` of its record in <config dir>/sessions/
+// (one <pid>.json per running Claude process), matched by sessionId. Undefined when no usable name is there.
+async function nativeName($: EngineInterface, sessionId: string): Promise<string | undefined> {
+  const dir = `${await configDir($)}/sessions`
+  for (const entry of await $.fs.list(dir).catch(() => [])) {
+    if (!/^\d+\.json$/.test(entry.name)) continue
+    const text = await $.fs.read(`${dir}/${entry.name}`).catch(() => undefined)
+    if (text === undefined) continue
+    try {
+      const record = JSON.parse(text) as { sessionId?: unknown; name?: unknown } | null
+      if (record && record.sessionId === sessionId) return usable(str(record.name) ?? '')
+    } catch {
+      // a record half written: skipped
+    }
+  }
+  return undefined
+}
+
+// Peer naming (spec §4, with the session's own name before the basename): AGENT_BRIDGE_PEER, .agent-bridge.local.json,
+// .agent-bridge.json (peers.claude or a flat peer; bridge_url), the session's name, then claude-<workspace basename>.
+// The registry is read only when the three before it are empty. spec.md §4 still lists the basename alone.
+async function identity($: EngineInterface, cwd: string, sessionId: string): Promise<Identity> {
   const files = [await readJson($, `${cwd}/.agent-bridge.local.json`), await readJson($, `${cwd}/.agent-bridge.json`)]
   const base = cwd.split(/[\\/]+/).filter(Boolean).pop() ?? 'workspace'
-  const fallback = `claude-${base.replace(/[\\/:*?"<>|\u0000-\u001f]/g, '-').trim() || 'workspace'}`
+  const fallback = `claude-${base.replace(UNSAFE, '-').trim() || 'workspace'}`
   const peer = str(await $.env.get('AGENT_BRIDGE_PEER'))
     ?? files.map(c => str(c?.peers?.claude) ?? str(c?.peer)).find(Boolean)
+    ?? (await nativeName($, sessionId))
     ?? fallback
   const url = files.map(c => str(c?.bridge_url)).find(Boolean) ?? DEFAULT_URL
   return { peer, url, workspace: cwd }
@@ -203,9 +239,10 @@ export const register: Register = (on) => {
   const ctx: Ctx = { handle: '', gen: 0, pending: new Map(), asked: new Map(), turns: new Map() }
 
   on('session.start', async ($, e, next) => {
-    const me = await identity($, e.cwd)
+    const handle = await $.session.id()
+    const me = await identity($, e.cwd, handle)
     ctx.me = me
-    ctx.handle = await $.session.id()
+    ctx.handle = handle
     try {
       await registerPeer($, ctx, me) // one attempt; the loop registers again on 409
     } catch (err) {
