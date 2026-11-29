@@ -1,0 +1,277 @@
+import type { EngineInterface, Register } from 'claude-code'
+
+// Agent Bridge as an in-process Claude Code mod (ticket 06). Peer naming: spec §4.
+// REST calls: spec §5.1 and src/agent_bridge/api.py. Nothing blocks the session: the receive
+// loop runs in the background and each network call is one `$.http.fetch`.
+
+const DEFAULT_URL = 'http://127.0.0.1:7788'
+const WAIT_SECONDS = 25 // long-poll length; $.http.fetch gives up after 30 s, so the Bridge must answer first
+const RETRY_MS = 10_000
+const PEERS_TTL_MS = 5_000
+const BODY_MAX = 20_000 // characters of one body that go into the prompt
+
+type Identity = { peer: string; url: string; workspace: string }
+type Msg = { id: string; from: string; kind: string; body: string; refs?: string[] }
+type Peer = { peer: string; runtime: string; status: string }
+type SendResult = { isDelivered: true } | { isDelivered: false; reason: string }
+
+// Per-registration state, built in `register`. `gen` is bumped by every session.start and by
+// a session.end that ends the session; a receive loop whose generation is stale stops.
+type Ctx = {
+  me?: Identity
+  handle: string
+  gen: number
+  pending: Map<string, string> // sender -> id of its last delivered request not yet replied to
+  asked: Map<string, string> // id -> sender of every request delivered to the session and not yet replied to
+  turns: Map<string, Set<string>> // main-loop turnId -> the asked request ids its text carries
+  peers?: { at: number; list: Peer[] }
+}
+
+const enc = encodeURIComponent
+const str = (v: unknown): string | undefined => (typeof v === 'string' && v.trim() !== '' ? v.trim() : undefined)
+
+async function readJson($: EngineInterface, path: string): Promise<any> {
+  try {
+    if (!(await $.fs.exists(path))) return undefined
+    const text = await $.fs.read(path)
+    return typeof text === 'string' ? JSON.parse(text.replace(/^﻿/, '')) : undefined
+  } catch (err) {
+    $.ui.log(`[agent-bridge] ${path} ignored: ${String(err)}`, { to: 'debug' })
+    return undefined
+  }
+}
+
+// Spec §4: AGENT_BRIDGE_PEER, then .agent-bridge.local.json, then .agent-bridge.json (peers.claude or
+// a flat peer; bridge_url), then claude-<workspace basename>.
+async function identity($: EngineInterface, cwd: string): Promise<Identity> {
+  const files = [await readJson($, `${cwd}/.agent-bridge.local.json`), await readJson($, `${cwd}/.agent-bridge.json`)]
+  const base = cwd.split(/[\\/]+/).filter(Boolean).pop() ?? 'workspace'
+  const fallback = `claude-${base.replace(/[\\/:*?"<>|\u0000-\u001f]/g, '-').trim() || 'workspace'}`
+  const peer = str(await $.env.get('AGENT_BRIDGE_PEER'))
+    ?? files.map(c => str(c?.peers?.claude) ?? str(c?.peer)).find(Boolean)
+    ?? fallback
+  const url = files.map(c => str(c?.bridge_url)).find(Boolean) ?? DEFAULT_URL
+  return { peer, url, workspace: cwd }
+}
+
+async function http($: EngineInterface, base: string, method: string, path: string, body?: unknown): Promise<{ status: number; text: string }> {
+  const init = body === undefined ? { method } : { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }
+  const r = await $.http.fetch(base + path, init)
+  return { status: r.status, text: r.text }
+}
+
+async function registerPeer($: EngineInterface, ctx: Ctx, me: Identity): Promise<number> {
+  const r = await http($, me.url, 'POST', '/api/peers/register', { peer: me.peer, runtime: 'claude', handle: ctx.handle, workspace: me.workspace })
+  if (r.status !== 200) $.ui.log(`[agent-bridge] register ${me.peer}: HTTP ${r.status}`, { to: 'debug' })
+  return r.status
+}
+
+// Cached for a few seconds: GET /api/peers on every send would be wasteful. Bridge unreachable = no peers.
+async function peers($: EngineInterface, ctx: Ctx, me: Identity): Promise<Peer[]> {
+  const now = await $.clock.now()
+  if (ctx.peers && now - ctx.peers.at < PEERS_TTL_MS) return ctx.peers.list
+  let list: Peer[] = []
+  try {
+    const r = await http($, me.url, 'GET', '/api/peers')
+    if (r.status === 200) list = JSON.parse(r.text).peers ?? []
+  } catch {
+    // unreachable: no peers this time
+  }
+  ctx.peers = { at: now, list }
+  return list
+}
+
+// The Bridge target of a SendMessage recipient, or undefined for a native Claude recipient.
+async function bridgeTarget($: EngineInterface, ctx: Ctx, me: Identity, to: string): Promise<string | undefined> {
+  if (to === '*') return '*'
+  if (to.startsWith('bridge:')) return to.slice('bridge:'.length).trim() || undefined
+  const p = (await peers($, ctx, me)).find(x => x.peer === to)
+  return p && p.runtime !== 'claude' ? to : undefined
+}
+
+function detail(text: string): string {
+  try {
+    const j = JSON.parse(text)
+    return String(j.detail ?? j.error ?? text)
+  } catch {
+    return text.slice(0, 200)
+  }
+}
+
+async function sendBridge($: EngineInterface, ctx: Ctx, me: Identity, target: string, text: string): Promise<SendResult> {
+  const replyTo = target === '*' ? undefined : ctx.pending.get(target)
+  try {
+    const r = await http($, me.url, 'POST', '/api/messages', {
+      from: me.peer, to: target, body: text,
+      kind: replyTo ? 'reply' : 'request',
+      ...(replyTo ? { reply_to: replyTo } : {}),
+    })
+    // Any answer that is not a 5xx settles the remembered request: replied to, or the id is stale (400 "does not exist").
+    if (replyTo && r.status < 500) {
+      ctx.pending.delete(target)
+      ctx.asked.delete(replyTo) // answered with SendMessage: no auto-reply at turn end
+    }
+    if (r.status === 200 || r.status === 201) return { isDelivered: true }
+    return { isDelivered: false, reason: `Agent Bridge refused the message (HTTP ${r.status}): ${detail(r.text)}` }
+  } catch (err) {
+    return { isDelivered: false, reason: `Agent Bridge is unreachable: ${String(err)}` }
+  }
+}
+
+// Native Claude-to-Claude traffic, reported for the dashboard. Fire and forget: the native send never waits.
+function observe($: EngineInterface, me: Identity, to: string, text: string): void {
+  http($, me.url, 'POST', '/api/messages', { from: me.peer, to, body: text, kind: 'request', observe_only: true }).catch(() => undefined)
+}
+
+// The answer to a request the model left in its turn text: a reply to the request, best effort (logged, never thrown).
+async function autoReply($: EngineInterface, me: Identity, requestId: string, to: string, text: string): Promise<void> {
+  try {
+    const r = await http($, me.url, 'POST', '/api/messages', { from: me.peer, to, body: text, kind: 'reply', reply_to: requestId })
+    if (r.status >= 300) $.ui.log(`[agent-bridge] auto-reply to ${requestId}: HTTP ${r.status} ${detail(r.text)}`, { to: 'transcript' })
+  } catch (err) {
+    $.ui.log(`[agent-bridge] auto-reply to ${requestId} failed: ${String(err)}`, { to: 'transcript' })
+  }
+}
+
+async function listing($: EngineInterface, ctx: Ctx, me: Identity): Promise<string[]> {
+  return (await peers($, ctx, me))
+    .filter(p => p.runtime !== 'claude' && p.status !== 'offline')
+    .map(p => `  ${p.peer} [bridge]  ·  ${p.runtime}  ·  ${p.status}  ·  via Agent Bridge`)
+}
+
+function format(m: Msg): string {
+  const body = String(m.body ?? '')
+  const shown = body.length > BODY_MAX ? `${body.slice(0, BODY_MAX)}\n[truncated: ${body.length - BODY_MAX} more characters]` : body
+  const refs = m.refs?.length ? [`refs: ${m.refs.join(', ')}`] : []
+  return [`[agent-bridge] ${m.from} · ${m.kind} · ${m.id}`, shown, ...refs].join('\n')
+}
+
+// The request ids a turn's text carries (reply and notice headers are not matched).
+const REQUEST_HEADER = /\[agent-bridge\] [^\n]+? · request · (\S+)/g
+const requestIds = (text: string): string[] => [...text.matchAll(REQUEST_HEADER)].map(m => m[1] ?? '')
+
+// Submit first, ack only after the prompt went in. A refused prompt ({ drop }) counts as a failure.
+// On failure nothing is acked: wait never returns a delivered message again (D3), so it stays unacked on the Bridge.
+async function deliver($: EngineInterface, ctx: Ctx, me: Identity, msgs: Msg[]): Promise<void> {
+  // Asked before the prompt goes in: turn.start can run before $.prompt.submit resolves.
+  for (const m of msgs) if (m.kind === 'request') ctx.asked.set(m.id, m.from)
+  try {
+    const sent = await $.prompt.submit({ text: msgs.map(format).join('\n\n') })
+    if (typeof sent.drop === 'string') throw new Error(`refused: ${sent.drop}`)
+  } catch (err) {
+    for (const m of msgs) ctx.asked.delete(m.id) // the model never saw them
+    $.ui.log(`[agent-bridge] not delivered to the session, left unacked: ${msgs.map(m => m.id).join(', ')} (${String(err)})`, { to: 'transcript' })
+    return
+  }
+  for (const m of msgs) {
+    if (m.kind === 'request') ctx.pending.set(m.from, m.id)
+    try {
+      const r = await http($, me.url, 'POST', `/api/messages/${enc(m.id)}/ack`, { peer: me.peer })
+      if (r.status !== 200) $.ui.log(`[agent-bridge] ack ${m.id}: HTTP ${r.status}`, { to: 'debug' })
+    } catch (err) {
+      $.ui.log(`[agent-bridge] ack ${m.id}: ${String(err)}`, { to: 'debug' })
+    }
+  }
+}
+
+async function receive($: EngineInterface, ctx: Ctx, me: Identity, gen: number): Promise<void> {
+  while (ctx.gen === gen) {
+    try {
+      const r = await http($, me.url, 'GET', `/api/peers/${enc(me.peer)}/wait?handle=${enc(ctx.handle)}&timeout=${WAIT_SECONDS}`)
+      if (r.status === 409) {
+        // Not registered (the Bridge restarted, or the peer was dropped): register again, then wait.
+        if ((await registerPeer($, ctx, me)) !== 200) await $.clock.sleep(RETRY_MS)
+        continue
+      }
+      const res = r.status === 200 ? JSON.parse(r.text) : undefined
+      if (res?.status === 'superseded') {
+        $.ui.log(`[agent-bridge] ${me.peer}: superseded (another waiter or registration took the peer), receive loop stops`, { to: 'debug' })
+        return
+      }
+      if (res?.status === 'timeout') continue
+      if (res?.status !== 'messages') throw new Error(`wait answered HTTP ${r.status}`)
+      // The Bridge already marked these delivered: deliver them even if this loop has gone stale.
+      if (res.messages.length > 0) await deliver($, ctx, me, res.messages)
+    } catch (err) {
+      $.ui.log(`[agent-bridge] receive: ${String(err)}; retrying in ${RETRY_MS / 1000} s`, { to: 'debug' })
+      await $.clock.sleep(RETRY_MS)
+    }
+  }
+}
+
+export const register: Register = (on) => {
+  const ctx: Ctx = { handle: '', gen: 0, pending: new Map(), asked: new Map(), turns: new Map() }
+
+  on('session.start', async ($, e, next) => {
+    const me = await identity($, e.cwd)
+    ctx.me = me
+    ctx.handle = await $.session.id()
+    try {
+      await registerPeer($, ctx, me) // one attempt; the loop registers again on 409
+    } catch (err) {
+      $.ui.log(`[agent-bridge] register: ${String(err)}`, { to: 'debug' })
+    }
+    void receive($, ctx, me, ++ctx.gen)
+    return next(e)
+  })
+
+  on('session.end', ($, e, next) => {
+    // /clear keeps the process going and no session.start follows, so the loop stays. Any other end stops it.
+    if (e.reason !== 'clear') ctx.gen++
+    return next(e)
+  })
+
+  on('tool.call', { tool: 'ListAgents' }, async ($, e, next) => {
+    const r: any = await next(e)
+    if (!ctx.me || typeof r.result?.listing !== 'string') return r
+    try {
+      const rows = await listing($, ctx, ctx.me)
+      if (rows.length === 0) return r
+      return { ...r, result: { ...r.result, listing: [r.result.listing, '', '  Agent Bridge peers:', ...rows].join('\n') } }
+    } catch (err) {
+      $.ui.log(`[agent-bridge] ListAgents: ${String(err)}`, { to: 'debug' })
+      return r
+    }
+  })
+
+  // One unmatched registration for session.send (validate allows only one).
+  on('session.send', async ($, e, next) => {
+    if (!ctx.me) return next(e)
+    const target = await bridgeTarget($, ctx, ctx.me, e.to)
+    if (target === undefined) {
+      if (e.origin.kind === 'model') observe($, ctx.me, e.to, e.text)
+      return next(e)
+    }
+    return sendBridge($, ctx, ctx.me, target, e.text)
+  }).catch(($, e, next) => {
+    // An explicit Bridge target never falls through to a native send; anything else is the native path.
+    if (e.to === '*' || e.to.startsWith('bridge:')) return { isDelivered: false, reason: 'Agent Bridge hook failed' } satisfies SendResult
+    return next(e)
+  })
+
+  // A main-loop turn that was given requests: remember them. The model may answer with SendMessage
+  // (session.send above) or only in its text; at the end of an answered turn, the rest get the text as a reply.
+  on('turn.start', (_, e, next) => {
+    if (e.agentId === undefined) {
+      const ids = requestIds(e.text).filter(id => ctx.asked.has(id)) // only requests this mod delivered
+      if (ids.length > 0) ctx.turns.set(e.turnId, new Set(ids))
+    }
+    return next(e)
+  })
+
+  on('turn.complete', async ($, e, next) => {
+    const r = await next(e)
+    const ids = ctx.turns.get(e.turnId)
+    ctx.turns.delete(e.turnId) // forgotten either way
+    if (ids && e.reason === 'answer' && r.text && ctx.me) {
+      for (const id of ids) {
+        const to = ctx.asked.get(id)
+        if (to === undefined) continue // answered with SendMessage since turn.start
+        ctx.asked.delete(id)
+        if (ctx.pending.get(to) === id) ctx.pending.delete(to)
+        void autoReply($, ctx.me, id, to, r.text)
+      }
+    }
+    return r
+  })
+}

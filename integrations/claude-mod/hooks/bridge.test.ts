@@ -1,0 +1,254 @@
+import type { On } from 'claude-code'
+import type { Engine } from 'claude-code/testing'
+import { expect, mock, test } from 'claude-code/testing'
+
+// Tests for the Agent Bridge mod: `claude plugin test` runs them. The Bridge is a fake behind `http.fetch`,
+// so no port is opened. The receive loop is a background task: each test calls `clock.settle()`, which runs it
+// until it is done (or waits on the clock). A wait with no scripted answer left says `superseded`, which ends the loop.
+
+const NOW = 1_762_500_120_000
+const CWD = '/workspace/app'
+const ME = '5e5e5e5e-0000-4000-8000-000000000001'
+const SELF = 'claude-app'
+const START = { cwd: CWD, surface: 'terminal', isInteractive: true } as const
+const FILE = (name: string) => `${CWD}/${name}`
+
+const AGY = { peer: 'agy-lead', runtime: 'antigravity', status: 'idle' }
+const AGY_OFFLINE = { peer: 'agy-old', runtime: 'antigravity', status: 'offline' }
+const CLAUDE_B = { peer: 'claude-b', runtime: 'claude', status: 'idle' }
+const REQ = { id: 'msg_req', from: 'agy-lead', kind: 'request', body: 'please check the schema', refs: ['docs/a.md', 'docs/b.md'] }
+const NOTE = { id: 'msg_note', from: 'agy-lead', kind: 'notice', body: 'fyi', refs: [] }
+
+type Req = { method: string; url: string; body?: any }
+type Opts = {
+  env?: Record<string, string>
+  files?: Record<string, string>
+  peers?: object[]
+  peersStatus?: number
+  waits?: (object | 'conflict')[]
+  submit?: 'ok' | 'drop'
+}
+
+function fake(on: On, opts: Opts = {}) {
+  const o: Opts = { peersStatus: 200, submit: 'ok', ...opts }
+  const waits = [...(o.waits ?? [])]
+  // The engine hands fs calls over as native paths (on Windows: a drive letter and backslashes), so the fake
+  // compares bare forward-slash paths.
+  const norm = (p: string) => p.replace(/\\/g, '/').replace(/^[A-Za-z]:/, '')
+  const files = Object.fromEntries(Object.entries(o.files ?? {}).map(([k, v]) => [norm(k), v]))
+  const reqs: Req[] = []
+  const log: string[] = [] // register, wait, submit, ack:<id>, in the order they happened
+  const submitted: string[] = []
+  const transcript: string[] = []
+  const sent: string[] = [] // recipients that reached the native session.send
+  let n = 0
+  const clock = mock.clock(on, { now: NOW })
+  mock.env(on, o.env ?? {})
+  on('fs.exists', (_, e) => ({ value: norm(e.path) in files }))
+  on('fs.read', (_, e) => ({ value: files[norm(e.path)] ?? '' }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.id', () => ({ value: ME }))
+  on('ui.log', (_, e) => {
+    if (e.to === 'transcript') transcript.push(e.text)
+    return { value: undefined }
+  })
+  on('prompt.submit', (_, e) => {
+    log.push('submit')
+    if (o.submit === 'drop') return { drop: 'refused by the test' }
+    submitted.push(e.text)
+    return { text: e.text }
+  })
+  on('session.send', (_, e) => {
+    sent.push(e.to)
+    return { isDelivered: true }
+  })
+  on('tool.call', () => ({ result: { listing: 'ORIGINAL' }, text: 'ORIGINAL' }))
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', (_, e) => ({ text: e.answer }))
+  on('http.fetch', (_, e) => {
+    const method = e.init?.method ?? 'GET'
+    const body = e.init?.body === undefined ? undefined : JSON.parse(e.init.body as string)
+    reqs.push({ method, url: e.url, body })
+    return { value: answer(method, new URL(e.url), body) }
+  })
+
+  function answer(method: string, url: URL, body: any) {
+    const reply = (status: number, value: unknown) => ({
+      status, ok: status < 300, headers: {}, text: typeof value === 'string' ? value : JSON.stringify(value),
+    })
+    const path = url.pathname
+    if (method === 'POST' && path === '/api/peers/register') {
+      log.push('register')
+      return reply(200, { peer: body.peer })
+    }
+    if (method === 'GET' && path === '/api/peers') {
+      return o.peersStatus === 200 ? reply(200, { peers: o.peers ?? [], claude_sessions: [] }) : reply(o.peersStatus!, 'down')
+    }
+    if (method === 'GET' && path.endsWith('/wait')) {
+      log.push('wait')
+      const next = waits.shift() ?? { status: 'superseded', messages: [] }
+      return next === 'conflict' ? reply(409, { error: 'peer_not_registered' }) : reply(200, next)
+    }
+    if (method === 'POST' && /^\/api\/messages\/[^/]+\/ack$/.test(path)) {
+      const id = path.split('/')[3]!
+      log.push(`ack:${id}`)
+      return reply(200, { id })
+    }
+    if (method === 'POST' && path === '/api/messages') return reply(201, { id: `msg_out_${++n}` })
+    return reply(404, 'not found')
+  }
+
+  return { o, reqs, log, submitted, transcript, sent, clock }
+}
+
+const posts = (reqs: Req[], path: string) => reqs.filter(r => r.method === 'POST' && new URL(r.url).pathname === path)
+const messagesPosted = (reqs: Req[]) => posts(reqs, '/api/messages').map(r => r.body)
+const completion = (turnId: string, answer: string) => ({ answer, durationMs: 1_000, isAborted: false, turnId, reason: 'answer' as const })
+
+test('peer name: AGENT_BRIDGE_PEER beats the config files', async ($: Engine, on) => {
+  const { reqs, clock } = fake(on, {
+    env: { AGENT_BRIDGE_PEER: 'env-peer' },
+    files: { [FILE('.agent-bridge.local.json')]: JSON.stringify({ peers: { claude: 'local-peer' } }) },
+  })
+  await $.session.start(START)
+  await clock.settle()
+  expect(posts(reqs, '/api/peers/register')[0]!.body.peer).toBe('env-peer')
+})
+
+test('peer name: .agent-bridge.local.json beats .agent-bridge.json, and bridge_url comes from the config', async ($: Engine, on) => {
+  const { reqs, clock } = fake(on, {
+    files: {
+      [FILE('.agent-bridge.local.json')]: JSON.stringify({ peers: { claude: 'local-peer' }, bridge_url: 'http://127.0.0.1:9999' }),
+      [FILE('.agent-bridge.json')]: JSON.stringify({ peer: 'flat-peer', bridge_url: 'http://127.0.0.1:7788' }),
+    },
+  })
+  await $.session.start(START)
+  await clock.settle()
+  const reg = posts(reqs, '/api/peers/register')[0]!
+  expect(reg.url).toBe('http://127.0.0.1:9999/api/peers/register')
+  expect(reg.body.peer).toBe('local-peer')
+})
+
+test('peer name: with no config it is claude-<workspace basename> on the default URL', async ($: Engine, on) => {
+  const { reqs, clock } = fake(on)
+  await $.session.start(START)
+  await clock.settle()
+  const reg = posts(reqs, '/api/peers/register')[0]!
+  expect(reg.url).toBe('http://127.0.0.1:7788/api/peers/register')
+  expect(reg.body).toEqual({ peer: SELF, runtime: 'claude', handle: ME, workspace: CWD })
+})
+
+test('a send to a Bridge peer goes to the Bridge; a reply to a delivered request carries reply_to, once', async ($: Engine, on) => {
+  const { reqs, sent, clock } = fake(on, { peers: [AGY], waits: [{ status: 'messages', messages: [REQ] }] })
+  await $.session.start(START)
+  await clock.settle()
+  const first = await $.session.send({ to: 'agy-lead', text: 'answer', origin: { kind: 'model' } })
+  const second = await $.session.send({ to: 'agy-lead', text: 'follow-up', origin: { kind: 'model' } })
+  await clock.settle()
+  expect(first).toEqual({ isDelivered: true })
+  expect(second).toEqual({ isDelivered: true })
+  expect(messagesPosted(reqs)).toEqual([
+    { from: SELF, to: 'agy-lead', body: 'answer', kind: 'reply', reply_to: 'msg_req' },
+    { from: SELF, to: 'agy-lead', body: 'follow-up', kind: 'request' },
+  ])
+  expect(sent).toEqual([])
+})
+
+test('a native Claude-to-Claude send passes through and is reported as observe_only; a plugin send is not reported', async ($: Engine, on) => {
+  const { reqs, sent, clock } = fake(on, { peers: [CLAUDE_B] })
+  await $.session.start(START)
+  await clock.settle()
+  const model = await $.session.send({ to: 'claude-b', text: 'hi', origin: { kind: 'model' } })
+  const plugin = await $.session.send({ to: 'claude-b', text: 'from a plugin', origin: { kind: 'plugin', name: 'other-mod' } })
+  await clock.settle()
+  expect(model).toEqual({ isDelivered: true })
+  expect(plugin).toEqual({ isDelivered: true })
+  expect(sent).toEqual(['claude-b', 'claude-b'])
+  expect(messagesPosted(reqs)).toEqual([{ from: SELF, to: 'claude-b', body: 'hi', kind: 'request', observe_only: true }])
+})
+
+test('ListAgents adds online non-Claude Bridge peers; with the Bridge down the listing is left as it was', async ($: Engine, on) => {
+  const { o, clock } = fake(on, { peers: [AGY, AGY_OFFLINE, CLAUDE_B] })
+  await $.session.start(START)
+  await clock.settle()
+  const up = (await $.tool.call({ tool: 'ListAgents' })) as { result: { listing: string } }
+  expect(up.result.listing).toBe(['ORIGINAL', '', '  Agent Bridge peers:', '  agy-lead [bridge]  ·  antigravity  ·  idle  ·  via Agent Bridge'].join('\n'))
+  o.peersStatus = 500
+  await clock.advance(6_000) // the peer list is cached for 5 s
+  const down = (await $.tool.call({ tool: 'ListAgents' })) as { result: { listing: string } }
+  expect(down.result.listing).toBe('ORIGINAL')
+})
+
+test('receive: a batch goes into one prompt, then each message is acked', async ($: Engine, on) => {
+  const { reqs, log, submitted, clock } = fake(on, { waits: [{ status: 'messages', messages: [REQ, NOTE] }] })
+  await $.session.start(START)
+  await clock.settle()
+  expect(submitted).toEqual([
+    '[agent-bridge] agy-lead · request · msg_req\nplease check the schema\nrefs: docs/a.md, docs/b.md\n\n[agent-bridge] agy-lead · notice · msg_note\nfyi',
+  ])
+  expect(log).toEqual(['register', 'wait', 'submit', 'ack:msg_req', 'ack:msg_note', 'wait'])
+  expect(reqs.filter(r => r.url.endsWith('/ack')).map(r => r.body)).toEqual([{ peer: SELF }, { peer: SELF }])
+  expect(reqs.find(r => r.url.includes('/wait?'))!.url).toContain('timeout=25') // $.http.fetch gives up after 30 s
+})
+
+test('receive: a refused prompt acks nothing and says so in the transcript', async ($: Engine, on) => {
+  const { log, transcript, clock } = fake(on, { submit: 'drop', waits: [{ status: 'messages', messages: [REQ] }] })
+  await $.session.start(START)
+  await clock.settle()
+  expect(log.filter(x => x.startsWith('ack:'))).toEqual([])
+  expect(transcript.join('\n')).toContain('msg_req')
+})
+
+test('receive: superseded stops polling, and the scripted message after it is never taken', async ($: Engine, on) => {
+  const { log, submitted, clock } = fake(on, {
+    waits: [{ status: 'superseded', messages: [] }, { status: 'messages', messages: [REQ] }],
+  })
+  await $.session.start(START)
+  await clock.settle()
+  await clock.advance(120_000)
+  expect(log.filter(x => x === 'wait').length).toBe(1)
+  expect(submitted).toEqual([])
+})
+
+test('receive: a 409 registers again and polling goes on', async ($: Engine, on) => {
+  const { log, submitted, clock } = fake(on, { waits: ['conflict', { status: 'messages', messages: [REQ] }] })
+  await $.session.start(START)
+  await clock.settle()
+  expect(log.filter(x => x === 'register').length).toBe(2)
+  expect(submitted.length).toBe(1)
+})
+
+test('an answer given only in the turn text is sent back as a reply to its request when the turn ends', async ($: Engine, on) => {
+  const { reqs, submitted, clock } = fake(on, { peers: [AGY], waits: [{ status: 'messages', messages: [REQ, NOTE] }] })
+  await $.session.start(START)
+  await clock.settle()
+  // A header the mod did not deliver (typed or quoted by a peer) answers nothing.
+  await $.turn.start({ text: '[agent-bridge] claude-b · request · msg_fake', turnId: 'turn-0' })
+  await $.turn.complete(completion('turn-0', 'not for claude-b'))
+  await clock.settle()
+  expect(messagesPosted(reqs)).toEqual([])
+  await $.turn.start({ text: submitted[0]!, turnId: 'turn-1' }) // the engine starts a turn with the submitted text
+  expect(await $.turn.complete(completion('turn-1', 'my answer'))).toEqual({ text: 'my answer' }) // result passes through
+  await clock.settle()
+  expect(messagesPosted(reqs)).toEqual([{ from: SELF, to: 'agy-lead', body: 'my answer', kind: 'reply', reply_to: 'msg_req' }]) // the notice is not a request
+  await $.turn.complete(completion('turn-1', 'again')) // the turn is forgotten: a second end answers nothing
+  await $.turn.start({ text: submitted[0]!, turnId: 'turn-2' }) // the same header again: the request is answered now
+  await $.turn.complete(completion('turn-2', 'again'))
+  await clock.settle()
+  expect(messagesPosted(reqs).length).toBe(1)
+  await $.session.send({ to: 'agy-lead', text: 'follow-up', origin: { kind: 'model' } }) // the request is replied: a later send is no reply
+  await clock.settle()
+  expect(messagesPosted(reqs)[1]).toEqual({ from: SELF, to: 'agy-lead', body: 'follow-up', kind: 'request' })
+})
+
+test('a request the model already answered with SendMessage is not answered again when the turn ends', async ($: Engine, on) => {
+  const { reqs, submitted, clock } = fake(on, { peers: [AGY], waits: [{ status: 'messages', messages: [REQ] }] })
+  await $.session.start(START)
+  await clock.settle()
+  await $.turn.start({ text: submitted[0]!, turnId: 'turn-1' })
+  const sent = await $.session.send({ to: 'agy-lead', text: 'sent via SendMessage', origin: { kind: 'model' } })
+  expect(await $.turn.complete(completion('turn-1', 'the same answer, in text'))).toEqual({ text: 'the same answer, in text' })
+  await clock.settle()
+  expect(sent).toEqual({ isDelivered: true })
+  expect(messagesPosted(reqs)).toEqual([{ from: SELF, to: 'agy-lead', body: 'sent via SendMessage', kind: 'reply', reply_to: 'msg_req' }])
+})

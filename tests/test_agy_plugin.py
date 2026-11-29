@@ -1,0 +1,221 @@
+"""The Antigravity plugin (spec §6.1): the hook as a subprocess against a live Bridge, the wake waiter,
+and the plugin files. Every run gets a tmp workspace, the test peer name and AGENT_BRIDGE_URL pointing at
+the test server (or at a closed port), so nothing can reach the real Bridge on 7788 or consume its mail."""
+
+from __future__ import annotations
+
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from agent_bridge import wake_wait
+from conftest_http import live, start_server  # noqa: F401 (live needs start_server)
+
+ROOT = Path(__file__).resolve().parents[1]
+PLUGIN = ROOT / ".agents" / "plugins" / "agent-bridge"
+HOOK = PLUGIN / "scripts" / "agy_hook.py"
+PYTHON = sys.executable
+PEER = "agy-test"
+CONV = "conv-main"
+EVENTS = ("SessionStart", "PreInvocation", "Stop")
+
+
+def run_hook(event, workspace, base_url, conv=CONV, **fields):
+    """Run the hook the way Antigravity does: payload on stdin (docs' camelCase fields), plugin root as cwd."""
+    payload = {
+        "conversationId": conv, "workspacePaths": [str(workspace)], "transcriptPath": "",
+        "artifactDirectoryPath": "", "modelName": "auto", "lastUserInput": "hello",
+        "hookEventName": event, "cwd": str(workspace),
+    }
+    if event == "PreInvocation":
+        payload |= {"invocationNum": 3, "initialNumSteps": 10}
+    if event == "Stop":
+        payload |= {"executionNum": 1, "terminationReason": "NO_TOOL_CALL", "error": "",
+                    "fullyIdle": True, "continuationActive": False}
+    payload |= fields
+    # A bare environment on purpose: the hook must not depend on what the shell exports (proxies, SSL, ...).
+    env = {"PATH": os.environ.get("PATH", ""), "AGENT_BRIDGE_URL": base_url}
+    return subprocess.run([PYTHON, str(HOOK), event], input=json.dumps(payload).encode("utf-8"),
+                          cwd=str(PLUGIN), env=env, capture_output=True, timeout=30)
+
+
+def hook_json(proc) -> dict:
+    assert proc.returncode == 0 and proc.stderr == b"", proc.stderr
+    return json.loads(proc.stdout.decode("utf-8"))
+
+
+def injected_text(data: dict) -> str:
+    assert set(data) == {"injectSteps"} and set(data["injectSteps"][0]) == {"systemMessage"}
+    return data["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+
+def send(client, to, body="hello", kind="request", summary=None) -> str:
+    fields = {"from": "human", "to": to, "body": body, "kind": kind}
+    if summary is not None:
+        fields["summary"] = summary
+    response = client.post("/api/messages", json=fields)
+    assert response.status_code == 201, response.text
+    return response.json()["id"]
+
+
+def delivery_state(client, msg_id) -> str:
+    deliveries = client.get(f"/api/messages/{msg_id}").json()["deliveries"]
+    return next(d["state"] for d in deliveries if d["peer"] == PEER)
+
+
+def peer_row(client) -> dict:
+    return next(p for p in client.get("/api/peers").json()["peers"] if p["peer"] == PEER)
+
+
+def register_peer(client, handle, status) -> None:
+    response = client.post("/api/peers/register", json={
+        "peer": PEER, "runtime": "antigravity", "handle": handle, "workspace": "elsewhere", "status": status})
+    assert response.status_code == 200, response.text
+
+
+@pytest.fixture
+def workspace(tmp_path) -> Path:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / ".agent-bridge.json").write_text(json.dumps({"peers": {"antigravity": PEER}}), encoding="utf-8")
+    return ws
+
+
+def test_session_start_registers_injects_nested_and_auto_acks(live, workspace):
+    with live.client() as client:
+        msg_id = send(client, PEER, "请看 spec 第 6 节", summary="review spec")
+        text = injected_text(hook_json(run_hook("SessionStart", workspace, live.base_url)))
+        assert msg_id in text and "请看 spec 第 6 节" in text and "ack_message" not in text
+        row = peer_row(client)
+        assert (row["handle"], row["status"], row["runtime"]) == (CONV, "busy", "antigravity")
+        assert delivery_state(client, msg_id) == "acked"
+
+
+def test_pre_invocation_injects_a_reply_and_auto_acks(live, workspace):
+    with live.client() as client:
+        msg_id = send(client, PEER, "这是一条 reply", kind="reply")  # injected like any message, never answered
+        text = injected_text(hook_json(run_hook("PreInvocation", workspace, live.base_url)))
+        assert msg_id in text and "kind reply" in text
+        assert delivery_state(client, msg_id) == "acked" and peer_row(client)["status"] == "busy"
+
+
+def test_stop_continues_for_a_request_and_auto_acks(live, workspace):
+    with live.client() as client:
+        register_peer(client, CONV, "busy")
+        msg_id = send(client, PEER, "请跑一下测试")
+        data = hook_json(run_hook("Stop", workspace, live.base_url))
+        assert set(data) == {"decision", "reason"} and data["decision"] == "continue"
+        assert msg_id in data["reason"]
+        assert delivery_state(client, msg_id) == "acked" and peer_row(client)["status"] == "idle"
+
+
+@pytest.mark.parametrize("event", EVENTS)
+def test_nothing_new_prints_exactly_an_empty_object(live, workspace, event):
+    proc = run_hook(event, workspace, live.base_url)
+    assert (proc.returncode, proc.stdout, proc.stderr) == (0, b"{}", b"")
+
+
+@pytest.mark.parametrize(("kind", "guard"), [
+    ("request", {"continuationActive": True}),
+    ("request", {"terminationReason": "MAX_INVOCATIONS"}),
+    ("reply", {}),
+])
+def test_stop_never_continues_on_a_guard_or_for_a_reply(live, workspace, kind, guard):
+    with live.client() as client:
+        msg_id = send(client, PEER, "x", kind=kind)
+        assert hook_json(run_hook("Stop", workspace, live.base_url, **guard)) == {}
+        assert delivery_state(client, msg_id) == "pending"
+        if kind == "reply":  # the next PreInvocation picks it up instead
+            assert msg_id in injected_text(hook_json(run_hook("PreInvocation", workspace, live.base_url)))
+
+
+@pytest.mark.parametrize("event", EVENTS)
+def test_subagent_cannot_take_over_a_busy_peer(live, workspace, event):
+    with live.client() as client:
+        register_peer(client, "conv-parent", "busy")
+        msg_id = send(client, PEER, "for the parent only")
+        assert hook_json(run_hook(event, workspace, live.base_url, conv="conv-sub")) == {}
+        row = peer_row(client)
+        assert (row["handle"], row["status"]) == ("conv-parent", "busy")
+        assert delivery_state(client, msg_id) == "pending"
+
+
+def test_idle_peer_is_rebound_by_a_new_conversation(live, workspace):
+    with live.client() as client:
+        register_peer(client, "conv-old", "idle")
+        msg_id = send(client, PEER, "for whoever starts next")
+        text = injected_text(hook_json(run_hook("SessionStart", workspace, live.base_url, conv="conv-new")))
+        assert msg_id in text
+        row = peer_row(client)
+        assert (row["handle"], row["status"]) == ("conv-new", "busy")
+
+
+@pytest.mark.parametrize(("event", "seconds"), [("SessionStart", 2.5), ("PreInvocation", 1.0), ("Stop", 1.0)])
+def test_bridge_down_prints_empty_object_within_budget(workspace, event, seconds):
+    with socket.socket() as probe:  # a port that nothing listens on
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    timings = []
+    for _ in range(3):  # best of three: a single run can be slowed by machine load, not by the hook
+        started = time.monotonic()
+        proc = run_hook(event, workspace, f"http://127.0.0.1:{port}")
+        timings.append(time.monotonic() - started)
+        assert (proc.returncode, proc.stdout, proc.stderr) == (0, b"{}", b""), proc.stderr
+    assert min(timings) < seconds, f"{event} took {[round(t, 2) for t in timings]} s"
+
+
+def test_wake_wait_exits_on_a_new_message_and_on_timeout(live, tmp_path):
+    waiter = subprocess.Popen(
+        [PYTHON, "-m", "agent_bridge.wake_wait", PEER, "--timeout", "30", "--wake-dir", str(live.bridge.settings.wake_dir)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    with live.client() as client:
+        for _ in range(100):  # keep sending until the waiter exits: a send before its first read is not news
+            if waiter.poll() is not None:
+                break
+            send(client, PEER, "ping")
+            time.sleep(0.3)
+    out, err = waiter.communicate(timeout=20)
+    assert waiter.returncode == 0 and out.startswith(b"agent-bridge: new message for agy-test (seq "), err
+    quiet = subprocess.run([PYTHON, "-m", "agent_bridge.wake_wait", "nobody", "--timeout", "1",
+                            "--wake-dir", str(tmp_path / "wake")], capture_output=True, timeout=30)
+    assert (quiet.returncode, quiet.stdout) == (1, b"agent-bridge: no new message within 1s\n")
+
+
+def test_wake_wait_default_dir_is_the_home_folder_unless_overridden(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))  # os.path.expanduser reads USERPROFILE on Windows
+    monkeypatch.delenv("AGENT_BRIDGE_DB", raising=False)
+    assert wake_wait.default_wake_dir() == str(tmp_path / ".agent-bridge" / "wake")
+    monkeypatch.setenv("AGENT_BRIDGE_DB", str(tmp_path / "elsewhere" / "bridge.db"))
+    assert wake_wait.default_wake_dir() == str(tmp_path / "elsewhere" / "wake")  # follows the Bridge's DB folder
+
+
+def test_plugin_files_have_the_documented_shapes():
+    manifest = json.loads((PLUGIN / "plugin.json").read_text(encoding="utf-8"))
+    assert {key: manifest[key] for key in ("name", "version", "license")} == {
+        "name": "agent-bridge", "version": "0.1.0", "license": "MIT"}
+    assert manifest["description"]
+    mcp = json.loads((PLUGIN / "mcp_config.json").read_text(encoding="utf-8"))
+    assert mcp == {"mcpServers": {"agent-bridge": {"url": "http://127.0.0.1:7788/mcp"}}}
+    hooks = json.loads((PLUGIN / "hooks.json").read_text(encoding="utf-8"))["agent-bridge"]
+    assert set(hooks) == set(EVENTS)
+    for event in EVENTS:  # flat handler lists: no matcher/hooks wrapper
+        assert hooks[event] == [{"type": "command", "command": f"python scripts/agy_hook.py {event}", "timeout": 5}]
+    rules = (PLUGIN / "rules" / "AGENTS.md").read_bytes()
+    assert len(rules) < 24_000  # Antigravity's per-file rule cap (rules.md)
+    for needle in ("list_peers", "send_message", "from_peer", "reply", "notice", "agent-bridge-wake"):
+        assert needle.encode() in rules
+
+
+def test_injection_stays_under_6000_chars_and_acks_every_message(live, workspace):
+    with live.client() as client:
+        ids = [send(client, PEER, "长正文 " * 500, summary=f"part {i}") for i in range(10)]
+        text = injected_text(hook_json(run_hook("PreInvocation", workspace, live.base_url)))
+        assert len(text) <= 6000 and all(msg_id in text for msg_id in ids)
+        assert all(delivery_state(client, msg_id) == "acked" for msg_id in ids)

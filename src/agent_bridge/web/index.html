@@ -1,0 +1,2240 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>Agent Bridge</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: #f3f4f6;
+  --panel: #ffffff;
+  --panel-2: #f7f8fa;
+  --border: #d8dde4;
+  --text: #1f2933;
+  --muted: #5f6b78;
+  --accent: #2563eb;
+  --accent-soft: #e6eefc;
+  --on-accent: #ffffff;
+  --ok: #15803d;
+  --ok-soft: #e4f5ea;
+  --warn: #9a5b00;
+  --warn-soft: #fdf1dc;
+  --danger: #b42318;
+  --danger-solid: #d92d20;
+  --danger-soft: #fdeceb;
+  --code-bg: #eef1f5;
+  --chip-bg: #eceff3;
+  --edge: #6b7785;
+  --shadow: 0 1px 2px rgba(16, 24, 40, 0.06);
+  --font: "Segoe UI", "Microsoft YaHei UI", sans-serif;
+  --mono: Consolas, "Cascadia Mono", "Courier New", monospace;
+  --col: 1240px;                                        /* the one content column: banner, metrics, peers, sessions, graph, stream */
+  --gutter: max(16px, calc((100vw - var(--col)) / 2));  /* inset of that column; the top bar and send bar use it too */
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0f1216;
+    --panel: #171b21;
+    --panel-2: #1d2229;
+    --border: #2c343f;
+    --text: #e4e8ee;
+    --muted: #9aa5b2;
+    --accent: #7aa7ff;
+    --accent-soft: #1f2d4a;
+    --on-accent: #0b1220;
+    --ok: #62d38e;
+    --ok-soft: #14301f;
+    --warn: #f0b75e;
+    --warn-soft: #36291a;
+    --danger: #ff9b92;
+    --danger-solid: #c93a41;
+    --danger-soft: #3a1718;
+    --code-bg: #232a33;
+    --chip-bg: #242b35;
+    --edge: #8d99a7;
+    --shadow: none;
+  }
+}
+[hidden] { display: none !important; }
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body { font-family: var(--font); font-size: 14px; line-height: 1.5; color: var(--text); background: var(--bg); }
+button, input, select, textarea { font: inherit; color: inherit; }
+button { cursor: pointer; }
+button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+code { font-family: var(--mono); font-size: 12px; }
+.muted { color: var(--muted); }
+#app { height: 100%; display: flex; flex-direction: column; min-height: 0; }
+/* the header panels keep their own height; the message stream takes what is left */
+.topbar, .metrics, .banner, .peers, .sessions, .graph-panel, .filterbar, .sendbar { flex-shrink: 0; }
+
+/* top status bar */
+.topbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 18px; padding: 10px var(--gutter); background: var(--panel); border-bottom: 1px solid var(--border); }
+.brand { font-weight: 650; font-size: 15px; }
+.conn { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; color: var(--muted); }
+.conn-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); }
+.conn[data-state="connected"] { color: var(--ok); }
+.conn[data-state="connected"] .conn-dot { background: var(--ok); }
+.conn[data-state="reconnecting"] { color: var(--warn); }
+.conn[data-state="reconnecting"] .conn-dot { background: var(--warn); }
+.last-event { font-size: 12px; color: var(--muted); }
+.pills { margin-left: auto; display: flex; flex-wrap: wrap; gap: 6px; }
+.tabs { display: flex; flex-wrap: wrap; gap: 6px; }
+.pill { border: 1px solid var(--border); background: var(--panel-2); color: var(--muted); border-radius: 999px; padding: 3px 12px; font-size: 13px; }
+.pill[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; }
+.pill[data-view][aria-pressed="true"], .pill[data-gview][aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+
+/* one content column shared by the banner, metrics, peer strip, sessions, graph, filter bar and message stream */
+.banner, .metrics, .peers, .sessions, .graph-panel, .filterbar, .stream-inner {
+  width: min(calc(100vw - 32px), var(--col));
+  margin-left: var(--gutter);
+  margin-right: auto;
+}
+
+/* live metrics: one compact row that wraps */
+.metrics { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 8px 0 0; }
+.metric { display: inline-flex; align-items: baseline; gap: 5px; padding: 1px 10px; border: 1px solid var(--border); border-radius: 999px; background: var(--panel); font-size: 12px; line-height: 20px; white-space: nowrap; }
+.metric .mk { color: var(--muted); }
+.metric .mv { font-weight: 650; font-variant-numeric: tabular-nums; }
+.metric .mw { font-size: 11px; color: var(--muted); }
+.metric.alert { border-color: var(--danger-solid); background: var(--danger-soft); }
+.metric.alert .mv { color: var(--danger); }
+
+/* red circuit-breaker banner */
+.banner { margin-top: 10px; padding: 10px 14px; border: 1px solid var(--danger-solid); border-left-width: 5px; border-radius: 8px; background: var(--danger-soft); }
+.banner-title { font-weight: 650; color: var(--danger); }
+.banner-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-top: 6px; }
+.banner-error { margin-top: 6px; font-size: 12px; color: var(--danger); }
+.btn-resume { background: var(--danger-solid); color: #fff; border: 0; border-radius: 6px; padding: 4px 14px; font-weight: 600; }
+.btn-resume:disabled { opacity: .6; cursor: default; }
+
+/* peer strip */
+.peers { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px; padding: 12px 0 4px; max-height: 20vh; overflow-y: auto; }
+.peer { min-width: 0; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; box-shadow: var(--shadow); }
+.peer.attn { border-left: 4px solid var(--danger-solid); background: var(--danger-soft); }
+.peer-top { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.peer-name { flex: 1 1 auto; min-width: 0; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.badge { flex: 0 0 auto; font-size: 11px; font-weight: 600; line-height: 18px; padding: 0 7px; border-radius: 999px; background: var(--chip-bg); color: var(--muted); white-space: nowrap; }
+.peer-status { margin-top: 4px; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.peer-ws { margin-top: 2px; font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.peer-meta { margin-top: 2px; font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+.peer-foot { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-top: 8px; }
+.handle { font-family: var(--mono); font-size: 12px; color: var(--muted); }
+.wait-pill { flex: 0 0 auto; font-size: 11px; font-weight: 600; line-height: 18px; padding: 0 7px; border-radius: 999px; background: var(--chip-bg); color: var(--muted); white-space: nowrap; }
+.wait-pill.on { background: var(--ok-soft); color: var(--ok); }
+.unread { font-size: 12px; font-weight: 600; padding: 1px 8px; border-radius: 999px; background: var(--chip-bg); color: var(--muted); white-space: nowrap; }
+.unread.hot { background: var(--danger-solid); color: #fff; }
+
+/* native Claude sessions inspector: collapsed by default */
+.sessions { margin-top: 8px; font-size: 12px; color: var(--muted); }
+.sessions > summary { cursor: pointer; padding: 3px 0; }
+.sess-wrap { max-height: 220px; overflow: auto; margin-top: 4px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel); }
+.sess-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.sess-table th, .sess-table td { padding: 4px 8px; text-align: left; border-bottom: 1px solid var(--border); white-space: nowrap; vertical-align: top; }
+.sess-table th { position: sticky; top: 0; background: var(--panel-2); color: var(--muted); font-weight: 600; }
+.sess-table td.wrap { white-space: normal; overflow-wrap: anywhere; min-width: 160px; }
+
+/* graph panel: Peer topology (view 1) and message swimlane (view 2) */
+.graph-panel { margin-top: 8px; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; box-shadow: var(--shadow); overflow: hidden; }
+.graph-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 6px 10px; }
+.graph-toggle { border: 0; background: transparent; color: var(--text); font-weight: 650; padding: 2px 6px; border-radius: 6px; }
+.graph-toggle::before { content: '▾'; display: inline-block; width: 14px; color: var(--muted); }
+.graph-toggle[aria-expanded="false"]::before { content: '▸'; }
+.graph-summary { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.graph-head .tabs { margin-left: auto; }
+.graph-opt { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--muted); cursor: pointer; }
+.graph-body { border-top: 1px solid var(--border); background: var(--panel-2); padding: 6px 8px 8px; }
+.graph-svg { display: block; width: 100%; height: clamp(180px, 26vh, 280px); overflow: visible; touch-action: none; user-select: none; }
+.swim-legend { display: flex; flex-wrap: wrap; gap: 4px 14px; padding: 2px 4px 6px; font-size: 12px; color: var(--muted); }
+.swim-wrap { overflow: auto; max-height: clamp(240px, 34vh, 340px); }
+.swim-svg { display: block; }
+.lg { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 5px; vertical-align: -1px; }
+.lg.k-request { background: var(--accent); }
+.lg.k-reply { background: var(--ok); }
+.lg.k-notice { background: var(--warn); }
+.lg.st-pending { background: var(--panel); border: 2px solid var(--warn); box-sizing: border-box; }
+.lg.st-delivered { background: var(--accent); }
+.lg.st-acked { background: var(--ok); }
+.lg.paused { width: 12px; height: 12px; border-radius: 2px; background: var(--danger-soft); border: 1px solid var(--danger-solid); }
+.lg.reply-line { width: 16px; height: 0; border-radius: 0; border-top: 1px dashed var(--muted); vertical-align: 3px; }
+.g-empty { fill: var(--muted); font-size: 13px; }
+
+/* graph nodes: status ring, name, runtime and status line, waiter line, unread badge */
+.g-node { cursor: grab; }
+.g-node:focus { outline: none; }
+.g-node:focus-visible .g-node-body { stroke: var(--accent); stroke-width: 3.5; }
+.g-node-body { fill: var(--panel); stroke: var(--muted); stroke-width: 2.5; }
+.g-node.human .g-node-body { stroke: var(--accent); }
+.g-node.busy .g-node-body { stroke: var(--ok); }
+.g-node.idle .g-node-body { stroke: var(--warn); }
+.g-node.offline .g-node-body { stroke: var(--danger-solid); }
+.g-node.unreg { cursor: pointer; }
+.g-node.unreg .g-node-body { stroke-dasharray: 5 4; stroke-width: 1.6; }
+.g-node.selected .g-node-body { stroke: var(--accent); stroke-width: 4; }
+.g-node.sat { cursor: default; opacity: .8; }
+.g-node.sat .g-node-body { fill: var(--panel-2); stroke-dasharray: 4 3; stroke-width: 1.2; }
+.g-name { fill: var(--text); font-size: 13px; font-weight: 650; }
+.g-sub { fill: var(--muted); font-size: 11px; }
+.g-wait { font-size: 11px; font-weight: 600; fill: var(--muted); }
+.g-wait.on { fill: var(--ok); }
+.g-badge { fill: var(--danger-solid); }
+.g-badge-tx { fill: #fff; font-size: 11px; font-weight: 700; }
+
+/* graph edges: width by count, tint by delivery state, a wide transparent hit path, a label pill at the midpoint */
+.g-edge { fill: none; stroke-linecap: round; }
+.g-edge.t-clear { stroke: var(--edge); }
+.g-edge.t-warn { stroke: var(--warn); }
+.g-edge.t-danger { stroke: var(--danger); }
+.g-edge.selected { stroke: var(--accent); }
+.g-edge.dim, .g-label.dim { opacity: .22; }
+.g-hit { fill: none; stroke: transparent; stroke-width: 16; cursor: pointer; pointer-events: stroke; }
+.g-edge-pulse { fill: none; stroke: var(--accent); pointer-events: none; animation: g-pulse 1.4s ease-out forwards; }
+@keyframes g-pulse {
+  from { stroke-opacity: .9; stroke-width: 14px; }
+  to { stroke-opacity: 0; stroke-width: 3px; }
+}
+.g-label { cursor: pointer; }
+.g-label-bg { fill: var(--panel); stroke: var(--border); stroke-width: 1; }
+.g-label.selected .g-label-bg { stroke: var(--accent); stroke-width: 1.6; }
+.g-label-main { fill: var(--text); font-size: 10.5px; font-variant-numeric: tabular-nums; }
+.g-label-sub { fill: var(--muted); font-size: 9.5px; font-variant-numeric: tabular-nums; }
+.g-label-sub.warn { fill: var(--warn); }
+.g-label-sub.danger { fill: var(--danger); }
+.arrow-clear { fill: var(--edge); }
+.arrow-warn { fill: var(--warn); }
+.arrow-danger { fill: var(--danger); }
+
+/* swimlane: lanes per participant, one column per message, reply connectors, delivery dots */
+.sw-lane { stroke: var(--border); stroke-dasharray: 3 4; }
+.sw-lane-label { fill: var(--text); font-size: 12px; cursor: pointer; }
+.sw-lane-label.human { fill: var(--accent); font-weight: 650; }
+.sw-lane-label.unreg { fill: var(--muted); font-style: italic; }
+.sw-time { fill: var(--muted); font-size: 10px; font-variant-numeric: tabular-nums; }
+.sw-band { fill: var(--danger-soft); }
+.sw-paused { fill: var(--danger); font-size: 11px; font-weight: 650; }
+.sw-col-hit { fill: transparent; cursor: pointer; }
+.sw-col:hover .sw-col-hit { fill: var(--accent-soft); }
+.sw-line { fill: none; stroke-width: 1.6; }
+.sw-line.k-request { stroke: var(--accent); }
+.sw-line.k-reply { stroke: var(--ok); }
+.sw-line.k-notice { stroke: var(--warn); }
+.sw-arrow.k-request, .sw-dot.k-request { fill: var(--accent); }
+.sw-arrow.k-reply, .sw-dot.k-reply { fill: var(--ok); }
+.sw-arrow.k-notice, .sw-dot.k-notice { fill: var(--warn); }
+.sw-state { stroke-width: 1.6; }
+.sw-state.st-pending { fill: var(--panel); stroke: var(--warn); }
+.sw-state.st-delivered { fill: var(--accent); stroke: var(--accent); }
+.sw-state.st-acked { fill: var(--ok); stroke: var(--ok); }
+.sw-reply { fill: none; stroke: var(--muted); stroke-width: 1.3; stroke-dasharray: 4 3; }
+.sw-reply-arrow { fill: var(--muted); }
+
+/* unbound-session satellites and stream filter bar */
+.filterbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-top: 8px; font-size: 13px; }
+.filterbar .pill { font-size: 12px; padding: 2px 10px; }
+.f-text { overflow-wrap: anywhere; }
+
+/* message stream */
+.stream-wrap { position: relative; flex: 1 1 auto; min-height: 120px; }
+.stream { position: absolute; inset: 0; overflow-y: auto; padding: 12px 0 16px; }
+.stream-inner { display: flex; flex-direction: column; gap: 8px; }
+.empty { padding: 40px 0; text-align: center; }
+.jump { position: absolute; right: calc(var(--gutter) + 12px); bottom: 14px; border: 0; border-radius: 999px; background: var(--accent); color: var(--on-accent); padding: 6px 14px; font-weight: 600; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2); }
+.msg { min-width: 0; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 5px 12px; box-shadow: var(--shadow); }
+.msg.paused { background: var(--danger-soft); border-color: var(--danger-solid); }
+.msg.flash { outline: 2px solid var(--accent); outline-offset: 2px; }
+.msg-head { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; font-size: 13px; line-height: 18px; }
+.route { font-weight: 600; overflow-wrap: anywhere; }
+.route .arrow { margin: 0 6px; font-weight: 400; color: var(--muted); }
+.time { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.kind-request { color: var(--accent); background: var(--accent-soft); }
+.kind-reply { color: var(--ok); background: var(--ok-soft); }
+.kind-notice { color: var(--warn); background: var(--warn-soft); }
+.badge.urgent, .badge.paused-badge { background: var(--danger-solid); color: #fff; }
+.thread-id { margin-left: auto; color: var(--muted); }
+.thread-chip { margin-left: auto; max-width: 100%; font-family: var(--mono); font-size: 12px; line-height: 18px; color: var(--muted); background: transparent; border: 1px solid var(--border); border-radius: 999px; padding: 0 8px; overflow-wrap: anywhere; text-align: left; }
+.thread-chip:hover { color: var(--accent); border-color: var(--accent); }
+.summary { margin-top: 2px; font-weight: 600; overflow-wrap: anywhere; }
+.md { margin-top: 2px; overflow-wrap: anywhere; }
+.md > :first-child { margin-top: 0; }
+.md > :last-child { margin-bottom: 0; }
+.md p { margin: 3px 0; }
+.md h3, .md h4, .md h5 { margin: 6px 0 2px; font-size: 14px; }
+.md ul, .md ol { margin: 3px 0; padding-left: 22px; }
+.md pre { margin: 4px 0; padding: 8px 10px; background: var(--code-bg); border-radius: 6px; overflow-x: auto; }
+.md pre code { font-size: 12px; white-space: pre; }
+.md code { font-family: var(--mono); font-size: 12px; background: var(--code-bg); padding: 1px 4px; border-radius: 4px; }
+.md a { color: var(--accent); }
+.refs { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+.chip { max-width: 100%; text-align: left; font-family: var(--mono); font-size: 12px; color: var(--text); background: var(--chip-bg); border: 1px solid var(--border); border-radius: 6px; padding: 2px 8px; overflow-wrap: anywhere; }
+.chip::after { content: attr(data-hint); margin-left: 8px; font-family: var(--font); font-weight: 600; color: var(--ok); }
+.msg-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; margin-top: 2px; }
+.deliv { font-size: 12px; line-height: 18px; padding: 0 8px; border-radius: 999px; white-space: nowrap; }
+.st-pending { color: var(--warn); background: var(--warn-soft); }
+.st-delivered { color: var(--accent); background: var(--accent-soft); }
+.st-acked { color: var(--ok); background: var(--ok-soft); }
+.timing { font-size: 12px; line-height: 18px; color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.timing.wait { color: var(--warn); }
+.reply-link { font-family: var(--mono); font-size: 12px; line-height: 18px; background: transparent; border: 0; color: var(--accent); padding: 0 4px; max-width: 100%; overflow-wrap: anywhere; text-align: left; }
+.reply-link:disabled { color: var(--muted); cursor: default; }
+.btn-reply { margin-left: auto; font-size: 12px; line-height: 18px; background: transparent; color: var(--muted); border: 0; border-radius: 4px; padding: 0 6px; }
+.btn-reply:hover { color: var(--accent); background: var(--accent-soft); }
+
+/* grouped-by-thread view */
+.group { display: flex; flex-direction: column; gap: 8px; }
+.group-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 6px 10px; font-size: 13px; background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; }
+.group.paused .group-head { background: var(--danger-soft); border-color: var(--danger-solid); }
+.group-body { display: flex; flex-direction: column; gap: 8px; padding-left: 12px; border-left: 2px solid var(--border); }
+
+/* human send bar */
+.sendbar { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px 10px; padding: 10px var(--gutter); background: var(--panel); border-top: 1px solid var(--border); }
+.sendbar label { display: flex; flex-direction: column; gap: 2px; font-size: 12px; color: var(--muted); min-width: 0; }
+.sendbar select, .sendbar input, .sendbar textarea { border: 1px solid var(--border); border-radius: 6px; background: var(--panel-2); padding: 6px 8px; min-width: 0; font-size: 14px; }
+.sendbar .grow { flex: 1 1 200px; }
+.sendbar textarea { width: 100%; min-height: 40px; max-height: 180px; resize: vertical; }
+.btn-send { background: var(--accent); color: var(--on-accent); border: 0; border-radius: 6px; padding: 8px 20px; font-weight: 600; align-self: flex-end; }
+.btn-send:disabled { opacity: .6; cursor: default; }
+.send-status { flex: 0 0 100%; min-height: 16px; font-size: 12px; color: var(--muted); }
+.send-status.error { color: var(--danger); }
+</style>
+</head>
+<body>
+<div id="app">
+  <header class="topbar">
+    <div class="brand">Agent Bridge</div>
+    <div class="conn" id="conn" data-state="connecting"><span class="conn-dot"></span><span id="conn-label">连接中…</span></div>
+    <div class="last-event" id="last-event"></div>
+    <div class="pills" id="pills" role="group" aria-label="消息过滤">
+      <button type="button" class="pill" data-scope="all" aria-pressed="true">全部</button>
+      <button type="button" class="pill" data-scope="unacked" aria-pressed="false">仅未确认</button>
+      <button type="button" class="pill" data-view="thread" aria-pressed="false">按 Thread</button>
+    </div>
+  </header>
+
+  <section class="metrics" id="metrics" aria-label="实时指标"></section>
+
+  <section class="banner" id="banner" hidden>
+    <div class="banner-title">循环熔断已触发：以下 Thread 在短时间内消息过多，投递已暂停。确认无误后点击「恢复」。</div>
+    <div id="banner-list"></div>
+    <div class="banner-error" id="banner-error"></div>
+  </section>
+
+  <section class="peers" id="peers" aria-label="Peer 列表"></section>
+
+  <details class="sessions" id="sessions" hidden>
+    <summary id="sessions-head"></summary>
+    <div class="sess-wrap">
+      <table class="sess-table">
+        <thead><tr><th>名称</th><th>状态</th><th>PID</th><th>工作目录</th><th>版本</th><th>最后更新</th><th>账号目录</th><th>绑定</th></tr></thead>
+        <tbody id="session-rows"></tbody>
+      </table>
+    </div>
+  </details>
+
+  <section class="graph-panel" id="graph-panel" aria-label="图谱">
+    <div class="graph-head">
+      <button type="button" class="graph-toggle" id="graph-toggle" aria-expanded="true" aria-controls="graph-body">图谱</button>
+      <span class="graph-summary" id="graph-summary"></span>
+      <div class="tabs" id="graph-tabs" role="group" aria-label="图谱视图">
+        <button type="button" class="pill" data-gview="peers" aria-pressed="true">Peer 通信关系网</button>
+        <button type="button" class="pill" data-gview="swimlane" aria-pressed="false">消息因果流</button>
+      </div>
+      <label class="graph-opt" id="graph-opt"><input type="checkbox" id="graph-sat"> 显示未绑定会话</label>
+      <button type="button" class="pill" id="graph-reset">重置布局</button>
+    </div>
+    <div class="graph-body" id="graph-body">
+      <svg id="peer-svg" class="graph-svg" viewBox="0 0 1000 296" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Peer 通信关系网">
+        <defs>
+          <marker id="mk-clear" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="10" markerHeight="10" markerUnits="userSpaceOnUse" orient="auto"><path class="arrow-clear" d="M0,0 L10,5 L0,10 z"></path></marker>
+          <marker id="mk-warn" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="10" markerHeight="10" markerUnits="userSpaceOnUse" orient="auto"><path class="arrow-warn" d="M0,0 L10,5 L0,10 z"></path></marker>
+          <marker id="mk-danger" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="10" markerHeight="10" markerUnits="userSpaceOnUse" orient="auto"><path class="arrow-danger" d="M0,0 L10,5 L0,10 z"></path></marker>
+        </defs>
+        <g id="peer-layer"></g>
+      </svg>
+      <div class="swim-view" id="swim-view" hidden>
+        <div class="swim-legend">
+          <span><i class="lg k-request"></i>请求</span>
+          <span><i class="lg k-reply"></i>回复</span>
+          <span><i class="lg k-notice"></i>通知</span>
+          <span><i class="lg st-pending"></i>待接收</span>
+          <span><i class="lg st-delivered"></i>已注入</span>
+          <span><i class="lg st-acked"></i>已确认</span>
+          <span><i class="lg paused"></i>熔断 Thread</span>
+          <span><i class="lg reply-line"></i>回复关系（reply_to）</span>
+        </div>
+        <div class="swim-wrap" id="swim-wrap">
+          <svg id="swim-svg" class="swim-svg" role="img" aria-label="消息因果流">
+            <defs>
+              <marker id="sw-mk-reply" viewBox="0 0 8 8" refX="8" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path class="sw-reply-arrow" d="M0,0 L8,4 L0,8 z"></path></marker>
+            </defs>
+            <g id="swim-layer"></g>
+          </svg>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <div class="filterbar" id="filterbar" hidden>
+    <span class="f-text" id="filter-text"></span>
+    <button type="button" class="pill" id="filter-clear">清除筛选</button>
+  </div>
+
+  <div class="stream-wrap">
+    <div class="stream" id="stream"></div>
+    <button type="button" class="jump" id="jump" hidden></button>
+  </div>
+
+  <form class="sendbar" id="send" autocomplete="off">
+    <label>收件人<select id="to"></select></label>
+    <label>类型<select id="kind"><option value="request">request</option><option value="notice">notice</option></select></label>
+    <label>Thread（可选）<input id="thread" type="text" placeholder="留空则新建"></label>
+    <textarea id="body" class="grow" rows="2" aria-label="内容" placeholder="输入内容，Ctrl+Enter 发送"></textarea>
+    <button type="submit" class="btn-send" id="send-btn">发送</button>
+    <div class="send-status" id="send-status" role="status"></div>
+  </form>
+</div>
+<script>
+(function () {
+  'use strict';
+
+  var EVENT_NAMES = ['snapshot', 'peer_updated', 'peer_rebound', 'message_created',
+    'message_delivered', 'message_acked', 'thread_paused', 'thread_resumed'];
+  var STATUS_LABEL = { busy: '🟢 活跃', idle: '🟡 空闲', offline: '🔴 离线' };
+  var STATUS_WORD = { busy: '活跃', idle: '空闲', offline: '离线' };
+  var DELIVERY_LABEL = { pending: '待接收', delivered: '已注入', acked: '已确认' };
+  var KIND_SHORT = { request: 'req', reply: 'rep', notice: 'notice' };
+  var MARKER = { 't-clear': 'mk-clear', 't-warn': 'mk-warn', 't-danger': 'mk-danger' };
+  var STREAM_LIMIT = 200;      // the snapshot window the Bridge sends; the stream never holds more
+  var SWIM_LATEST = 30;        // swimlane: the latest messages when no thread is selected
+  var SWIM_THREAD_MAX = 60;    // swimlane scoped to one thread: at most its latest messages
+  var TICK_MS = 30000;         // relative times and the /api/peers refresh
+  var PEER_DEBOUNCE_MS = 200;  // unread counts are not pushed by events, so refetch after message events
+  var RECONNECT_MS = 3000;
+  var PULSE_MS = 1400;         // an edge pulses this long after a new message on it
+  var FLASH_MS = 1800;         // a card highlighted after a swimlane or reply jump
+  var KEY_OPEN = 'agentBridge.graph.open';
+  var KEY_VIEW = 'agentBridge.graph.view';
+  var KEY_SAT = 'agentBridge.graph.sat';
+  // Graph geometry in SVG user units: nodes on an ellipse centred at (W/2, H/2); unbound sessions in a row below it.
+  var G = { W: 1000, H: 296, SAT_H: 72, RX: 392, RY: 112, NW: 176, NH: 64, SW: 150, SNH: 40 };
+
+  var state = {
+    peers: [],
+    sessions: [],
+    threads: new Map(),    // thread id -> Thread dict
+    messages: [],          // oldest first
+    byId: new Map(),       // message id -> message dict (same objects as in messages)
+    stats: null,           // server stats (snapshot.stats or GET /api/stats); null when the Bridge has none
+    statsOff: false,       // a 404 from /api/stats turns this on; the next snapshot turns it off again
+    model: null,           // graph model over the stream window, rebuilt on every render
+    layout: null,          // node name -> automatic position (SVG user units)
+    graphH: G.H,           // viewBox height of the peer graph in use
+    graphSig: null,        // what the graph last drew (see graphSignature); null until the first draw
+    scope: 'all',          // 'all' | 'unacked'  (全部 / 仅未确认)
+    grouped: false,        // 按 Thread
+    follow: true,          // stream pinned to the bottom
+    newSinceFollow: 0,
+    bannerError: '',
+    filter: null,          // null | {type:'node', name} | {type:'edge', from, to} | {type:'thread', thread}
+    notice: '',
+    noticeTimer: null,
+    graphOpen: storedFlag(KEY_OPEN, true),
+    graphView: storedText(KEY_VIEW) === 'swimlane' ? 'swimlane' : 'peers',
+    graphSat: storedFlag(KEY_SAT, false),
+    manual: new Map(),     // node name -> {x, y} after a drag (memory only)
+    pulse: new Map(),      // edge key -> time until which the edge pulses
+    drag: null,
+    suppressClick: false,
+    flashId: null,
+    flashUntil: 0,
+    flashTimer: null
+  };
+
+  var els = {
+    conn: document.getElementById('conn'),
+    connLabel: document.getElementById('conn-label'),
+    lastEvent: document.getElementById('last-event'),
+    pills: document.getElementById('pills'),
+    metrics: document.getElementById('metrics'),
+    banner: document.getElementById('banner'),
+    bannerList: document.getElementById('banner-list'),
+    bannerError: document.getElementById('banner-error'),
+    peers: document.getElementById('peers'),
+    sessions: document.getElementById('sessions'),
+    sessionsHead: document.getElementById('sessions-head'),
+    sessionRows: document.getElementById('session-rows'),
+    graphToggle: document.getElementById('graph-toggle'),
+    graphSummary: document.getElementById('graph-summary'),
+    graphTabs: document.getElementById('graph-tabs'),
+    graphOpt: document.getElementById('graph-opt'),
+    graphSat: document.getElementById('graph-sat'),
+    graphReset: document.getElementById('graph-reset'),
+    graphBody: document.getElementById('graph-body'),
+    peerSvg: document.getElementById('peer-svg'),
+    peerLayer: document.getElementById('peer-layer'),
+    swimView: document.getElementById('swim-view'),
+    swimWrap: document.getElementById('swim-wrap'),
+    swimSvg: document.getElementById('swim-svg'),
+    swimLayer: document.getElementById('swim-layer'),
+    filterbar: document.getElementById('filterbar'),
+    filterText: document.getElementById('filter-text'),
+    filterClear: document.getElementById('filter-clear'),
+    stream: document.getElementById('stream'),
+    jump: document.getElementById('jump'),
+    form: document.getElementById('send'),
+    to: document.getElementById('to'),
+    kind: document.getElementById('kind'),
+    thread: document.getElementById('thread'),
+    body: document.getElementById('body'),
+    sendBtn: document.getElementById('send-btn'),
+    sendStatus: document.getElementById('send-status')
+  };
+  // SVG elements must live in the SVG namespace. The namespace comes from the static <svg> in the markup,
+  // so the page never has to spell the namespace URI out.
+  var SVG_NS = els.peerSvg.namespaceURI;
+
+  // ---------------------------------------------------------------- storage (optional: a private window may refuse it)
+  function storedText(key) {
+    try { return window.localStorage.getItem(key); } catch (err) { return null; }
+  }
+  function storedFlag(key, fallback) {
+    var raw = storedText(key);
+    return raw === null ? fallback : raw === '1';
+  }
+  function storeText(key, value) {
+    try { window.localStorage.setItem(key, value); } catch (err) { /* not remembered; the page still works */ }
+  }
+
+  // ---------------------------------------------------------------- DOM helpers
+  // Text always goes in through textContent or a text node; attributes through setAttribute.
+  function h(tag, attrs, children) {
+    var node = document.createElement(tag);
+    Object.keys(attrs || {}).forEach(function (name) {
+      var value = attrs[name];
+      if (value === undefined || value === null || value === false) return;
+      if (name === 'text') node.textContent = String(value);
+      else node.setAttribute(name, String(value));
+    });
+    (children || []).forEach(function (child) {
+      if (child === undefined || child === null || child === false) return;
+      node.appendChild(typeof child === 'object' ? child : document.createTextNode(String(child)));
+    });
+    return node;
+  }
+
+  // SVG element helper. `text` becomes a text node, so a <title> child can be appended afterwards.
+  function sv(tag, attrs, text) {
+    var node = document.createElementNS(SVG_NS, tag);
+    Object.keys(attrs || {}).forEach(function (name) {
+      var value = attrs[name];
+      if (value === undefined || value === null || value === false) return;
+      node.setAttribute(name, String(value));
+    });
+    if (text !== undefined && text !== null) node.appendChild(document.createTextNode(String(text)));
+    return node;
+  }
+
+  function appendAll(node, children) {
+    children.forEach(function (child) { if (child) node.appendChild(child); });
+    return node;
+  }
+
+  function readJson(res) {
+    return res.json().catch(function () { return null; });
+  }
+
+  function errorText(res, data) {
+    if (data && data.error) return data.error + '：' + (data.detail || '');
+    return '请求失败（HTTP ' + res.status + '）';
+  }
+
+  function setHidden(node, flag) {
+    if (flag) node.setAttribute('hidden', '');
+    else node.removeAttribute('hidden');
+  }
+
+  function clamp(v, lo, hi) { return Math.min(hi, Math.max(lo, v)); }
+  function round1(v) { return Math.round(v * 10) / 10; }
+  function short(text, max) {
+    var s = String(text);
+    return s.length > max ? s.slice(0, max - 1) + '…' : s;
+  }
+
+  // ---------------------------------------------------------------- time helpers
+  function pad2(n) { return (n < 10 ? '0' : '') + n; }
+  function hms(d) { return pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds()); }
+  function hm(iso) {
+    var d = new Date(iso);
+    return isNaN(d.getTime()) ? '' : pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+  }
+  function fullStamp(d) {
+    return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) + ' ' + hms(d);
+  }
+  function stampTitle(iso) {
+    var d = new Date(iso);
+    return isNaN(d.getTime()) ? String(iso) : fullStamp(d) + '（本地时间）';
+  }
+  // HH:MM:SS for today, MM-DD HH:MM:SS otherwise.
+  function msgTime(iso) {
+    var d = new Date(iso);
+    if (isNaN(d.getTime())) return String(iso || '');
+    var now = new Date();
+    var sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() &&
+      d.getDate() === now.getDate();
+    return sameDay ? hms(d) : pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) + ' ' + hms(d);
+  }
+  function relTime(iso) {
+    var t = Date.parse(iso);
+    if (isNaN(t)) return '时间未知';
+    var sec = Math.floor((Date.now() - t) / 1000);
+    if (sec < 60) return '刚刚';  // a negative age (clock skew) also lands here
+    var min = Math.floor(sec / 60);
+    if (min < 60) return min + ' 分钟前';
+    var hr = Math.floor(min / 60);
+    if (hr < 24) return hr + ' 小时前';
+    return Math.floor(hr / 24) + ' 天前';
+  }
+  // Seconds between two Bridge stamps. The stamps have whole seconds, so deltas are whole seconds too.
+  function secsBetween(from, to) {
+    var a = Date.parse(from), b = Date.parse(to);
+    return isNaN(a) || isNaN(b) ? NaN : Math.max(0, (b - a) / 1000);
+  }
+  function fmtSec(sec, decimal) {
+    if (!isFinite(sec)) return '—';
+    if (decimal) return (Math.round(sec * 10) / 10).toFixed(1) + 's';
+    var s = Math.round(sec);
+    if (s < 60) return s + 's';
+    var min = Math.floor(s / 60);
+    return min + 'm' + pad2(s - min * 60) + 's';
+  }
+  function tickSeen() {
+    var nodes = document.querySelectorAll('[data-seen]');
+    for (var i = 0; i < nodes.length; i += 1) {
+      nodes[i].textContent = relTime(nodes[i].getAttribute('data-seen'));
+    }
+  }
+
+  // ---------------------------------------------------------------- safe Markdown
+  // Every piece of input is escaped first; the renderer only adds its own fixed tags on top
+  // of escaped text. Code spans are lifted into placeholders (a NUL that is stripped from the
+  // input first) before bold/italic/link are applied, and restored last.
+  var SENTINEL = '\u0000';
+  var ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+  var INLINE_RE = /\[([^\]\n]+)\]\((https?:\/\/[^\s()\u0000]+)\)|\*\*([^*\n]+?)\*\*|\*(?!\s)([^*\n]+?)\*|(https?:\/\/(?:(?!&(?:quot|#39|gt|lt);)[^\s<\u0000])+)/gi;
+  var TRAILING_PUNCT = /[.,;:!?)\]}]+$/;
+  var FENCE_RE = /^\s*```/;
+  var FENCE_CLOSE_RE = /^\s*```\s*$/;
+  var HEADING_RE = /^(#{1,3})\s+(.+)$/;
+  var BULLET_RE = /^\s*[-*]\s+(.*)$/;
+  var NUMBER_RE = /^\s*\d+\.\s+(.*)$/;
+
+  function escapeHtml(value) {
+    return String(value).replace(/[&<>"']/g, function (ch) { return ESCAPES[ch]; });
+  }
+
+  function renderMarkdown(source) {
+    var held = [];
+    function hold(html) {
+      held.push(html);
+      return SENTINEL + (held.length - 1) + SENTINEL;
+    }
+    function anchor(url, label) {
+      return '<a href="' + url + '" target="_blank" rel="noopener noreferrer">' + label + '</a>';
+    }
+    function inline(text) {
+      var lifted = text.replace(/`([^`\n]+)`/g, function (_, code) {
+        return hold('<code>' + code + '</code>');
+      });
+      return lifted.replace(INLINE_RE, function (match, linkText, linkUrl, boldText, italicText, bareUrl) {
+        if (linkUrl !== undefined) return anchor(linkUrl, linkText);
+        if (boldText !== undefined) return '<strong>' + boldText + '</strong>';
+        if (italicText !== undefined) return '<em>' + italicText + '</em>';
+        // Bare URL: sentence punctuation after it stays outside the link.
+        var trail = TRAILING_PUNCT.exec(bareUrl);
+        var url = trail ? bareUrl.slice(0, bareUrl.length - trail[0].length) : bareUrl;
+        if (!/^https?:\/\/./i.test(url)) return bareUrl;
+        return anchor(url, url) + (trail ? trail[0] : '');
+      });
+    }
+    function isBlank(line) { return /^\s*$/.test(line); }
+    function isBlock(line) {
+      return FENCE_RE.test(line) || HEADING_RE.test(line) || BULLET_RE.test(line) || NUMBER_RE.test(line);
+    }
+
+    var lines = escapeHtml(String(source == null ? '' : source).replace(/\u0000/g, ''))
+      .replace(/\r\n?/g, '\n').split('\n');
+    var out = [];
+    var i = 0;
+    while (i < lines.length) {
+      var line = lines[i];
+      if (isBlank(line)) { i += 1; continue; }
+      if (FENCE_RE.test(line)) {
+        var code = [];
+        i += 1;
+        while (i < lines.length && !FENCE_CLOSE_RE.test(lines[i])) { code.push(lines[i]); i += 1; }
+        i += 1;  // closing fence, or the end of the text
+        out.push('<pre><code>' + code.join('\n') + '</code></pre>');
+        continue;
+      }
+      var heading = HEADING_RE.exec(line);
+      if (heading) {
+        var tag = 'h' + (heading[1].length + 2);  // # -> h3, ## -> h4, ### -> h5
+        out.push('<' + tag + '>' + inline(heading[2]) + '</' + tag + '>');
+        i += 1;
+        continue;
+      }
+      if (BULLET_RE.test(line) || NUMBER_RE.test(line)) {
+        var ordered = !BULLET_RE.test(line);
+        var itemRe = ordered ? NUMBER_RE : BULLET_RE;
+        var items = [];
+        while (i < lines.length && itemRe.test(lines[i])) {
+          items.push('<li>' + inline(itemRe.exec(lines[i])[1]) + '</li>');
+          i += 1;
+        }
+        out.push((ordered ? '<ol>' : '<ul>') + items.join('') + (ordered ? '</ol>' : '</ul>'));
+        continue;
+      }
+      var para = [];
+      while (i < lines.length && !isBlank(lines[i]) && !isBlock(lines[i])) {
+        para.push(inline(lines[i]));
+        i += 1;
+      }
+      out.push('<p>' + para.join('<br>') + '</p>');
+    }
+    return out.join('').replace(/\u0000(\d+)\u0000/g, function (_, n) { return held[Number(n)]; });
+  }
+
+  // ---------------------------------------------------------------- messages: recipients, filters, timing
+  // Recipients of a message come from its delivery rows: a direct send has one, a broadcast has one per
+  // peer that was registered at send time. Every graph edge and every filter uses this one definition.
+  function recipientsOf(m) {
+    var out = [];
+    (m.deliveries || []).forEach(function (d) { if (out.indexOf(d.peer) === -1) out.push(d.peer); });
+    if (!out.length && m.to && m.to !== '*') out.push(m.to);
+    return out;
+  }
+
+  function deliveryFor(m, name) {
+    var found = null;
+    (m.deliveries || []).some(function (d) {
+      if (d.peer === name) { found = d; return true; }
+      return false;
+    });
+    return found;
+  }
+
+  function involves(m, name) {
+    return m.from === name || recipientsOf(m).indexOf(name) !== -1;
+  }
+
+  function matchesFilter(m) {
+    var f = state.filter;
+    if (!f) return true;
+    if (f.type === 'node') return involves(m, f.name);
+    if (f.type === 'edge') return m.from === f.from && recipientsOf(m).indexOf(f.to) !== -1;
+    if (f.type === 'thread') return m.thread === f.thread;
+    return true;
+  }
+
+  function filterKey(f) {
+    if (!f) return '';
+    return [f.type, f.name || '', f.from || '', f.to || '', f.thread || ''].join('\u0001');
+  }
+
+  function isUnacked(m) {
+    return (m.deliveries || []).some(function (d) { return d.state !== 'acked'; });
+  }
+
+  function isThreadPaused(thread) {
+    var t = state.threads.get(thread);
+    return !!(t && t.paused);
+  }
+
+  function hasPending(m) {
+    return (m.deliveries || []).some(function (d) { return d.state === 'pending'; });
+  }
+
+  function deliveryTiming(m, d) {
+    var parts = [];
+    if (d.delivered_at) parts.push('投递 +' + fmtSec(secsBetween(m.created_at, d.delivered_at)));
+    else parts.push('待投递 · 已等 ' + fmtSec(secsBetween(m.created_at, new Date().toISOString())));
+    if (d.acked_at) parts.push('确认 +' + fmtSec(secsBetween(m.created_at, d.acked_at)));
+    return parts.join(' · ');
+  }
+
+  // "投递 +1s · 确认 +4s" for one recipient; for a broadcast, how many have it and the slowest delivery.
+  function timingText(m) {
+    var ds = m.deliveries || [];
+    if (!ds.length) return '';
+    if (ds.length === 1) return deliveryTiming(m, ds[0]);
+    var delivered = 0, acked = 0, slowest = null;
+    ds.forEach(function (d) {
+      if (d.delivered_at) {
+        delivered += 1;
+        var s = secsBetween(m.created_at, d.delivered_at);
+        if (slowest === null || s > slowest) slowest = s;
+      }
+      if (d.acked_at) acked += 1;
+    });
+    return '投递 ' + delivered + '/' + ds.length + (slowest !== null ? ' +' + fmtSec(slowest) : '') +
+      ' · 确认 ' + acked + '/' + ds.length;
+  }
+
+  function timingTitle(m) {
+    return (m.deliveries || []).map(function (d) { return d.peer + '：' + deliveryTiming(m, d); }).join('\n');
+  }
+
+  // ---------------------------------------------------------------- graph model
+  // One model over the stream window, used by the peer graph, the swimlane and the peer cards.
+  // An edge is (from, recipient) for each delivery; a broadcast contributes one edge per recipient.
+  function buildModel(msgs) {
+    var peerByName = new Map();
+    state.peers.forEach(function (p) { peerByName.set(p.peer, p); });
+    var names = ['human'];
+    state.peers.map(function (p) { return p.peer; }).filter(function (n) { return n !== 'human'; }).sort()
+      .forEach(function (n) { names.push(n); });
+    var extra = [];
+    msgs.forEach(function (m) {
+      [m.from].concat(recipientsOf(m)).forEach(function (n) {
+        if (n !== 'human' && !peerByName.has(n) && extra.indexOf(n) === -1) extra.push(n);
+      });
+    });
+    names = names.concat(extra.sort());
+
+    var counts = new Map();
+    names.forEach(function (n) { counts.set(n, { sent: 0, recv: 0 }); });
+    var edges = new Map();
+    var unacked = 0;
+    msgs.forEach(function (m) {
+      var rs = recipientsOf(m);
+      if (counts.has(m.from)) counts.get(m.from).sent += 1;
+      rs.forEach(function (r) {
+        if (counts.has(r)) counts.get(r).recv += 1;
+        var key = m.from + '\u0001' + r;
+        var e = edges.get(key);
+        if (!e) {
+          e = { from: m.from, to: r, count: 0, kinds: {}, pending: 0, unacked: 0, lat: 0, latN: 0 };
+          edges.set(key, e);
+        }
+        e.count += 1;
+        e.kinds[m.kind] = (e.kinds[m.kind] || 0) + 1;
+        var d = deliveryFor(m, r);
+        var st = d ? d.state : 'pending';
+        if (st === 'pending') e.pending += 1;
+        if (st !== 'acked') { e.unacked += 1; unacked += 1; }
+        if (d && d.delivered_at) {
+          e.lat += secsBetween(m.created_at, d.delivered_at);
+          e.latN += 1;
+        }
+      });
+    });
+
+    var nodes = names.map(function (name) {
+      var p = peerByName.get(name) || null;
+      var c = counts.get(name);
+      return {
+        name: name,
+        peer: p,
+        kind: name === 'human' ? 'human' : (p ? 'peer' : 'unreg'),
+        sent: c.sent,
+        recv: c.recv
+      };
+    });
+    var byName = new Map();
+    nodes.forEach(function (n) { byName.set(n.name, n); });
+
+    var bound = new Set(state.peers.map(function (p) { return p.handle; }));
+    var sats = state.sessions.filter(function (r) { return r.alive && !bound.has(r.sessionId); });
+    sats.sort(function (a, b) { return String(a.name || a.sessionId).localeCompare(String(b.name || b.sessionId)); });
+
+    return {
+      nodes: nodes,
+      byName: byName,
+      edges: Array.from(edges.values()),
+      sats: sats,
+      unacked: unacked
+    };
+  }
+
+  function edgeTint(e) {
+    if (e.pending > 0) return 't-danger';
+    return e.unacked > 0 ? 't-warn' : 't-clear';
+  }
+
+  function edgeWidth(e) {
+    return (1.6 + Math.min(4.4, Math.sqrt(e.count) * 1.5)).toFixed(2);
+  }
+
+  function kindsText(e) {
+    return ['request', 'reply', 'notice']
+      .filter(function (k) { return e.kinds[k]; })
+      .map(function (k) { return e.kinds[k] + ' ' + KIND_SHORT[k]; })
+      .join(' · ');
+  }
+
+  function edgeLabelLines(e) {
+    var first = e.count + ' 条' + (kindsText(e) ? ' · ' + kindsText(e) : '');
+    var second = [];
+    if (e.unacked > 0) second.push('未确认 ' + e.unacked);
+    if (e.latN > 0) second.push('投递 ' + fmtSec(e.lat / e.latN));
+    var lines = [{ text: first, cls: 'g-label-main', px: 10.5 }];
+    if (second.length) {
+      lines.push({ text: second.join(' · '), cls: 'g-label-sub' + (e.pending > 0 ? ' danger' : (e.unacked > 0 ? ' warn' : '')), px: 9.5 });
+    }
+    return lines;
+  }
+
+  function edgeTitle(e) {
+    var lines = [e.from + ' → ' + e.to, e.count + ' 条消息' + (kindsText(e) ? '（' + kindsText(e) + '）' : '')];
+    if (e.unacked) lines.push('未确认 ' + e.unacked + '（待接收 ' + e.pending + '）');
+    if (e.latN) lines.push('平均投递 ' + fmtSec(e.lat / e.latN, true));
+    lines.push('点击：只看这条连线上的消息');
+    return lines.join('\n');
+  }
+
+  function textWidth(text, px) {
+    var w = 0;
+    for (var i = 0; i < text.length; i += 1) w += text.charCodeAt(i) > 255 ? px : px * 0.6;
+    return w;
+  }
+
+  // Balanced layout: nodes on an ellipse, the human first at the top, the rest clockwise by name.
+  function layoutFor(nodes) {
+    var n = nodes.length || 1;
+    var pos = new Map();
+    nodes.forEach(function (node, i) {
+      var a = -Math.PI / 2 + (2 * Math.PI * i) / n;
+      pos.set(node.name, { x: G.W / 2 + G.RX * Math.cos(a), y: G.H / 2 + G.RY * Math.sin(a) });
+    });
+    return pos;
+  }
+
+  function posOf(name) {
+    return state.manual.get(name) || (state.layout && state.layout.get(name)) || { x: G.W / 2, y: G.H / 2 };
+  }
+
+  // Where the ray from the centre c towards (tx, ty) leaves the rectangle of half sizes hw, hh.
+  function rimPoint(c, tx, ty, hw, hh) {
+    var dx = tx - c.x, dy = ty - c.y;
+    if (dx === 0 && dy === 0) return { x: c.x, y: c.y };
+    var t = Math.min(dx ? hw / Math.abs(dx) : Infinity, dy ? hh / Math.abs(dy) : Infinity);
+    return { x: c.x + dx * t, y: c.y + dy * t };
+  }
+
+  // A -> B and B -> A bow to opposite sides: the normal of each direction flips with the direction.
+  function edgeGeom(a, b) {
+    var hw = G.NW / 2, hh = G.NH / 2;
+    var dx = b.x - a.x, dy = b.y - a.y;
+    var len = Math.hypot(dx, dy) || 1;
+    var bow = Math.min(110, 30 + len * 0.13);
+    var mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+    var cx = mx - (dy / len) * bow;
+    var cy = my + (dx / len) * bow;
+    var s = rimPoint(a, cx, cy, hw, hh);
+    var e = rimPoint(b, cx, cy, hw, hh);
+    return {
+      d: 'M' + round1(s.x) + ',' + round1(s.y) + ' Q' + round1(cx) + ',' + round1(cy) + ' ' + round1(e.x) + ',' + round1(e.y),
+      mid: { x: 0.25 * s.x + 0.5 * cx + 0.25 * e.x, y: 0.25 * s.y + 0.5 * cy + 0.25 * e.y },
+      s: s, c: { x: cx, y: cy }, e: e
+    };
+  }
+
+  // A message from a peer to itself: a small loop on the right of the node.
+  function loopGeom(a) {
+    var hw = G.NW / 2, r = a.x + hw, top = a.y - 12, bottom = a.y + 12;
+    return {
+      d: 'M' + round1(r) + ',' + round1(top) + ' C' + round1(r + 80) + ',' + round1(a.y - 64) + ' ' +
+        round1(r + 80) + ',' + round1(a.y + 34) + ' ' + round1(r) + ',' + round1(bottom),
+      mid: { x: r + 60, y: a.y - 11 }
+    };
+  }
+
+  // ---------------------------------------------------------------- peers
+  // The time on a peer card. A claude peer bound to a live native session (sessionId == handle) shows
+  // that session's updatedAt (ms epoch): last_seen_at does not move while the session runs.
+  function seenBasis(p) {
+    var live = null;
+    if (p.runtime === 'claude') {
+      state.sessions.some(function (r) {
+        if (r.alive && r.sessionId === p.handle) live = r;
+        return live !== null;
+      });
+    }
+    var ms = live ? Number(live.updatedAt) : 0;
+    var at = new Date(ms);
+    if (ms > 0 && !isNaN(at.getTime())) return { iso: at.toISOString(), label: '会话最后更新' };
+    return { iso: p.last_seen_at, label: '最后见到' };
+  }
+
+  function peerCard(p) {
+    var attn = (p.status === 'idle' || p.status === 'offline') && p.unread_count > 0;
+    var seen = seenBasis(p);
+    var node = state.model && state.model.byName.get(p.peer);
+    var meta = [];
+    if (p.pid !== null && p.pid !== undefined) meta.push('pid ' + p.pid);
+    if (typeof p.wake_seq === 'number') meta.push('wake ' + p.wake_seq);
+    meta.push('发 ' + (node ? node.sent : 0) + ' / 收 ' + (node ? node.recv : 0));
+    var foot = [h('span', { class: 'handle', title: p.handle, text: String(p.handle).slice(0, 8) })];
+    if (typeof p.waiter_active === 'boolean') {
+      foot.push(h('span', {
+        class: 'wait-pill' + (p.waiter_active ? ' on' : ''),
+        title: p.waiter_active ? '这个 Peer 的 waiter 正在监听' : '没有 waiter 在监听；消息留在队列里',
+        text: p.waiter_active ? '监听中' : '无 waiter'
+      }));
+    }
+    foot.push(h('span', {
+      class: 'unread' + (attn ? ' hot' : ''),
+      title: attn ? '空闲或离线且有未确认消息，需要处理' : undefined,
+      text: '未确认 ' + p.unread_count
+    }));
+    return h('article', { class: 'peer' + (attn ? ' attn' : ''), 'data-peer': p.peer, 'data-status': p.status }, [
+      h('div', { class: 'peer-top' }, [
+        h('span', { class: 'peer-name', title: p.peer, text: p.peer }),
+        h('span', { class: 'badge', text: p.runtime })
+      ]),
+      h('div', { class: 'peer-status', title: seen.label + ' ' + stampTitle(seen.iso) }, [
+        h('span', { text: STATUS_LABEL[p.status] || p.status }),
+        ' · ',
+        h('span', { 'data-seen': seen.iso, text: relTime(seen.iso) })
+      ]),
+      h('div', { class: 'peer-ws', title: p.workspace, text: p.workspace }),
+      h('div', { class: 'peer-meta', text: meta.join(' · ') }),
+      h('div', { class: 'peer-foot' }, foot)
+    ]);
+  }
+
+  function renderPeers() {
+    if (!state.peers.length) {
+      els.peers.replaceChildren(h('div', { class: 'muted', text: '还没有注册的 Peer' }));
+      return;
+    }
+    els.peers.replaceChildren.apply(els.peers, state.peers.map(peerCard));
+  }
+
+  // Native Claude sessions in an inspector: all alive rows, the unbound count in the summary, dead rows counted.
+  function renderSessions() {
+    var bound = new Map(state.peers.map(function (p) { return [p.handle, p.peer]; }));
+    var alive = [];
+    var dead = 0;
+    state.sessions.forEach(function (r) { if (r.alive) alive.push(r); else dead += 1; });
+    var unbound = alive.filter(function (r) { return !bound.has(r.sessionId); }).length;
+    els.sessions.hidden = alive.length === 0 && dead === 0;
+    if (els.sessions.hidden) return;
+    els.sessionsHead.textContent = '未绑定 Peer 的 Claude 会话：' + unbound + ' 个' +
+      '（存活 ' + alive.length + ' 个' + (dead ? '，已失效 ' + dead + ' 个' : '') + '），点击展开';
+    alive.sort(function (a, b) { return (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0); });
+    els.sessionRows.replaceChildren.apply(els.sessionRows, alive.map(function (r) {
+      var ms = Number(r.updatedAt);
+      var at = new Date(ms);
+      var iso = ms > 0 && !isNaN(at.getTime()) ? at.toISOString() : null;
+      var peerName = bound.get(r.sessionId);
+      return h('tr', {}, [
+        h('td', { text: r.name || String(r.sessionId || '').slice(0, 8) || '未命名' }),
+        h('td', { text: r.status || '—' }),
+        h('td', { text: r.pid === null || r.pid === undefined ? '—' : String(r.pid) }),
+        h('td', { class: 'wrap', text: r.cwd || '—' }),
+        h('td', { text: r.version || '—' }),
+        iso ? h('td', { 'data-seen': iso, text: relTime(iso) }) : h('td', { text: '—' }),
+        h('td', { class: 'wrap', text: r.account_dir || '—' }),
+        h('td', { text: peerName ? '绑定 ' + peerName : '未绑定' })
+      ]);
+    }));
+  }
+
+  function renderSendTargets() {
+    var names = state.peers.map(function (p) { return p.peer; });
+    var key = names.join('\u0001');
+    if (els.to.getAttribute('data-key') === key) return;  // same peers: keep the operator's choice as is
+    var current = els.to.value;
+    var options = names.map(function (n) { return h('option', { value: n, text: n }); });
+    options.push(h('option', { value: '*', text: '* 广播' }));
+    els.to.replaceChildren.apply(els.to, options);
+    els.to.setAttribute('data-key', key);
+    if (current && (current === '*' || names.indexOf(current) !== -1)) els.to.value = current;
+    else els.to.value = names.length ? names[0] : '*';
+  }
+
+  // ---------------------------------------------------------------- metrics strip
+  // Server values (stats) when the Bridge sends them; otherwise counted from the stream window and marked "窗口".
+  // An absent value shows as a dash, never as zero.
+  function metricChip(m) {
+    var value = m.value === null || m.value === undefined ? '—' : String(m.value);
+    var parts = [
+      h('span', { class: 'mk', text: m.label }),
+      h('span', { class: 'mv', text: value })
+    ];
+    if (m.win && m.value !== null && m.value !== undefined) parts.push(h('span', { class: 'mw', text: '窗口' }));
+    return h('span', { class: 'metric' + (m.alert ? ' alert' : ''), title: m.title }, parts);
+  }
+
+  function renderMetrics() {
+    var msgs = state.messages;
+    var st = state.stats || {};
+    var dl = st.deliveries || {};
+    var win = { pending: 0, delivered: 0, acked: 0 };
+    var dSum = 0, dN = 0, aSum = 0, aN = 0;
+    msgs.forEach(function (m) {
+      (m.deliveries || []).forEach(function (d) {
+        if (win[d.state] !== undefined) win[d.state] += 1;
+        if (d.delivered_at) { dSum += secsBetween(m.created_at, d.delivered_at); dN += 1; }
+        if (d.acked_at) { aSum += secsBetween(m.created_at, d.acked_at); aN += 1; }
+      });
+    });
+    var alive = state.sessions.filter(function (r) { return r.alive; }).length;
+    var pausedWin = 0;
+    state.threads.forEach(function (t) { if (t.paused) pausedWin += 1; });
+    var waitersKnown = state.peers.some(function (p) { return typeof p.waiter_active === 'boolean'; });
+    var waitersWin = state.peers.filter(function (p) { return p.waiter_active === true; }).length;
+    // pick: the server value when it is a number, else the window value (null means not known).
+    function pick(server, windowValue) {
+      if (typeof server === 'number') return { value: server, win: false };
+      return { value: windowValue, win: windowValue !== null };
+    }
+    var total = pick(st.total_messages, msgs.length);
+    var pending = pick(dl.pending, win.pending);
+    var delivered = pick(dl.delivered, win.delivered);
+    var acked = pick(dl.acked, win.acked);
+    var waiters = pick(st.active_waiters, waitersKnown ? waitersWin : null);
+    var sse = pick(st.sse_clients, null);
+    var paused = pick(st.paused_threads, pausedWin);
+    var lat = null;
+    if (dN || aN) lat = (dN ? fmtSec(dSum / dN, true) : '—') + ' / ' + (aN ? fmtSec(aSum / aN, true) : '—');
+    var serverNote = '服务端全局统计';
+    var windowNote = '最近窗口内统计（服务端统计未提供）';
+    function chip(label, p, desc, alert) {
+      return metricChip({
+        label: label, value: p.value, win: p.win, alert: alert,
+        title: desc + '；' + (p.win ? windowNote : serverNote)
+      });
+    }
+    els.metrics.replaceChildren(
+      chip('总消息', total, '消息总数'),
+      chip('待接收', pending, '尚未注入给接收方的投递'),
+      chip('已注入未确认', delivered, '已注入但还没有确认的投递'),
+      chip('已确认', acked, '已确认的投递'),
+      chip('活跃 Waiter', waiters, '正在长轮询等待消息的 Peer 数'),
+      chip('SSE 连接', sse, '当前打开的事件流连接数'),
+      metricChip({ label: '存活 Claude 会话', value: alive, win: false, title: '本机存活的原生 Claude 会话（sessions/*.json）' }),
+      chip('熔断 Thread', paused, '被循环熔断暂停的 Thread', paused.value > 0),
+      metricChip({
+        label: '平均投递/确认耗时', value: lat, win: lat !== null,
+        title: '窗口内 created_at 到 delivered_at / acked_at 的平均值（秒，按整秒计）'
+      })
+    );
+  }
+
+  // ---------------------------------------------------------------- graph panel
+  // Pulses are kept only while they run; expired ones are dropped, so the map cannot grow with traffic.
+  function prunePulse(now) {
+    state.pulse.forEach(function (until, key) {
+      if (until <= now) state.pulse.delete(key);
+    });
+  }
+
+  // Everything the graph draws, as one string. renderGraph leaves the DOM alone when this equals the last drawn
+  // string, so a live update that changes nothing on screen does not replace a node under the pointer.
+  function graphSignature(model, swim) {
+    prunePulse(Date.now());
+    var pulsing = [];
+    state.pulse.forEach(function (until, key) { pulsing.push(key); });
+    var parts = [swim, state.graphSat, state.filter, Array.from(state.manual.entries()), pulsing.sort(),
+      model.nodes, model.edges, model.sats, model.unacked];
+    if (swim) {  // the swimlane also draws delivery states and paused threads, which the model does not carry
+      parts.push(state.messages.map(function (m) {
+        return [m.id, m.thread, (m.deliveries || []).map(function (d) { return [d.peer, d.state, d.delivered_at, d.acked_at]; })];
+      }));
+      parts.push(Array.from(state.threads.values()).filter(function (t) { return t.paused; }).map(function (t) { return t.thread; }));
+    }
+    return JSON.stringify(parts);
+  }
+
+  function renderGraph() {
+    var model = state.model;
+    var swim = state.graphView === 'swimlane';
+    els.graphSummary.textContent = state.messages.length
+      ? model.nodes.length + ' 个节点 · ' + model.edges.length + ' 条连线 · 最近 ' + state.messages.length + ' 条 · 未确认 ' + model.unacked
+      : '还没有消息';
+    els.graphToggle.setAttribute('aria-expanded', String(state.graphOpen));
+    els.graphBody.hidden = !state.graphOpen;
+    els.graphTabs.querySelectorAll('button').forEach(function (b) {
+      b.setAttribute('aria-pressed', String(b.getAttribute('data-gview') === state.graphView));
+    });
+    els.graphOpt.hidden = swim;
+    els.graphReset.hidden = swim;
+    els.graphSat.checked = state.graphSat;
+    if (!state.graphOpen) return;
+    if (state.drag && state.drag.moved) return;  // mid-drag: the drag itself redraws the layer; a render follows the pointer-up
+    setHidden(els.peerSvg, swim);  // SVG elements have no hidden property, so the attribute is set directly
+    setHidden(els.swimView, !swim);
+    var sig = graphSignature(model, swim);
+    if (sig === state.graphSig) return;  // nothing the graph draws has changed: keep the DOM and any click in progress
+    state.graphSig = sig;
+    if (swim) renderSwimlane(model);
+    else renderPeerGraph(model);
+  }
+
+  function renderPeerGraph(model) {
+    var sats = state.graphSat ? model.sats : [];
+    var H = sats.length ? G.H + G.SAT_H : G.H;
+    state.layout = layoutFor(model.nodes);
+    state.graphH = H;
+    els.peerSvg.setAttribute('viewBox', '0 0 ' + G.W + ' ' + H);
+    var filter = state.filter;
+    var now = Date.now();
+    var edgesG = sv('g'), pulseG = sv('g'), labelG = sv('g'), hitG = sv('g'), nodeG = sv('g'), satG = sv('g');
+
+    // Labels are placed greedily, in model order: the curve midpoint first, then points further along the
+    // curve, skipping any spot that would overlap a node or an earlier label. The selected label is drawn last.
+    var nodeBoxes = model.nodes.map(function (node) {
+      var p = posOf(node.name);
+      return { x: p.x - G.NW / 2 - 4, y: p.y - G.NH / 2 - 4, w: G.NW + 8, h: G.NH + 8 };
+    });
+    var placed = [];
+    var labels = [];
+    model.edges.forEach(function (e, idx) {
+      var a = posOf(e.from), b = posOf(e.to);
+      var geo = e.from === e.to ? loopGeom(a) : edgeGeom(a, b);
+      var tint = edgeTint(e);
+      var sel = !!filter && filter.type === 'edge' && filter.from === e.from && filter.to === e.to;
+      var dim = !!filter && !sel && (filter.type === 'edge' ||
+        (filter.type === 'node' && e.from !== filter.name && e.to !== filter.name));
+      var cls = (sel ? ' selected' : '') + (dim ? ' dim' : '');
+      edgesG.appendChild(sv('path', {
+        class: 'g-edge ' + tint + cls, d: geo.d, 'stroke-width': edgeWidth(e), 'marker-end': 'url(#' + MARKER[tint] + ')'
+      }));
+      if ((state.pulse.get(e.from + '\u0001' + e.to) || 0) > now) {
+        pulseG.appendChild(sv('path', { class: 'g-edge-pulse', d: geo.d, 'stroke-width': edgeWidth(e) }));
+      }
+      var parts = labelBox(e, geo, nodeBoxes, placed, H);
+      labels.push({ sel: sel, node: edgeLabel(e, parts, idx, sel, dim) });
+      var hit = sv('path', { class: 'g-hit', d: geo.d, 'data-edge-idx': idx });
+      hit.appendChild(sv('title', {}, edgeTitle(e)));
+      hitG.appendChild(hit);
+    });
+    labels.sort(function (x, y) { return (x.sel ? 1 : 0) - (y.sel ? 1 : 0); });
+    labels.forEach(function (l) { labelG.appendChild(l.node); });
+
+    model.nodes.forEach(function (node) {
+      nodeG.appendChild(nodeGroup(node, posOf(node.name), filter));
+    });
+    sats.forEach(function (r, i) {
+      satG.appendChild(satGroup(r, G.W * (i + 1) / (sats.length + 1), G.H + 36));
+    });
+    if (!model.edges.length) {
+      labelG.appendChild(sv('text', { class: 'g-empty', x: G.W / 2, y: G.H / 2 + 4, 'text-anchor': 'middle' }, '窗口内还没有消息连线'));
+    }
+    els.peerLayer.replaceChildren(edgesG, pulseG, labelG, hitG, nodeG, satG);
+  }
+
+  // Candidate spots for a label: positions along the curve, each shifted sideways off the curve.
+  var LABEL_T = [0.5, 0.36, 0.64, 0.22, 0.78, 0.1, 0.9, 0.3, 0.7];
+  var LABEL_OFF = [0, 16, -16, 32, -32, 48, -48, 64, -64];
+
+  // Area where a label box sits on top of the given boxes (each box grown by 1 px so near-touching counts).
+  function overlapArea(box, list) {
+    var total = 0;
+    list.forEach(function (o) {
+      var w = Math.min(box.x + box.w, o.x + o.w) - Math.max(box.x, o.x) + 2;
+      var h = Math.min(box.y + box.h, o.y + o.h) - Math.max(box.y, o.y) + 2;
+      if (w > 0 && h > 0) total += w * h;
+    });
+    return total;
+  }
+
+  function quadAt(geo, t) {
+    var u = 1 - t;
+    return {
+      x: u * u * geo.s.x + 2 * u * t * geo.c.x + t * t * geo.e.x,
+      y: u * u * geo.s.y + 2 * u * t * geo.c.y + t * t * geo.e.y
+    };
+  }
+
+  // Unit normal of the curve at t (the derivative of the quadratic, rotated a quarter turn).
+  function normalAt(geo, t) {
+    var dx = 2 * (1 - t) * (geo.c.x - geo.s.x) + 2 * t * (geo.e.x - geo.c.x);
+    var dy = 2 * (1 - t) * (geo.c.y - geo.s.y) + 2 * t * (geo.e.y - geo.c.y);
+    var len = Math.hypot(dx, dy) || 1;
+    return { x: -dy / len, y: dx / len };
+  }
+
+  function labelBox(e, geo, nodeBoxes, placed, H) {
+    var lines = edgeLabelLines(e);
+    var w = 0;
+    lines.forEach(function (l) { w = Math.max(w, textWidth(l.text, l.px)); });
+    w += 12;
+    var h = lines.length * 14 + 8;
+    var inside = function (c) { return c.x >= 2 && c.y >= 2 && c.x + c.w <= G.W - 2 && c.y + c.h <= H - 2; };
+    var spots = [];
+    if (geo.s) {
+      LABEL_T.forEach(function (t) {
+        var p = quadAt(geo, t), n = normalAt(geo, t);
+        LABEL_OFF.forEach(function (off) { spots.push({ x: p.x + n.x * off, y: p.y + n.y * off }); });
+      });
+    } else {
+      spots.push(geo.mid);
+    }
+    var best = null, bestCost = Infinity;
+    for (var i = 0; i < spots.length && bestCost > 0; i += 1) {
+      var cand = { x: spots[i].x - w / 2, y: spots[i].y - h / 2, w: w, h: h };
+      if (!inside(cand)) continue;
+      var cost = overlapArea(cand, placed) + 2 * overlapArea(cand, nodeBoxes);
+      if (cost < bestCost) { best = cand; bestCost = cost; }
+    }
+    // When no spot is clear, keep the least-overlapping one that still sits inside the canvas.
+    var box = best || {
+      x: clamp(geo.mid.x - w / 2, 2, G.W - w - 2), y: clamp(geo.mid.y - h / 2, 2, H - h - 2), w: w, h: h
+    };
+    placed.push(box);
+    return { lines: lines, box: box };
+  }
+
+  function edgeLabel(e, parts, idx, sel, dim) {
+    var box = parts.box;
+    var g = sv('g', { class: 'g-label' + (sel ? ' selected' : '') + (dim ? ' dim' : ''), 'data-edge-idx': idx });
+    g.appendChild(sv('title', {}, edgeTitle(e)));
+    g.appendChild(sv('rect', {
+      class: 'g-label-bg', x: round1(box.x), y: round1(box.y), width: round1(box.w), height: box.h, rx: 5
+    }));
+    parts.lines.forEach(function (l, i) {
+      g.appendChild(sv('text', {
+        class: l.cls, x: round1(box.x + box.w / 2), y: round1(box.y + 13 + i * 14), 'text-anchor': 'middle'
+      }, l.text));
+    });
+    return g;
+  }
+
+  function nodeGroup(node, pos, filter) {
+    var p = node.peer;
+    var status = p ? (STATUS_WORD[p.status] ? p.status : 'unknown') : '';
+    var kind = node.kind === 'human' ? 'human' : (node.kind === 'unreg' ? 'unreg' : status);
+    var cls = 'g-node ' + kind + (filter && filter.type === 'node' && filter.name === node.name ? ' selected' : '');
+    var g = sv('g', {
+      class: cls,
+      transform: 'translate(' + round1(pos.x) + ' ' + round1(pos.y) + ')',
+      'data-node': node.name,
+      tabindex: '0',
+      role: 'button'
+    });
+    var hw = G.NW / 2, hh = G.NH / 2;
+    var sub = node.kind === 'human' ? 'human' : (node.kind === 'unreg' ? '未注册' : p.runtime + ' · ' + (STATUS_WORD[p.status] || p.status));
+    var children = [
+      sv('title', {}, tooltipFor(node)),
+      sv('rect', { class: 'g-node-body', x: -hw, y: -hh, width: G.NW, height: G.NH, rx: 10 }),
+      sv('text', { class: 'g-name', x: 0, y: -8, 'text-anchor': 'middle' }, short(node.name, 20)),
+      sv('text', { class: 'g-sub', x: 0, y: 8, 'text-anchor': 'middle' }, sub)
+    ];
+    if (p && typeof p.waiter_active === 'boolean') {
+      children.push(sv('text', {
+        class: 'g-wait' + (p.waiter_active ? ' on' : ''), x: 0, y: 24, 'text-anchor': 'middle'
+      }, p.waiter_active ? '● 监听中' : '○ 无 waiter'));
+    }
+    if (p && p.unread_count > 0) {
+      children.push(sv('circle', { class: 'g-badge', cx: hw - 6, cy: -hh + 6, r: 10 }));
+      children.push(sv('text', { class: 'g-badge-tx', x: hw - 6, y: -hh + 10, 'text-anchor': 'middle' }, String(p.unread_count)));
+    }
+    return appendAll(g, children);
+  }
+
+  function satGroup(r, x, y) {
+    var label = r.name || String(r.sessionId || '').slice(0, 8) || '未命名';
+    var hw = G.SW / 2, hh = G.SNH / 2;
+    var g = sv('g', { class: 'g-node sat', transform: 'translate(' + round1(x) + ' ' + round1(y) + ')' });
+    var tip = ['未绑定的 Claude 会话（不参与路由）', 'sessionId ' + (r.sessionId || '—'), '工作目录 ' + (r.cwd || '—'),
+      'pid ' + (r.pid === null || r.pid === undefined ? '—' : r.pid)].join('\n');
+    return appendAll(g, [
+      sv('title', {}, tip),
+      sv('rect', { class: 'g-node-body', x: -hw, y: -hh, width: G.SW, height: G.SNH, rx: 8 }),
+      sv('text', { class: 'g-name', x: 0, y: -2, 'text-anchor': 'middle' }, short(label, 18)),
+      sv('text', { class: 'g-sub', x: 0, y: 12, 'text-anchor': 'middle' }, '会话 · ' + (r.status || '状态未知'))
+    ]);
+  }
+
+  function tooltipFor(node) {
+    var rw = '窗口内 发 ' + node.sent + ' / 收 ' + node.recv;
+    var p = node.peer;
+    if (node.kind === 'human') return 'human（操作员）\n' + rw;
+    if (node.kind === 'unreg') return node.name + '\n未注册：消息已存入，等它注册后投递\n' + rw;
+    return [
+      p.peer,
+      '运行时 ' + p.runtime,
+      '工作目录 ' + p.workspace,
+      'handle ' + p.handle,
+      'pid ' + (p.pid === null || p.pid === undefined ? '—' : p.pid),
+      'wake_seq ' + (typeof p.wake_seq === 'number' ? p.wake_seq : '—'),
+      rw,
+      '未确认 ' + p.unread_count
+    ].join('\n');
+  }
+
+  // Swimlane (view 2): lanes per participant, one column per message in arrival order (ordinal, not time-scaled).
+  function renderSwimlane(model) {
+    var filter = state.filter;
+    var msgs = filter && filter.type === 'thread'
+      ? state.messages.filter(function (m) { return m.thread === filter.thread; }).slice(-SWIM_THREAD_MAX)
+      : state.messages.slice(-SWIM_LATEST);
+    var present = new Set();
+    msgs.forEach(function (m) {
+      present.add(m.from);
+      recipientsOf(m).forEach(function (r) { present.add(r); });
+    });
+    var lanes = model.nodes.filter(function (n) { return present.has(n.name); });
+    var laneAt = new Map();
+    lanes.forEach(function (n, i) { laneAt.set(n.name, i); });
+    var LEFT = 136, TOP = 34, LANE = 30, BOTTOM = 26;
+    var avail = els.swimWrap.clientWidth || 1000;
+    var colW = msgs.length ? Math.max(28, Math.min(64, Math.floor((avail - LEFT - 16) / msgs.length))) : 40;
+    var width = Math.max(320, LEFT + msgs.length * colW + 16);
+    var bottom = TOP + Math.max(lanes.length, 1) * LANE;
+    var height = bottom + BOTTOM;
+    els.swimSvg.setAttribute('width', width);
+    els.swimSvg.setAttribute('height', height);
+    els.swimSvg.setAttribute('viewBox', '0 0 ' + width + ' ' + height);
+
+    var laneY = function (name) { return TOP + laneAt.get(name) * LANE + LANE / 2; };
+    var colX = function (i) { return LEFT + (i + 0.5) * colW; };
+    var out = [];
+
+    if (!msgs.length) {
+      out.push(sv('text', { class: 'g-empty', x: 16, y: 40 }, '还没有消息可以画出因果流'));
+    }
+    lanes.forEach(function (n, i) {
+      var y = TOP + i * LANE + LANE / 2;
+      out.push(sv('line', { class: 'sw-lane', x1: 8, y1: y, x2: width - 8, y2: y }));
+      var label = sv('text', {
+        class: 'sw-lane-label' + (n.kind === 'human' ? ' human' : '') + (n.kind === 'unreg' ? ' unreg' : ''),
+        x: 12, y: y + 4, 'data-node': n.name
+      }, short(n.name, 16));
+      label.appendChild(sv('title', {}, n.name + '：点击只看这个节点的消息'));
+      out.push(label);
+    });
+
+    var step = Math.max(1, Math.ceil(46 / colW));
+    msgs.forEach(function (m, i) {
+      if (i % step === 0) out.push(sv('text', { class: 'sw-time', x: round1(colX(i)), y: TOP - 14, 'text-anchor': 'middle' }, hm(m.created_at)));
+      if (isThreadPaused(m.thread)) {
+        out.push(sv('rect', { class: 'sw-band', x: round1(colX(i) - colW / 2 + 1), y: TOP - 6, width: colW - 2, height: bottom - TOP + 10 }));
+      }
+    });
+
+    // reply_to connectors go first, so they sit behind the columns.
+    var index = new Map();
+    msgs.forEach(function (m, i) { index.set(m.id, i); });
+    msgs.forEach(function (m, i) {
+      if (!m.reply_to || !index.has(m.reply_to)) return;
+      var parent = msgs[index.get(m.reply_to)];
+      var x1 = colX(i), y1 = laneY(m.from), x2 = colX(index.get(m.reply_to)), y2 = laneY(parent.from);
+      var lift = Math.min(44, Math.abs(x1 - x2) * 0.12) + 14;
+      var cy = Math.min(y1, y2) - lift;
+      out.push(sv('path', {
+        class: 'sw-reply', d: 'M' + round1(x1) + ',' + round1(y1) + ' Q' + round1((x1 + x2) / 2) + ',' + round1(cy) + ' ' + round1(x2) + ',' + round1(y2),
+        'marker-end': 'url(#sw-mk-reply)'
+      }));
+    });
+
+    msgs.forEach(function (m, i) {
+      var x = colX(i), ys = laneY(m.from);
+      var g = sv('g', { class: 'sw-col', 'data-msg': m.id });
+      g.appendChild(sv('rect', { class: 'sw-col-hit', x: round1(x - colW / 2), y: TOP - 8, width: colW, height: bottom - TOP + 14 }));
+      recipientsOf(m).forEach(function (r) {
+        if (r === m.from || !laneAt.has(r)) return;
+        var yr = laneY(r), dir = yr > ys ? 1 : -1;
+        var tip = yr - dir * 5.5, base = tip - dir * 8;
+        g.appendChild(sv('line', { class: 'sw-line k-' + m.kind, x1: x, y1: ys, x2: x, y2: base }));
+        g.appendChild(sv('polygon', {
+          class: 'sw-arrow k-' + m.kind,
+          points: round1(x) + ',' + round1(tip) + ' ' + round1(x - 4) + ',' + round1(base) + ' ' + round1(x + 4) + ',' + round1(base)
+        }));
+        var d = deliveryFor(m, r);
+        g.appendChild(sv('circle', { class: 'sw-state st-' + (d ? d.state : 'pending'), cx: round1(x), cy: yr, r: 4.5 }));
+      });
+      g.appendChild(sv('circle', { class: 'sw-dot k-' + m.kind, cx: round1(x), cy: ys, r: 5.5 }));
+      g.appendChild(sv('title', {}, hm(m.created_at) + '  ' + m.from + ' → ' + (m.to === '*' ? '* 广播' : m.to) +
+        '\n' + (m.summary || '') + '\n点击：跳到消息卡片'));
+      out.push(g);
+    });
+
+    var pausedSeen = new Set();
+    msgs.forEach(function (m, i) {
+      if (!isThreadPaused(m.thread) || pausedSeen.has(m.thread)) return;
+      pausedSeen.add(m.thread);
+      out.push(sv('text', { class: 'sw-paused', x: round1(colX(i)), y: bottom + 16, 'text-anchor': 'middle' }, '熔断'));
+    });
+
+    els.swimLayer.replaceChildren.apply(els.swimLayer, out);
+  }
+
+  // ---------------------------------------------------------------- filters and jumps
+  function toggleFilter(next) {
+    state.filter = filterKey(state.filter) === filterKey(next) ? null : next;
+    state.follow = true;
+    state.newSinceFollow = 0;
+    renderAll();
+  }
+
+  function clearFilter() {
+    state.filter = null;
+    state.follow = true;
+    state.newSinceFollow = 0;
+    renderAll();
+  }
+
+  function renderFilterBar() {
+    var f = state.filter;
+    var text = '';
+    if (f) {
+      text = f.type === 'node' ? '只看与 ' + f.name + ' 相关的消息'
+        : (f.type === 'edge' ? '只看 ' + f.from + ' → ' + f.to + ' 的消息' : '只看 Thread ' + f.thread);
+    }
+    if (state.notice) text = state.notice + (text ? '　' + text : '');
+    els.filterbar.hidden = !f && !state.notice;
+    els.filterText.textContent = text;
+    els.filterClear.hidden = !f;
+  }
+
+  function flashNotice(text) {
+    state.notice = text;
+    renderFilterBar();
+    clearTimeout(state.noticeTimer);
+    state.noticeTimer = setTimeout(function () {
+      state.notice = '';
+      renderFilterBar();
+    }, 3000);
+  }
+
+  function findCard(id) {
+    var cards = els.stream.querySelectorAll('.msg');
+    for (var i = 0; i < cards.length; i += 1) {
+      if (cards[i].getAttribute('data-id') === id) return cards[i];
+    }
+    return null;
+  }
+
+  // Scrolls the stream to one message card and highlights it. A filter or scope that hides it is cleared first.
+  function focusMessage(id) {
+    var m = state.byId.get(id);
+    if (!m) {
+      flashNotice('这条消息不在当前窗口内（最近 ' + STREAM_LIMIT + ' 条）');
+      return;
+    }
+    if (state.filter && !matchesFilter(m)) state.filter = null;
+    if (state.scope === 'unacked' && !isUnacked(m)) {
+      state.scope = 'all';
+      syncPills();
+    }
+    state.follow = false;  // the render below must not snap to the bottom
+    state.flashId = id;
+    state.flashUntil = Date.now() + FLASH_MS;
+    clearTimeout(state.flashTimer);
+    state.flashTimer = setTimeout(scheduleRender, FLASH_MS + 20);
+    renderAll();
+    var card = findCard(id);
+    if (card) {
+      var s = els.stream;
+      s.scrollTop = Math.max(0, card.offsetTop - (s.clientHeight - card.offsetHeight) / 2);
+      onStreamScroll();
+    }
+  }
+
+  // ---------------------------------------------------------------- messages
+  // The server derives summary from the body's first non-empty line (120 chars); showing it twice is noise.
+  function summaryIsRedundant(m) {
+    var summary = String(m.summary || '').trim();
+    if (!summary) return true;
+    var body = String(m.body || '').trim();
+    var firstLine = body.split('\n').map(function (s) { return s.trim(); }).filter(Boolean)[0] || '';
+    return summary === body || summary === firstLine.slice(0, 120);
+  }
+
+  function deliveryBadge(d) {
+    var when = d.state === 'acked' ? d.acked_at : (d.state === 'delivered' ? d.delivered_at : null);
+    return h('span', {
+      class: 'deliv st-' + d.state,
+      title: when ? (DELIVERY_LABEL[d.state] + '：' + msgTime(when)) : undefined,
+      text: d.peer + ' · ' + (DELIVERY_LABEL[d.state] || d.state)
+    });
+  }
+
+  function messageCard(m, showThread) {
+    var paused = isThreadPaused(m.thread);
+    var flashing = state.flashId === m.id && Date.now() < state.flashUntil;
+    var head = [
+      h('span', { class: 'route' }, [
+        h('span', { text: m.from }),
+        h('span', { class: 'arrow', text: '→' }),
+        h('span', { text: m.to === '*' ? '* 广播' : m.to })
+      ]),
+      h('time', { class: 'time', datetime: m.created_at, title: stampTitle(m.created_at), text: msgTime(m.created_at) }),
+      h('span', { class: 'badge kind-' + m.kind, text: m.kind })
+    ];
+    if (m.priority === 'urgent') head.push(h('span', { class: 'badge urgent', text: '紧急' }));
+    if (paused) head.push(h('span', { class: 'badge paused-badge', text: '已熔断' }));
+    if (showThread) {
+      head.push(h('button', {
+        type: 'button', class: 'thread-chip thread-id', 'data-action': 'thread', 'data-thread': m.thread,
+        title: '只看这个 Thread', text: m.thread
+      }));
+    }
+
+    var md = h('div', { class: 'md' });
+    if (String(m.body || '').trim()) {
+      md.innerHTML = renderMarkdown(m.body);  // renderer output only; all input was escaped first
+    } else {
+      md.appendChild(h('span', { class: 'muted', text: '（无正文）' }));
+    }
+
+    var children = [h('div', { class: 'msg-head' }, head)];
+    if (!summaryIsRedundant(m)) children.push(h('div', { class: 'summary', text: m.summary }));
+    children.push(md);
+    if (m.refs && m.refs.length) {
+      children.push(h('div', { class: 'refs' }, m.refs.map(function (path) {
+        return h('button', { type: 'button', class: 'chip', 'data-action': 'copy', 'data-path': path, title: '点击复制路径', text: path });
+      })));
+    }
+    var foot = (m.deliveries || []).map(deliveryBadge);
+    var timing = timingText(m);
+    if (timing) {
+      foot.push(h('span', { class: 'timing' + (hasPending(m) ? ' wait' : ''), title: timingTitle(m), text: timing }));
+    }
+    if (m.reply_to) {
+      var parent = state.byId.get(m.reply_to);
+      foot.push(h('button', {
+        type: 'button', class: 'reply-link', 'data-action': 'jump', 'data-id': m.reply_to,
+        disabled: parent ? false : 'disabled',
+        title: parent ? '跳到被回复的消息：' + (parent.summary || parent.body || '') : '被回复的消息不在当前窗口内',
+        text: '↩ ' + m.reply_to
+      }));
+    }
+    foot.push(h('button', { type: 'button', class: 'btn-reply', 'data-action': 'reply', 'data-id': m.id, text: '回复此 Thread' }));
+    children.push(h('div', { class: 'msg-foot' }, foot));
+
+    return h('article', {
+      class: 'msg' + (paused ? ' paused' : '') + (flashing ? ' flash' : ''),
+      'data-id': m.id,
+      'data-thread': m.thread
+    }, children);
+  }
+
+  function groupByThread(msgs) {
+    var byThread = new Map();
+    var lastIndex = new Map();
+    msgs.forEach(function (m, index) {
+      if (!byThread.has(m.thread)) byThread.set(m.thread, []);
+      byThread.get(m.thread).push(m);
+      lastIndex.set(m.thread, index);
+    });
+    var groups = [];
+    byThread.forEach(function (list, thread) {
+      groups.push({ thread: thread, list: list, last: lastIndex.get(thread) });
+    });
+    groups.sort(function (a, b) { return a.last - b.last; });  // most recent thread at the bottom
+    return groups;
+  }
+
+  function groupNode(group) {
+    var info = state.threads.get(group.thread);
+    var paused = !!(info && info.paused);
+    var total = info && info.message_count ? info.message_count : group.list.length;
+    var lastMsg = group.list[group.list.length - 1];
+    return h('section', { class: 'group' + (paused ? ' paused' : '') }, [
+      h('div', { class: 'group-head' }, [
+        h('code', { text: group.thread }),
+        h('span', { class: 'muted', text: '共 ' + total + ' 条' }),
+        h('span', { class: 'muted', text: '最近 ' + msgTime(lastMsg.created_at) }),
+        paused ? h('span', { class: 'badge paused-badge', text: '已熔断' }) : null
+      ]),
+      h('div', { class: 'group-body' }, group.list.map(function (m) { return messageCard(m, false); }))
+    ]);
+  }
+
+  // Keeps the stream pinned to the bottom unless the operator has scrolled up.
+  function renderStream() {
+    var s = els.stream;
+    var top = s.scrollTop;
+    var follow = state.follow;
+    var msgs = state.messages.filter(function (m) {
+      return (state.scope !== 'unacked' || isUnacked(m)) && matchesFilter(m);
+    });
+    var inner = h('div', { class: 'stream-inner' });
+    if (!msgs.length) {
+      var empty = state.filter ? '没有符合当前筛选的消息'
+        : (state.scope === 'unacked' ? '没有未确认的消息' : '还没有消息');
+      inner.appendChild(h('div', { class: 'empty muted', text: empty }));
+    } else if (state.grouped) {
+      groupByThread(msgs).forEach(function (g) { inner.appendChild(groupNode(g)); });
+    } else {
+      msgs.forEach(function (m) { inner.appendChild(messageCard(m, true)); });
+    }
+    s.replaceChildren(inner);
+    s.scrollTop = follow ? s.scrollHeight : top;
+    if (follow) state.newSinceFollow = 0;
+    updateJump();
+  }
+
+  // The panels are everything except the message stream. A peer or stats refresh rebuilds only the panels,
+  // so a card the operator is using (its copy hint, a highlight) is not replaced by a timer.
+  function renderPanels() {
+    state.model = buildModel(state.messages);
+    renderPeers();
+    renderSessions();
+    renderSendTargets();
+    renderBanner();
+    renderMetrics();
+    renderGraph();
+    renderFilterBar();
+  }
+
+  function renderAll() {
+    renderPanels();
+    renderStream();
+  }
+
+  // Message and thread events rebuild everything; a burst of them is coalesced into one pass.
+  var renderQueued = false;
+  function scheduleRender() {
+    if (renderQueued) return;
+    renderQueued = true;
+    setTimeout(function () {
+      renderQueued = false;
+      renderAll();
+    }, 16);
+  }
+
+  var panelsQueued = false;
+  function schedulePanels() {
+    if (panelsQueued) return;
+    panelsQueued = true;
+    setTimeout(function () {
+      panelsQueued = false;
+      renderPanels();
+    }, 16);
+  }
+
+  function updateJump() {
+    var show = !state.follow && state.newSinceFollow > 0;
+    els.jump.hidden = !show;
+    if (show) els.jump.textContent = '有 ' + state.newSinceFollow + ' 条新消息 ↓';
+  }
+
+  function showLatest() {
+    state.follow = true;
+    state.newSinceFollow = 0;
+    renderStream();
+  }
+
+  function onStreamScroll() {
+    var s = els.stream;
+    state.follow = s.scrollHeight - s.scrollTop - s.clientHeight < 40;
+    if (state.follow) state.newSinceFollow = 0;
+    updateJump();
+  }
+
+  function renderBanner() {
+    var paused = [];
+    state.threads.forEach(function (t) { if (t.paused) paused.push(t); });
+    paused.sort(function (a, b) { return String(b.paused_at).localeCompare(String(a.paused_at)); });
+    els.banner.hidden = paused.length === 0;
+    els.bannerList.replaceChildren.apply(els.bannerList, paused.map(function (t) {
+      var detail = '已暂停 · ' + (t.paused_reason || 'rate_limit_exceeded') +
+        (t.paused_at ? ' · ' + msgTime(t.paused_at) : '');
+      return h('div', { class: 'banner-row' }, [
+        h('code', { text: t.thread }),
+        h('span', { class: 'muted', text: detail }),
+        h('button', { type: 'button', class: 'btn-resume', 'data-action': 'resume', 'data-thread': t.thread, text: '恢复' })
+      ]);
+    }));
+    els.bannerError.textContent = state.bannerError;
+  }
+
+  async function resumeThread(thread, button) {
+    button.disabled = true;
+    state.bannerError = '';
+    try {
+      var res = await fetch('/api/threads/' + encodeURIComponent(thread) + '/resume', { method: 'POST' });
+      var data = await readJson(res);
+      if (!res.ok) state.bannerError = errorText(res, data);
+      else applyThread(data);
+    } catch (err) {
+      state.bannerError = '恢复失败：无法连接 Bridge';
+    }
+    renderBanner();
+    scheduleRender();
+  }
+
+  // ---------------------------------------------------------------- state changes
+  function applySnapshot(snap) {
+    peerEpoch += 1;  // a /api/peers response that started before this snapshot is older than it
+    state.peers = snap.peers || [];
+    state.sessions = snap.claude_sessions || [];
+    state.threads = new Map((snap.threads || []).map(function (t) { return [t.thread, t]; }));
+    state.byId = new Map();
+    state.messages = [];
+    (snap.messages || []).forEach(function (m) {
+      if (m && m.id && !state.byId.has(m.id)) {
+        state.byId.set(m.id, m);
+        state.messages.push(m);
+      }
+    });
+    state.stats = snap.stats && typeof snap.stats === 'object' ? snap.stats : null;
+    state.statsOff = false;
+    renderAll();
+    tickSeen();
+  }
+
+  // Returns true when the message is new to the stream (a POST response and its SSE event may both arrive).
+  function applyCreated(m) {
+    if (!m || !m.id || state.byId.has(m.id)) return false;
+    state.byId.set(m.id, m);
+    state.messages.push(m);
+    while (state.messages.length > STREAM_LIMIT) state.byId.delete(state.messages.shift().id);
+    var t = state.threads.get(m.thread);
+    if (t) {
+      t.message_count = (t.message_count || 0) + 1;
+      t.last_message_at = m.created_at;
+    } else {
+      state.threads.set(m.thread, {
+        thread: m.thread, message_count: 1, last_message_at: m.created_at,
+        paused: false, paused_reason: null, paused_at: null
+      });
+    }
+    var rs = recipientsOf(m);
+    var now = Date.now();
+    prunePulse(now);
+    rs.forEach(function (r) {
+      state.pulse.set(m.from + '\u0001' + r, now + PULSE_MS);
+    });
+    if (rs.length) setTimeout(schedulePanels, PULSE_MS + 30);  // re-render once the pulse has ended, so it leaves the graph
+    return true;
+  }
+
+  function applyDelivered(d) {
+    var m = state.byId.get(d.id);
+    if (!m) return;
+    (m.deliveries || []).forEach(function (x) {
+      if (x.peer === d.peer && x.state === 'pending') {
+        x.state = 'delivered';
+        x.delivered_at = d.delivered_at;
+      }
+    });
+  }
+
+  function applyAcked(a) {
+    var m = state.byId.get(a.id);
+    if (!m) return;
+    (m.deliveries || []).forEach(function (x) {
+      if (x.peer === a.peer) {
+        x.state = 'acked';
+        x.acked_at = a.acked_at;
+        if (!x.delivered_at) x.delivered_at = a.acked_at;
+      }
+    });
+  }
+
+  function applyPeer(p) {
+    peerEpoch += 1;  // a /api/peers response that started before this update must not overwrite its peer fields
+    var i = state.peers.findIndex(function (x) { return x.peer === p.peer; });
+    if (i === -1) state.peers.push(p);
+    else state.peers[i] = p;
+    schedulePanels();
+    scheduleStats();  // an armed waiter changes the active-waiter count
+  }
+
+  function applyThread(t) {
+    if (!t || !t.thread) return;
+    state.threads.set(t.thread, t);
+  }
+
+  // Unread counts are not carried by message events (only peer_updated has them, and the
+  // server sends that for register/status only). Refetch /api/peers after message events.
+  var peersSeq = 0;
+  var peersApplied = 0;
+  var peerEpoch = 0;  // bumped by every live peer update and snapshot; a fetch that started earlier is then stale
+  var peersTimer = null;
+
+  function schedulePeers() {
+    clearTimeout(peersTimer);
+    peersTimer = setTimeout(refreshPeers, PEER_DEBOUNCE_MS);
+    scheduleStats();
+  }
+
+  async function refreshPeers() {
+    var seq = ++peersSeq;
+    var epoch = peerEpoch;
+    try {
+      var res = await fetch('/api/peers', { cache: 'no-store' });
+      var data = res.ok ? await readJson(res) : null;
+      if (!data || seq < peersApplied) return;  // a newer response has already been applied
+      peersApplied = seq;
+      if (epoch === peerEpoch) {
+        state.peers = data.peers || [];
+      } else {
+        // A live update landed while this response was in flight, so its peer fields are older than the screen.
+        // Keep the live fields and take only the unread counts, which the events do not carry.
+        var unread = new Map();
+        (data.peers || []).forEach(function (p) { if (typeof p.unread_count === 'number') unread.set(p.peer, p.unread_count); });
+        state.peers.forEach(function (p) { if (unread.has(p.peer)) p.unread_count = unread.get(p.peer); });
+      }
+      state.sessions = data.claude_sessions || [];
+      renderPanels();
+      tickSeen();
+    } catch (err) {
+      // Bridge unreachable: keep the last good state; the connection indicator shows the outage.
+    }
+  }
+
+  // Server stats (GET /api/stats) are not pushed by events, so they are refetched after message and peer
+  // events. A Bridge without the endpoint turns this off until the next snapshot.
+  var statsTimer = null;
+
+  function scheduleStats() {
+    if (state.statsOff) return;
+    clearTimeout(statsTimer);
+    statsTimer = setTimeout(refreshStats, PEER_DEBOUNCE_MS);
+  }
+
+  async function refreshStats() {
+    if (state.statsOff) return;
+    try {
+      var res = await fetch('/api/stats', { cache: 'no-store' });
+      if (res.status === 404) {  // a Bridge without the endpoint: stop asking until the next snapshot
+        state.statsOff = true;
+        state.stats = null;
+        renderMetrics();
+        return;
+      }
+      if (!res.ok) return;  // a transient failure: keep the last stats; the next event or tick asks again
+      var data = await readJson(res);
+      if (data && typeof data === 'object') {
+        state.stats = data;
+        renderMetrics();
+      }
+    } catch (err) {
+      // keep the last stats; the connection indicator shows an outage
+    }
+  }
+
+  // ---------------------------------------------------------------- human send bar
+  function setSendStatus(text, isError) {
+    els.sendStatus.textContent = text;
+    els.sendStatus.className = 'send-status' + (isError ? ' error' : '');
+  }
+
+  async function sendHuman() {
+    var body = els.body.value;
+    if (!body.trim()) {
+      setSendStatus('内容为空，未发送', true);
+      els.body.focus();
+      return;
+    }
+    var payload = { from: 'human', to: els.to.value, body: body, kind: els.kind.value };
+    var thread = els.thread.value.trim();
+    if (thread) payload.thread = thread;
+    els.sendBtn.disabled = true;
+    setSendStatus('发送中…', false);
+    try {
+      var res = await fetch('/api/messages', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      var data = await readJson(res);
+      if (!res.ok) {
+        setSendStatus(errorText(res, data), true);
+        return;
+      }
+      if (applyCreated(data)) {
+        state.follow = true;
+        state.newSinceFollow = 0;
+      }
+      els.body.value = '';
+      setSendStatus('已发送给 ' + (payload.to === '*' ? '全体（广播）' : payload.to), false);
+      scheduleRender();
+      schedulePeers();
+    } catch (err) {
+      setSendStatus('发送失败：无法连接 Bridge', true);
+    } finally {
+      els.sendBtn.disabled = false;
+    }
+  }
+
+  // 回复此 Thread: thread and recipient (the sender, or the original target when the sender is the human).
+  function replyTo(id) {
+    var m = state.byId.get(id);
+    if (!m) return;
+    var names = state.peers.map(function (p) { return p.peer; });
+    var target = null;
+    if (m.from !== 'human' && names.indexOf(m.from) !== -1) target = m.from;
+    else if (m.to !== '*' && names.indexOf(m.to) !== -1) target = m.to;
+    if (target) els.to.value = target;
+    els.thread.value = m.thread;
+    els.kind.value = 'request';
+    if (target) setSendStatus('回复 ' + target + '，Thread ' + m.thread, false);
+    else setSendStatus('这条消息的对象不在 Peer 列表里，请手动选择收件人', true);
+    els.body.focus();
+  }
+
+  function fallbackCopy(text) {
+    var area = document.createElement('textarea');
+    area.value = text;
+    area.setAttribute('readonly', '');
+    area.style.position = 'fixed';
+    area.style.opacity = '0';
+    document.body.appendChild(area);
+    area.select();
+    var ok = false;
+    try { ok = document.execCommand('copy'); } catch (err) { ok = false; }
+    area.remove();
+    return ok;
+  }
+
+  async function copyPath(button) {
+    var path = button.getAttribute('data-path') || '';
+    var ok;
+    try {
+      await navigator.clipboard.writeText(path);
+      ok = true;
+    } catch (err) {
+      ok = fallbackCopy(path);  // no Clipboard API (or refused): use the textarea fallback
+    }
+    button.setAttribute('data-hint', ok ? '已复制' : '复制失败');
+    setTimeout(function () { button.removeAttribute('data-hint'); }, 1500);
+  }
+
+  // ---------------------------------------------------------------- SSE
+  var source = null;
+  var retryTimer = null;
+
+  function setConn(stateName) {
+    els.conn.setAttribute('data-state', stateName);
+    els.connLabel.textContent = stateName === 'connected' ? '已连接'
+      : (stateName === 'reconnecting' ? '重连中…' : '连接中…');
+  }
+
+  function handleEvent(name, raw) {
+    var data;
+    try { data = JSON.parse(raw); } catch (err) { return; }
+    els.lastEvent.textContent = '最后事件 ' + hms(new Date());
+    if (name === 'snapshot') {
+      setConn('connected');
+      applySnapshot(data);
+    } else if (name === 'peer_updated') {
+      applyPeer(data);
+    } else if (name === 'peer_rebound') {
+      // peer_updated follows a rebind and carries the new handle; nothing else to change here.
+    } else if (name === 'message_created') {
+      if (applyCreated(data)) {
+        if (!state.follow) state.newSinceFollow += 1;
+        scheduleRender();
+      }
+      schedulePeers();
+    } else if (name === 'message_delivered') {
+      applyDelivered(data);
+      scheduleRender();
+    } else if (name === 'message_acked') {
+      applyAcked(data);
+      scheduleRender();
+      schedulePeers();
+    } else if (name === 'thread_paused' || name === 'thread_resumed') {
+      applyThread(data);
+      scheduleRender();
+    }
+  }
+
+  function connect() {
+    clearTimeout(retryTimer);
+    if (source) source.close();
+    setConn('connecting');
+    var es = new EventSource('/api/events');
+    source = es;
+    es.onopen = function () { setConn('connected'); };
+    es.onerror = function () {
+      setConn('reconnecting');
+      // EventSource retries by itself unless the browser gave up (CLOSED); then retry here.
+      if (es.readyState === EventSource.CLOSED) retryTimer = setTimeout(connect, RECONNECT_MS);
+    };
+    EVENT_NAMES.forEach(function (name) {
+      es.addEventListener(name, function (ev) { handleEvent(name, ev.data); });
+    });
+  }
+
+  // ---------------------------------------------------------------- wiring
+  function syncPills() {
+    els.pills.querySelectorAll('button').forEach(function (b) {
+      var on = b.hasAttribute('data-scope') ? b.getAttribute('data-scope') === state.scope : state.grouped;
+      b.setAttribute('aria-pressed', String(on));
+    });
+  }
+
+  function onPillClick(e) {
+    var button = e.target.closest('button');
+    if (!button || !els.pills.contains(button)) return;
+    if (button.hasAttribute('data-scope')) state.scope = button.getAttribute('data-scope');
+    else state.grouped = !state.grouped;
+    syncPills();
+    showLatest();
+  }
+
+  function onStreamClick(e) {
+    var copy = e.target.closest('[data-action="copy"]');
+    if (copy) { copyPath(copy); return; }
+    var reply = e.target.closest('[data-action="reply"]');
+    if (reply) { replyTo(reply.getAttribute('data-id')); return; }
+    var jump = e.target.closest('[data-action="jump"]');
+    if (jump) { focusMessage(jump.getAttribute('data-id')); return; }
+    var thread = e.target.closest('[data-action="thread"]');
+    if (thread) toggleFilter({ type: 'thread', thread: thread.getAttribute('data-thread') });
+  }
+
+  function onBannerClick(e) {
+    var resume = e.target.closest('[data-action="resume"]');
+    if (resume) resumeThread(resume.getAttribute('data-thread'), resume);
+  }
+
+  function onGraphToggle() {
+    state.graphOpen = !state.graphOpen;
+    storeText(KEY_OPEN, state.graphOpen ? '1' : '0');
+    renderGraph();
+  }
+
+  function onGraphTab(e) {
+    var tab = e.target.closest('button[data-gview]');
+    if (!tab) return;
+    state.graphView = tab.getAttribute('data-gview') === 'swimlane' ? 'swimlane' : 'peers';
+    storeText(KEY_VIEW, state.graphView);
+    renderGraph();
+  }
+
+  function onSatToggle() {
+    state.graphSat = els.graphSat.checked;
+    storeText(KEY_SAT, state.graphSat ? '1' : '0');
+    renderGraph();
+  }
+
+  function onGraphReset() {
+    state.manual.clear();
+    renderGraph();
+  }
+
+  // Pointer position in SVG user units (the viewBox), whatever the rendered size.
+  function svgPoint(svg, e) {
+    var pt = svg.createSVGPoint();
+    pt.x = e.clientX;
+    pt.y = e.clientY;
+    var ctm = svg.getScreenCTM();
+    return ctm ? pt.matrixTransform(ctm.inverse()) : { x: 0, y: 0 };
+  }
+
+  function onPeerPointerDown(e) {
+    if (e.button !== 0 || !state.model) return;
+    var node = e.target.closest ? e.target.closest('[data-node]') : null;
+    if (!node) return;
+    var name = node.getAttribute('data-node');
+    var p = svgPoint(els.peerSvg, e);
+    var cur = posOf(name);
+    state.drag = {
+      name: name, id: e.pointerId, sx: e.clientX, sy: e.clientY,
+      dx: cur.x - p.x, dy: cur.y - p.y, moved: false
+    };
+    // No pointer capture yet: capturing now would retarget the click of a plain node click to the SVG root.
+  }
+
+  function onPeerPointerMove(e) {
+    var d = state.drag;
+    if (!d || e.pointerId !== d.id) return;
+    if (!d.moved) {
+      if (Math.hypot(e.clientX - d.sx, e.clientY - d.sy) < 4) return;  // a plain click, not a drag
+      d.moved = true;
+      try { els.peerSvg.setPointerCapture(e.pointerId); } catch (err) { /* not capturable: the drag ends early */ }
+    }
+    var p = svgPoint(els.peerSvg, e);
+    var x = clamp(p.x + d.dx, G.NW / 2 + 4, G.W - G.NW / 2 - 4);
+    var y = clamp(p.y + d.dy, G.NH / 2 + 4, state.graphH - G.NH / 2 - 4);
+    state.manual.set(d.name, { x: x, y: y });
+    renderPeerGraph(state.model);
+  }
+
+  function onPeerPointerUp(e) {
+    var d = state.drag;
+    if (!d || e.pointerId !== d.id) return;
+    state.drag = null;
+    if (d.moved) {
+      state.suppressClick = true;  // the click that follows a drag must not filter
+      setTimeout(function () { state.suppressClick = false; }, 60);
+      renderGraph();
+    } else if (e.type === 'pointerup') {
+      // A plain press and release on a node. Acting here, from the name kept in state.drag, rather than in the click
+      // handler: a live re-render between press and release would otherwise replace the node and lose the click.
+      toggleFilter({ type: 'node', name: d.name });
+    }
+  }
+
+  function onPeerClick(e) {
+    if (state.suppressClick || !state.model) return;
+    var t = e.target;
+    var edgeEl = t.closest ? t.closest('[data-edge-idx]') : null;
+    if (edgeEl) {
+      var edge = state.model.edges[Number(edgeEl.getAttribute('data-edge-idx'))];
+      if (edge) toggleFilter({ type: 'edge', from: edge.from, to: edge.to });
+    }
+    // Nodes are filtered on pointer-up (onPeerPointerUp) and from the keyboard (onGraphKey), not here.
+  }
+
+  function onGraphKey(e) {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    var t = e.target.closest ? e.target.closest('[data-node]') : null;
+    if (!t) return;
+    e.preventDefault();
+    toggleFilter({ type: 'node', name: t.getAttribute('data-node') });
+  }
+
+  function onSwimClick(e) {
+    var col = e.target.closest ? e.target.closest('[data-msg]') : null;
+    if (col) { focusMessage(col.getAttribute('data-msg')); return; }
+    var lane = e.target.closest ? e.target.closest('[data-node]') : null;
+    if (lane) toggleFilter({ type: 'node', name: lane.getAttribute('data-node') });
+  }
+
+  function init() {
+    els.form.addEventListener('submit', function (e) {
+      e.preventDefault();
+      sendHuman();
+    });
+    els.body.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.isComposing) {
+        e.preventDefault();
+        els.form.requestSubmit();
+      }
+    });
+    els.stream.addEventListener('scroll', onStreamScroll);
+    els.stream.addEventListener('click', onStreamClick);
+    els.jump.addEventListener('click', showLatest);
+    els.pills.addEventListener('click', onPillClick);
+    els.banner.addEventListener('click', onBannerClick);
+    els.filterClear.addEventListener('click', clearFilter);
+    els.graphToggle.addEventListener('click', onGraphToggle);
+    els.graphTabs.addEventListener('click', onGraphTab);
+    els.graphSat.addEventListener('change', onSatToggle);
+    els.graphReset.addEventListener('click', onGraphReset);
+    els.peerSvg.addEventListener('pointerdown', onPeerPointerDown);
+    els.peerSvg.addEventListener('pointermove', onPeerPointerMove);
+    els.peerSvg.addEventListener('pointerup', onPeerPointerUp);
+    els.peerSvg.addEventListener('pointercancel', onPeerPointerUp);
+    els.peerSvg.addEventListener('click', onPeerClick);
+    els.peerSvg.addEventListener('keydown', onGraphKey);
+    els.swimSvg.addEventListener('click', onSwimClick);
+    syncPills();
+    renderSendTargets();
+    renderAll();
+    connect();
+    setInterval(function () {
+      tickSeen();
+      refreshPeers();
+      refreshStats();
+    }, TICK_MS);
+  }
+
+  init();
+})();
+</script>
+</body>
+</html>

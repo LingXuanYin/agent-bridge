@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-bridge"
+version = "0.1.0"
+description = "Machine-local messaging between coding-assistant peers (Claude Code, Antigravity) through a 127.0.0.1 Bridge."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+dependencies = [
+    "mcp>=2.3.0,<3",
+    "starlette",
+    "uvicorn",
+    "sse-starlette",
+]
+
+[project.optional-dependencies]
+test = ["pytest", "httpx", "anyio"]
+
+[project.scripts]
+agent-bridge = "agent_bridge.__main__:main"
+agent-bridge-wake = "agent_bridge.wake_wait:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+agent_bridge = ["web/*.html"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

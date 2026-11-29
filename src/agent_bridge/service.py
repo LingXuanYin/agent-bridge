@@ -1,0 +1,835 @@
+"""Canonical business logic for the Agent Bridge.
+
+This module is the single seam every surface calls: REST (`api.py`), SSE, and the
+thin MCP facade (`mcp_server.py`). Every function returns plain JSON-able dicts in
+the canonical flat schema of spec §3 (`.scratch/agent-bridge/spec.md`); surfaces
+pass them through verbatim, never renaming fields.
+
+Concurrency model: one asyncio event loop, one `Bridge` instance, one SQLite
+connection used only from the loop thread (all SQL calls are short and sync).
+Waiters are asyncio futures held in memory, one per peer.
+
+Implementation decisions that the spec leaves open are fixed here and in
+`.scratch/agent-bridge/impl-notes.md` (D1..D9); the notes say why.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import inspect
+import json
+import logging
+import math
+import os
+import secrets
+import sqlite3
+import tempfile
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable, Literal, get_args
+
+from . import claude_sessions, db
+
+Runtime = Literal["antigravity", "claude", "human", "other"]
+Status = Literal["busy", "idle", "offline"]
+Kind = Literal["request", "reply", "notice"]
+Priority = Literal["normal", "urgent"]
+StateFilter = Literal["pending", "delivered", "acked", "unacked"]
+
+BODY_MAX_BYTES = 32768
+SUMMARY_MAX = 200
+SUMMARY_AUTO_MAX = 120
+
+RUNTIMES: tuple[str, ...] = get_args(Runtime)
+STATUSES: tuple[str, ...] = get_args(Status)
+KINDS: tuple[str, ...] = get_args(Kind)
+PRIORITIES: tuple[str, ...] = get_args(Priority)
+STATE_FILTERS: tuple[str, ...] = get_args(StateFilter)
+PAUSE_REASON = "rate_limit_exceeded"
+TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+_UNSAFE_PEER_CHARS = frozenset('\\/:*?"<>|')
+_WINDOWS_DEVICE_NAMES = frozenset(
+    ["con", "prn", "aux", "nul"]
+    + [f"com{i}" for i in range(1, 10)]
+    + [f"lpt{i}" for i in range(1, 10)]
+    + ["com¹", "com²", "com³", "lpt¹", "lpt²", "lpt³"]
+)
+# Wake-file replace retries while a reader holds the file (a reader without FILE_SHARE_DELETE
+# makes os.replace fail with WinError 5). 25 x 20 ms is about half a second.
+WAKE_REPLACE_ATTEMPTS = 25
+WAKE_REPLACE_DELAY = 0.02
+_log = logging.getLogger(__name__)
+
+
+class BridgeError(Exception):
+    """Raised for client errors. `status` is the HTTP status the REST layer returns,
+    `code` a stable machine string, e.g. ("body_too_large", 413)."""
+
+    def __init__(self, code: str, status: int, detail: str = "") -> None:
+        super().__init__(detail or code)
+        self.code = code
+        self.status = status
+        self.detail = detail or code
+
+
+# Error codes used (code -> HTTP status):
+#   invalid_argument        400  missing/invalid field, bad enum value, bad limit
+#   body_too_large          413  body > 32768 UTF-8 bytes
+#   summary_too_long        400  summary > 200 chars
+#   message_not_found       404
+#   peer_not_registered     409  wait() on a peer that never registered
+#   thread_not_found        404
+
+
+@dataclass
+class Settings:
+    db_path: str                      # AGENT_BRIDGE_DB, default ~/.agent-bridge/bridge.db
+    wake_dir: str                     # default <dir of db>\wake
+    claude_dirs: list[str]            # AGENT_BRIDGE_CLAUDE_DIRS (os.pathsep-separated)
+    offline_sec: int = 180            # AGENT_BRIDGE_OFFLINE_SEC
+    thread_max_msgs: int = 12         # AGENT_BRIDGE_THREAD_MAX_MSGS
+    thread_window_sec: int = 120      # AGENT_BRIDGE_THREAD_WINDOW_SEC
+    wait_max_sec: int = 600           # cap for wait(timeout)
+
+
+# ------------------------------------------------------------------ helpers
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _stamp(moment: datetime) -> str:
+    return moment.astimezone(timezone.utc).strftime(TIMESTAMP_FORMAT)
+
+
+def _parse_stamp(text: str) -> datetime:
+    return datetime.strptime(text, TIMESTAMP_FORMAT).replace(tzinfo=timezone.utc)
+
+
+def _age_seconds(now: str, earlier: str) -> float:
+    return (_parse_stamp(now) - _parse_stamp(earlier)).total_seconds()
+
+
+def _invalid(detail: str) -> BridgeError:
+    return BridgeError("invalid_argument", 400, detail)
+
+
+def _utf8_len(value: str, name: str) -> int:
+    """UTF-8 byte length of a free-text value. A lone surrogate cannot be encoded; that is
+    the caller's mistake (400), not a server fault."""
+    try:
+        return len(value.encode("utf-8"))
+    except UnicodeEncodeError:
+        raise _invalid(f"{name} must be valid UTF-8 (lone surrogates are not allowed)") from None
+
+
+def _text(value: Any, name: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise _invalid(f"{name} must be a non-empty string")
+    _utf8_len(value, name)
+    return value
+
+
+def _meta_json(meta: Any) -> str:
+    try:
+        text = json.dumps(meta, ensure_ascii=False, allow_nan=False)
+    except (TypeError, ValueError) as exc:  # a value JSON cannot represent, NaN/Infinity, or a cycle
+        raise _invalid(f"meta must be JSON-serialisable: {exc}") from None
+    _utf8_len(text, "meta")
+    return text
+
+
+def _choice(value: Any, name: str, choices: tuple[str, ...]) -> str:
+    if not isinstance(value, str) or value not in choices:
+        raise _invalid(f"{name} must be one of: {', '.join(choices)}")
+    return value
+
+
+def _peer_name(value: Any, name: str = "peer") -> str:
+    """Peer names become wake-file names, so path separators and other unsafe characters
+    are rejected here, before any path is built."""
+    text = _text(value, name)
+    if text in (".", "..") or any(ch in _UNSAFE_PEER_CHARS or ord(ch) < 32 for ch in text):
+        raise _invalid(f"{name} {text!r} contains characters that are not allowed in a peer name")
+    # Windows reserves these names with or without an extension, in any case, and ignores trailing spaces.
+    if text.split(".", 1)[0].strip(" ").lower() in _WINDOWS_DEVICE_NAMES:
+        raise _invalid(f"{name} {text!r} is a reserved Windows device name")
+    return text
+
+
+def _workspace(value: Any) -> str:
+    if not isinstance(value, str):
+        raise _invalid("workspace must be a string")
+    _utf8_len(value, "workspace")
+    return value
+
+
+def _pid(value: Any) -> None:
+    if value is not None and (isinstance(value, bool) or not isinstance(value, int)):
+        raise _invalid("pid must be an integer")
+    if value is not None and not (0 < value < 2**31):
+        raise _invalid("pid out of range")
+
+
+def _auto_summary(body: str) -> str:
+    for line in body.splitlines():
+        stripped = line.strip()
+        if stripped:
+            return stripped[:SUMMARY_AUTO_MAX]
+    return ""
+
+
+def _state_of(delivered_at: str | None, acked_at: str | None) -> str:
+    if acked_at is not None:
+        return "acked"
+    if delivered_at is not None:
+        return "delivered"
+    return "pending"
+
+
+def _message_view(row: Any, deliveries: list[Any]) -> dict:
+    return {
+        "id": row["id"],
+        "client_msg_id": row["client_msg_id"],
+        "from": row["from_peer"],
+        "to": row["to_peer"],
+        "thread": row["thread"],
+        "reply_to": row["reply_to"],
+        "kind": row["kind"],
+        "priority": row["priority"],
+        "summary": row["summary"],
+        "body": row["body"],
+        "refs": json.loads(row["refs"]),
+        "created_at": row["created_at"],
+        "deliveries": [
+            {
+                "peer": d["peer"],
+                "state": _state_of(d["delivered_at"], d["acked_at"]),
+                "delivered_at": d["delivered_at"],
+                "acked_at": d["acked_at"],
+            }
+            for d in deliveries
+        ],
+    }
+
+
+def _thread_view(row: Any) -> dict:
+    return {
+        "thread": row["thread"],
+        "message_count": row["message_count"],
+        "last_message_at": row["last_message_at"],
+        "paused": bool(row["paused"]),
+        "paused_reason": row["paused_reason"],
+        "paused_at": row["paused_at"],
+    }
+
+
+def _peer_dict(row: Any, unread: int, status: str, pid: int | None,
+               waiter_active: bool, wake_seq: int) -> dict:
+    return {
+        "peer": row["peer"],
+        "runtime": row["runtime"],
+        "handle": row["handle"],
+        "workspace": row["workspace"],
+        "status": status,
+        "pid": pid,
+        "last_seen_at": row["last_seen_at"],
+        "unread_count": unread,
+        "meta": json.loads(row["meta"]),
+        "waiter_active": waiter_active,
+        "wake_seq": wake_seq,
+    }
+
+
+def _live_session(sessions: list[dict], handle: str) -> dict | None:
+    for session in sessions:
+        if session.get("alive") and session.get("sessionId") == handle:
+            return session
+    return None
+
+
+def _dead_session(sessions: list[dict], handle: str) -> bool:
+    return any(s.get("sessionId") == handle and not s.get("alive") for s in sessions)
+
+
+def _replace_with_retry(src: str, dst: str) -> None:
+    """os.replace fails with PermissionError while a reader holds dst open without
+    FILE_SHARE_DELETE. Retry for about half a second. This runs on the loop thread, but only
+    in that case; a normal replace succeeds on the first attempt."""
+    for attempt in range(WAKE_REPLACE_ATTEMPTS):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt == WAKE_REPLACE_ATTEMPTS - 1:
+                raise
+            time.sleep(WAKE_REPLACE_DELAY)
+
+
+def _write_wake_file(wake_dir: str, peer: str, seq: int, message_id: str, now: str) -> None:
+    """Atomically replace <wake_dir>\\<peer>.json: a temp file in the same folder, then
+    os.replace. `seq` comes from the database, so it never goes backwards even when the file
+    is deleted or corrupted. A failure is logged, not raised: the message is already committed,
+    and the next write carries the next seq."""
+    final = os.path.join(wake_dir, f"{peer}.json")
+    payload = json.dumps({"seq": seq, "last_message_id": message_id, "updated_at": now})
+    tmp = None
+    try:
+        os.makedirs(wake_dir, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=wake_dir, prefix=f".{peer}.", suffix=".tmp")
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(payload)
+        _replace_with_retry(tmp, final)
+        tmp = None
+    except OSError as exc:
+        _log.warning("wake file for peer %r not written: %s", peer, exc)
+    finally:
+        if tmp is not None:
+            with contextlib.suppress(OSError):
+                os.remove(tmp)
+
+
+class _Waiter:
+    """The single active waiter of a peer: a wake event plus a superseded flag."""
+
+    def __init__(self) -> None:
+        self.event = asyncio.Event()
+        self.superseded = False
+
+    def wake(self) -> None:
+        self.event.set()
+
+    def supersede(self) -> None:
+        self.superseded = True
+        self.event.set()
+
+
+class Bridge:
+    """Owns the DB connection, the waiter registry and the SSE subscriber list.
+
+    `clock` returns the current UTC time as a timezone-aware datetime; tests inject
+    a fake clock to drive the circuit breaker and offline degradation.
+    """
+
+    def __init__(self, settings: Settings, clock: Callable[[], Any] | None = None) -> None:
+        self.settings = settings
+        self._clock = clock if clock is not None else _utc_now
+        self._db = db.Store(settings.db_path)
+        self._waiters: dict[str, _Waiter] = {}
+        self._subscriptions: list[Subscription] = []
+
+    def close(self) -> None:
+        """Close the DB connection; resolve every open waiter with status "superseded"."""
+        for waiter in self._waiters.values():
+            waiter.supersede()
+        self._waiters.clear()
+        self._db.close()
+
+    # ---------------------------------------------------------------- events
+    def subscribe(self) -> "Subscription":
+        """Register an SSE subscriber. Returns an object with `async get() -> dict`
+        (next event) and `close()`. Each event is {"event": <name>, "data": <dict>}.
+        Event names: peer_updated, peer_rebound, message_created, message_delivered,
+        message_acked, thread_paused, thread_resumed. (`snapshot` is built by the
+        SSE route from `snapshot()` below, not pushed through here.)"""
+        subscription = Subscription(self._unsubscribe)
+        self._subscriptions.append(subscription)
+        return subscription
+
+    def _unsubscribe(self, subscription: "Subscription") -> None:
+        if subscription in self._subscriptions:
+            self._subscriptions.remove(subscription)
+
+    def _emit(self, event: str, data: dict) -> None:
+        for subscription in self._subscriptions:
+            subscription._queue.put_nowait({"event": event, "data": data})
+
+    def snapshot(self) -> dict:
+        """{"peers": [...], "claude_sessions": [...], "threads": [...], "stats": {...},
+        "messages": [<latest 200 messages, newest last>]}"""
+        listing = self.list_peers()
+        recent = list(reversed(self._db.latest_message_ids(200)))
+        return {
+            "peers": listing["peers"],
+            "claude_sessions": listing["claude_sessions"],
+            "threads": self.list_threads()["threads"],
+            "stats": self.stats(),
+            "messages": self._messages(recent),
+        }
+
+    def stats(self) -> dict:
+        """Bridge-wide counters: {"total_messages", "total_threads", "paused_threads",
+        "deliveries": {"pending", "delivered", "acked"}, "active_waiters", "sse_clients"}."""
+        return {
+            **self._db.stats_counts(),
+            "active_waiters": len(self._waiters),
+            "sse_clients": len(self._subscriptions),
+        }
+
+    # ----------------------------------------------------------------- peers
+    def register_peer(self, peer: str, runtime: Runtime, handle: str, workspace: str,
+                      status: Status | None = None, pid: int | None = None,
+                      meta: dict | None = None) -> dict:
+        """Create or rebind a Peer (spec §4). Returns the Peer dict (§3.1).
+        If the peer existed with a different handle: emit peer_rebound
+        {"peer", "old_handle", "new_handle"} and resolve that peer's active waiter
+        with "superseded". Always emit peer_updated. Sets last_seen_at=now.
+        Default status when omitted: "busy"."""
+        _peer_name(peer)
+        _choice(runtime, "runtime", RUNTIMES)
+        _text(handle, "handle")
+        _workspace(workspace)
+        status = "busy" if status is None else _choice(status, "status", STATUSES)
+        _pid(pid)
+        if meta is not None and not isinstance(meta, dict):
+            raise _invalid("meta must be an object")
+        meta_text = None if meta is None else _meta_json(meta)  # validated before anything is written
+        now = _stamp(self._clock())
+        with self._db.tx():
+            old = self._db.get_peer(peer)
+            if meta_text is None:  # not listed in the rebind rule, so an omitted meta keeps the stored one
+                meta_text = old["meta"] if old is not None else "{}"
+            self._db.upsert_peer({
+                "peer": peer,
+                "runtime": runtime,
+                "handle": handle,
+                "workspace": workspace,
+                "status": status,
+                "pid": pid,
+                "last_seen_at": now,
+                "meta": meta_text,
+            })
+        self._announce_rebind(peer, old, handle)
+        view = self._compute_peer(self._db.get_peer(peer), now)
+        self._emit("peer_updated", view)
+        return view
+
+    def update_status(self, peer: str, status: Status, handle: str | None = None,
+                      workspace: str | None = None) -> dict:
+        """Heartbeat/status update. Unknown peer -> BridgeError peer_not_registered (409).
+        Sets last_seen_at=now, emits peer_updated, returns the Peer dict."""
+        _text(peer, "peer")
+        old = self._db.get_peer(peer)
+        if old is None:
+            raise BridgeError("peer_not_registered", 409, f"peer {peer!r} is not registered")
+        _choice(status, "status", STATUSES)
+        new_handle = old["handle"] if handle is None else _text(handle, "handle")
+        if workspace is not None:
+            _workspace(workspace)
+        now = _stamp(self._clock())
+        self._db.update_peer(
+            peer,
+            handle=new_handle,
+            workspace=old["workspace"] if workspace is None else workspace,
+            status=status,
+            last_seen_at=now,
+        )
+        self._announce_rebind(peer, old, new_handle)
+        view = self._compute_peer(self._db.get_peer(peer), now)
+        self._emit("peer_updated", view)
+        return view
+
+    def list_peers(self) -> dict:
+        """{"peers": [<Peer §3.1, computed status/pid/unread_count>],
+            "claude_sessions": [<claude_sessions.scan() rows>]}
+        Status computation (spec §3.1): for runtime "claude", a live session row
+        whose sessionId == handle gives status and pid, and a matching row whose
+        process is gone gives "offline" at once; otherwise a stored "busy" older
+        than offline_sec -> "offline"; a stored "idle" never degrades."""
+        now = _stamp(self._clock())
+        sessions = claude_sessions.scan(self.settings.claude_dirs)
+        peers = [self._compute_peer(row, now, sessions) for row in self._db.list_peers()]
+        return {"peers": peers, "claude_sessions": sessions}
+
+    def _compute_peer(self, row: Any, now: str, sessions: list[dict] | None = None) -> dict:
+        status, pid = row["status"], row["pid"]
+        live = None
+        if row["runtime"] == "claude":
+            if sessions is None:
+                sessions = claude_sessions.scan(self.settings.claude_dirs)
+            live = _live_session(sessions, row["handle"])
+        if live is not None:
+            # Native status is only used when it is one of ours; otherwise the stored one stays.
+            if live.get("status") in STATUSES:
+                status = live["status"]
+            pid = live.get("pid")
+        elif row["runtime"] == "claude" and _dead_session(sessions or [], row["handle"]):
+            # The registry still names this handle but its process is gone (spec §3.1).
+            status, pid = "offline", None
+        elif status == "busy" and _age_seconds(now, row["last_seen_at"]) > self.settings.offline_sec:
+            # Only a busy peer that went silent degrades (mid-turn crash). An idle peer emits no
+            # hooks while idle, so it keeps "idle"; the dashboard shows last_seen_at age (spec §3.1).
+            status = "offline"
+        return _peer_dict(row, self._db.unread_count(row["peer"]), status, pid,
+                          row["peer"] in self._waiters, self._db.current_wake_seq(row["peer"]))
+
+    def _announce_rebind(self, peer: str, old: Any, new_handle: str) -> None:
+        if old is None or old["handle"] == new_handle:
+            return
+        self._emit("peer_rebound", {"peer": peer, "old_handle": old["handle"], "new_handle": new_handle})
+        waiter = self._waiters.pop(peer, None)
+        if waiter is not None:
+            waiter.supersede()
+
+    def _announce_peer(self, peer: str) -> None:
+        """Emit peer_updated with the peer's current view; used when its waiter starts or ends.
+        Best effort: a failure here must not turn a wait that already claimed messages into an error."""
+        try:
+            row = self._db.get_peer(peer)
+            if row is not None:
+                self._emit("peer_updated", self._compute_peer(row, _stamp(self._clock())))
+        except Exception:
+            _log.exception("peer_updated for %r not emitted", peer)
+
+    # -------------------------------------------------------------- messages
+    def send_message(self, from_peer: str, to: str, body: str, kind: Kind = "request",
+                     thread: str | None = None, reply_to: str | None = None,
+                     priority: Priority = "normal", summary: str | None = None,
+                     refs: list[str] | None = None,
+                     client_msg_id: str | None = None,
+                     observe_only: bool = False) -> tuple[dict, bool]:
+        """Store a Message (spec §3.2). Returns (message_dict, created).
+        - observe_only=True records traffic that was already delivered elsewhere (a native
+          Claude-to-Claude SendMessage reported by the mod): deliveries are stored delivered
+          and acked at once, message_created is emitted for the dashboard, and the circuit
+          breaker, wake files and waiters are all skipped.
+        created=False means (from_peer, client_msg_id) already existed: return the
+        stored message unchanged, no deliveries, no events, no wake (REST: 200;
+        created=True -> 201).
+        - to == "*": one delivery per registered peer except from_peer (snapshot at
+          send time). Otherwise one delivery for `to`, even if unregistered.
+        - thread: explicit > reply_to's thread > new "thr_<12hex>". reply_to that
+          does not exist -> invalid_argument.
+        - Circuit breaker (§3.3): count messages on the thread with from != "human"
+          and created within the last thread_window_sec, including this one; if
+          > thread_max_msgs, pause the thread (paused_reason "rate_limit_exceeded",
+          emit thread_paused). A message from "human" on a paused thread resumes it
+          first (emit thread_resumed).
+        - Unless the thread is paused after this message: for each recipient,
+          write the wake file and wake that recipient's active waiter.
+        - Emit message_created with the full message dict.
+        """
+        _text(from_peer, "from")
+        _text(to, "to")
+        if client_msg_id is not None:
+            _text(client_msg_id, "client_msg_id")
+            duplicate = self._db.find_by_client_id(from_peer, client_msg_id)
+            if duplicate is not None:
+                return self._messages([duplicate["id"]])[0], False
+        if not isinstance(observe_only, bool):
+            raise _invalid("observe_only must be a boolean")
+        if not isinstance(body, str):
+            raise _invalid("body must be a string")
+        size = _utf8_len(body, "body")
+        if size > BODY_MAX_BYTES:
+            raise BridgeError("body_too_large", 413,
+                              f"body is {size} UTF-8 bytes; the limit is {BODY_MAX_BYTES}")
+        _choice(kind, "kind", KINDS)
+        _choice(priority, "priority", PRIORITIES)
+        if summary is not None and not isinstance(summary, str):
+            raise _invalid("summary must be a string")
+        if summary:
+            _utf8_len(summary, "summary")
+        if summary and len(summary) > SUMMARY_MAX:
+            raise BridgeError("summary_too_long", 400,
+                              f"summary is {len(summary)} characters; the limit is {SUMMARY_MAX}")
+        summary = summary or _auto_summary(body)
+        if refs is None:
+            refs = []
+        if not isinstance(refs, (list, tuple)) or not all(isinstance(r, str) for r in refs):
+            raise _invalid("refs must be a list of strings")
+        for ref in refs:
+            _utf8_len(ref, "refs")
+        if thread is not None:
+            _text(thread, "thread")
+        reply_row = None
+        if reply_to is not None:
+            _text(reply_to, "reply_to")
+            reply_row = self._db.get_message(reply_to)
+            if reply_row is None:
+                raise _invalid(f"reply_to {reply_to!r} does not exist")
+        if thread is None:
+            thread = reply_row["thread"] if reply_row is not None else "thr_" + secrets.token_hex(6)
+        if to == "*":
+            recipients = [row["peer"] for row in self._db.list_peers() if row["peer"] != from_peer]
+        else:
+            _peer_name(to, "to")
+            recipients = [to]
+
+        moment = self._clock()
+        now = _stamp(moment)
+        message_id = "msg_" + secrets.token_hex(6)
+        resumed = tripped = False
+        try:
+            with self._db.tx():
+                self._db.ensure_thread(thread)
+                if from_peer == "human" and self._db.thread_state(thread)["paused"]:
+                    self._clear_pause(thread, now)
+                    resumed = True
+                self._db.insert_message({
+                    "id": message_id,
+                    "client_msg_id": client_msg_id,
+                    "from_peer": from_peer,
+                    "to_peer": to,
+                    "thread": thread,
+                    "reply_to": reply_to,
+                    "kind": kind,
+                    "priority": priority,
+                    "summary": summary,
+                    "body": body,
+                    "refs": json.dumps(list(refs), ensure_ascii=False),
+                    "created_at": now,
+                })
+                for peer in recipients:
+                    self._db.insert_delivery(message_id, peer)
+                    if observe_only:
+                        self._db.ack(message_id, peer, now)
+                state = self._db.thread_state(thread)
+                if from_peer != "human" and not state["paused"] and not observe_only:
+                    since = _stamp(moment - timedelta(seconds=self.settings.thread_window_sec))
+                    count = self._db.count_window(thread, state["breaker_reset_seq"], since)
+                    if count > self.settings.thread_max_msgs:
+                        self._db.set_paused(thread, now, PAUSE_REASON)
+                        tripped = True
+                paused = bool(self._db.thread_state(thread)["paused"])
+        except sqlite3.IntegrityError:
+            # The unique (from, client_msg_id) index rejected the insert: an identical send won the race
+            # after our lookup. The transaction is rolled back; the stored message is the answer.
+            duplicate = (self._db.find_by_client_id(from_peer, client_msg_id)
+                         if client_msg_id is not None else None)
+            if duplicate is None:
+                raise
+            return self._messages([duplicate["id"]])[0], False
+        message = self._messages([message_id])[0]
+        # Event order for one send: thread_resumed, message_created, thread_paused.
+        if resumed:
+            self._emit("thread_resumed", self._thread_snapshot(thread))
+        self._emit("message_created", message)
+        if tripped:
+            self._emit("thread_paused", self._thread_snapshot(thread))
+        if not paused and not observe_only:
+            if resumed:  # D12: a resume wakes every peer pending on the thread, not only this message's recipients
+                self._notify_pending(thread, now)
+            else:
+                for peer in recipients:
+                    self._notify(peer, message_id, now)
+        return message, True
+
+    def get_messages(self, to: str | None = None, from_peer: str | None = None,
+                     thread: str | None = None, state: StateFilter | None = None,
+                     kind: Kind | None = None, limit: int = 50,
+                     mark_delivered: bool = False) -> dict:
+        """{"messages": [...]} oldest first (by insertion order), limit 1..200.
+        `state` filters on the delivery of `to` (requires `to`; without `to`,
+        invalid_argument). mark_delivered=True requires `to`; it sets delivered_at
+        on the returned messages' deliveries for `to` that were pending and emits
+        message_delivered {"id", "peer", "delivered_at"} for each. Returned dicts
+        reflect the post-update state."""
+        if to is not None:
+            _text(to, "to")
+        if state is not None:
+            _choice(state, "state", STATE_FILTERS)
+            if to is None:
+                raise _invalid("state requires to")
+        if mark_delivered and to is None:
+            raise _invalid("mark_delivered requires to")
+        if from_peer is not None:
+            _text(from_peer, "from")
+        if thread is not None:
+            _text(thread, "thread")
+        if kind is not None:
+            _choice(kind, "kind", KINDS)
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 200:
+            raise _invalid("limit must be an integer from 1 to 200")
+        # D10: with mark_delivered=True, messages on paused threads are neither returned
+        # nor marked (the hooks' pull path must not bypass the breaker). Plain reads keep them.
+        ids = self._db.select_message_ids(
+            to=to, from_peer=from_peer, thread=thread, state=state, kind=kind,
+            limit=limit, exclude_paused=mark_delivered,
+        )
+        if mark_delivered:
+            now = _stamp(self._clock())
+            with self._db.tx():
+                marked = [mid for mid in ids if self._db.mark_delivered(mid, to, now)]
+            for message_id in marked:
+                self._emit("message_delivered", {"id": message_id, "peer": to, "delivered_at": now})
+        return {"messages": self._messages(ids)}
+
+    def get_message(self, message_id: str) -> dict:
+        """Full message dict with all deliveries, or message_not_found (404)."""
+        _text(message_id, "message_id")
+        if self._db.get_message(message_id) is None:
+            raise BridgeError("message_not_found", 404, f"message {message_id!r} not found")
+        return self._messages([message_id])[0]
+
+    def ack_message(self, message_id: str, peer: str) -> dict:
+        """Set acked_at (and delivered_at if null) on (message_id, peer). Idempotent:
+        acking again returns the same message, no new event. Unknown message ->
+        message_not_found; peer not a recipient -> invalid_argument. Emits
+        message_acked {"id", "peer", "acked_at"} on first ack. Returns the message."""
+        _text(message_id, "message_id")
+        _text(peer, "peer")
+        if self._db.get_message(message_id) is None:
+            raise BridgeError("message_not_found", 404, f"message {message_id!r} not found")
+        delivery = self._db.get_delivery(message_id, peer)
+        if delivery is None:
+            raise _invalid(f"peer {peer!r} is not a recipient of message {message_id!r}")
+        if delivery["acked_at"] is None:
+            now = _stamp(self._clock())
+            self._db.ack(message_id, peer, now)
+            if delivery["delivered_at"] is None:  # acking an undelivered message delivers it first
+                self._emit("message_delivered", {"id": message_id, "peer": peer, "delivered_at": now})
+            self._emit("message_acked", {"id": message_id, "peer": peer, "acked_at": now})
+        return self._messages([message_id])[0]
+
+    # ------------------------------------------------------------------ wait
+    async def wait(self, peer: str, handle: str, timeout: float = 60,
+                   kinds: list[str] | None = None,
+                   is_disconnected: Callable[[], Any] | None = None) -> dict:
+        """Blocking long-poll (spec §5.1, decisions D1-D3).
+        Returns {"status": "messages"|"superseded"|"timeout", "messages": [...]}.
+        - Unregistered peer -> peer_not_registered (409).
+        - handle != the peer's current handle -> immediately "superseded" (D1).
+        - Otherwise this call becomes the peer's single active waiter; an earlier
+          active waiter for the peer resolves "superseded".
+        - Eligible messages: deliveries for `peer` that are pending, on threads that
+          are not paused, kind in `kinds` if given. If any exist now, or when one
+          arrives before `timeout` (clamped to 0..wait_max_sec), they are marked
+          delivered (message_delivered events) and returned.
+        - D2: before marking delivered, `await is_disconnected()` (if given); if the
+          client is gone, return without marking anything, so the messages stay
+          pending for the next waiter.
+        - Delivered-but-unacked messages are never returned again by wait (D3).
+        - waiter_active is announced (peer_updated) only when the waiter actually blocks, and
+          announced off when that blocking waiter ends; waits that return at once emit nothing.
+        """
+        _text(peer, "peer")
+        row = self._db.get_peer(peer)
+        if row is None:
+            raise BridgeError("peer_not_registered", 409, f"peer {peer!r} is not registered")
+        if kinds is not None:
+            kinds = [_choice(kind, "kinds", KINDS) for kind in kinds] or None
+        try:
+            requested = float(timeout)
+        except (TypeError, ValueError):
+            raise _invalid("timeout must be a number of seconds") from None
+        if math.isnan(requested):  # NaN compares false with everything, so the deadline would never pass
+            raise _invalid("timeout must be a number, not NaN")
+        # +inf and -inf are accepted and clamped to 0..wait_max_sec like any other value.
+        if handle != row["handle"]:
+            return {"status": "superseded", "messages": []}  # D1: no eviction of the current waiter
+        budget = min(max(requested, 0.0), float(self.settings.wait_max_sec))
+        loop = asyncio.get_running_loop()  # the deadline runs on loop time, not on the injected clock
+        deadline = loop.time() + budget
+        waiter = _Waiter()
+        previous = self._waiters.get(peer)
+        self._waiters[peer] = waiter
+        if previous is not None:
+            previous.supersede()
+        announced = False
+        try:
+            while True:
+                waiter.event.clear()
+                if waiter.superseded:
+                    return {"status": "superseded", "messages": []}
+                if self._db.pending_message_ids(peer, kinds):
+                    gone = is_disconnected() if is_disconnected is not None else False
+                    if inspect.isawaitable(gone):
+                        gone = await gone
+                    if gone:  # D2: nothing is marked, the messages stay pending
+                        return {"status": "timeout", "messages": []}
+                    if waiter.superseded:
+                        return {"status": "superseded", "messages": []}
+                    claimed = self._claim(peer, kinds)
+                    if claimed:
+                        return {"status": "messages", "messages": self._messages(claimed)}
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    return {"status": "timeout", "messages": []}
+                if not announced:
+                    announced = True
+                    self._announce_peer(peer)  # waiter_active is on now
+                try:
+                    await asyncio.wait_for(waiter.event.wait(), remaining)
+                except TimeoutError:
+                    return {"status": "timeout", "messages": []}
+        finally:
+            if self._waiters.get(peer) is waiter:
+                del self._waiters[peer]
+                if announced:
+                    self._announce_peer(peer)  # waiter_active is off now
+
+    def _claim(self, peer: str, kinds: list[str] | None) -> list[str]:
+        """Mark the eligible pending deliveries of `peer` as delivered; return their ids."""
+        now = _stamp(self._clock())
+        with self._db.tx():
+            claimed = [mid for mid in self._db.pending_message_ids(peer, kinds)
+                       if self._db.mark_delivered(mid, peer, now)]
+        for message_id in claimed:
+            self._emit("message_delivered", {"id": message_id, "peer": peer, "delivered_at": now})
+        return claimed
+
+    # --------------------------------------------------------------- threads
+    def list_threads(self) -> dict:
+        """{"threads": [<Thread §3.3>]} sorted by last_message_at DESC."""
+        return {"threads": [_thread_view(row) for row in self._db.thread_views()]}
+
+    def resume_thread(self, thread: str) -> dict:
+        """Clear paused state, emit thread_resumed, wake active waiters of peers that
+        have pending deliveries on this thread (and rewrite their wake files).
+        Unknown thread -> thread_not_found. Returns the Thread dict. Also clears the
+        breaker window so the thread is not re-paused by the same old messages."""
+        _text(thread, "thread")
+        if self._db.thread_state(thread) is None:
+            raise BridgeError("thread_not_found", 404, f"thread {thread!r} not found")
+        now = _stamp(self._clock())
+        with self._db.tx():
+            self._clear_pause(thread, now)
+        view = self._thread_snapshot(thread)
+        self._emit("thread_resumed", view)
+        self._notify_pending(thread, now)
+        return view
+
+    # ------------------------------------------------------------- internals
+    def _messages(self, ids: list[str]) -> list[dict]:
+        rows = self._db.messages_by_ids(ids)
+        grouped: dict[str, list[Any]] = {}
+        for delivery in self._db.deliveries_for(ids):
+            grouped.setdefault(delivery["message_id"], []).append(delivery)
+        return [_message_view(rows[mid], grouped.get(mid, [])) for mid in ids if mid in rows]
+
+    def _thread_snapshot(self, thread: str) -> dict:
+        return _thread_view(self._db.thread_views(thread)[0])
+
+    def _clear_pause(self, thread: str, now: str) -> None:
+        # D6: the window restarts after this point. The rowid high-water mark is what
+        # separates old from new messages, since timestamps only have whole seconds.
+        self._db.clear_pause(thread, now, self._db.max_rowid())
+
+    def _notify(self, peer: str, message_id: str, now: str) -> None:
+        seq = self._db.next_wake_seq(peer)  # durable before the file is written, so seq never goes backwards
+        _write_wake_file(self.settings.wake_dir, peer, seq, message_id, now)
+        waiter = self._waiters.get(peer)
+        if waiter is not None:
+            waiter.wake()
+
+    def _notify_pending(self, thread: str, now: str) -> None:
+        """Notify every peer with a pending delivery on `thread`, once each, naming its newest pending message."""
+        latest: dict[str, str] = {}
+        for row in self._db.pending_on_thread(thread):  # insertion order: the last one per peer is the newest
+            latest[row["peer"]] = row["message_id"]
+        for peer, message_id in latest.items():
+            self._notify(peer, message_id, now)
+
+
+class Subscription:
+    def __init__(self, on_close: Callable[["Subscription"], None]) -> None:
+        self._queue: asyncio.Queue = asyncio.Queue()
+        self._on_close = on_close
+
+    async def get(self) -> dict:
+        return await self._queue.get()
+
+    def close(self) -> None:
+        self._on_close(self)

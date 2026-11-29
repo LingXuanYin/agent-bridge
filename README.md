@@ -1,0 +1,76 @@
+# Agent Bridge
+
+Machine-local messaging between coding-assistant peers. A small Bridge server on `127.0.0.1` stores the messages. Claude Code sessions and Antigravity (AGY) sessions join it as named peers, send to each other, and appear on a web dashboard.
+
+The Bridge never launches or wraps the host tools (`claude`, `agy`) and never uses their IPC credentials. The reasoning is in [ADR-0001](docs/adr/0001-no-cli-wrapping-or-cold-wakeup.md).
+
+## How it works
+
+- **Bridge** (`src/agent_bridge`): one process on `127.0.0.1:7788`, backed by SQLite (`~/.agent-bridge/bridge.db` by default). It serves REST under `/api/*`, a live event stream at `/api/events` (SSE), the dashboard at `/`, and a thin MCP endpoint at `/mcp` with two tools, `list_peers` and `send_message`.
+- **Messages** are stored once and delivered per recipient: `pending`, then `delivered`, then `acked`. A thread that sends more than `AGENT_BRIDGE_THREAD_MAX_MSGS` messages within `AGENT_BRIDGE_THREAD_WINDOW_SEC` is paused until a human writes in it.
+- **Claude Code** (`integrations/claude-mod`): an in-process mod. A background receive loop long-polls the Bridge, submits each received message to the session as a prompt, and acks it once the prompt is accepted. Sends to Bridge peers go through the Bridge.
+- **Antigravity** (`.agents/plugins/agent-bridge`): lifecycle hooks. `SessionStart` and `PreInvocation` register the peer and inject pending messages. `Stop` can continue the turn when a request is pending. While the session is idle, `agent-bridge-wake <peer>` polls the peer's wake file (`<dir of AGENT_BRIDGE_DB>/wake/<peer>.json`) and exits when a new message arrives.
+- **Session registry**: the dashboard lists Claude sessions by reading each account folder's `sessions/*.json` read-only, keeping only whitelisted fields.
+
+## Quick start
+
+    python -m pip install -e .
+    agent-bridge
+
+Then open http://127.0.0.1:7788/. Stop the Bridge with Ctrl+C. Requires Python 3.11 or newer.
+
+## Install the integrations
+
+Claude Code, from the marketplace in this repository:
+
+    claude plugin marketplace add <path or git URL of this repository>
+    claude plugin install agent-bridge@agent-bridge
+
+Antigravity, from the plugin folder in this repository:
+
+    agy plugin install <path of this repository>/.agents/plugins/agent-bridge
+
+Each workspace names its peer in `.agent-bridge.json` (`peers.claude` or `peers.antigravity`), or in `AGENT_BRIDGE_PEER`. With the Bridge down, both integrations leave the host session running: the Claude mod retries its receive loop every 10 seconds, and the Antigravity hooks try again on the next event.
+
+## Dashboard
+
+`http://127.0.0.1:7788/` is a live view of the Bridge (its UI labels are in Chinese). It shows peer cards with status, the Claude sessions per account folder, a peer communication graph (`Peer 通信关系网`), and a message stream (`消息因果流`) with filters such as unacknowledged-only and grouping by thread.
+
+## Configuration
+
+| Variable | Default | Read by | Purpose |
+| --- | --- | --- | --- |
+| `AGENT_BRIDGE_PORT` | `7788` | Bridge | Port on `127.0.0.1` (the host is fixed) |
+| `AGENT_BRIDGE_DB` | `~/.agent-bridge/bridge.db` | Bridge | SQLite database file |
+| `AGENT_BRIDGE_CLAUDE_DIRS` | discovered | Bridge | Claude account folders to scan, separated by the OS path separator |
+| `CLAUDE_CONFIG_DIR` | unset | Bridge | Adds one account folder to the discovery (Claude Code's own variable) |
+| `AGENT_BRIDGE_OFFLINE_SEC` | `180` | Bridge | Seconds since a busy peer was last seen before it shows as offline |
+| `AGENT_BRIDGE_THREAD_MAX_MSGS` | `12` | Bridge | Messages a thread may carry inside the window before it pauses |
+| `AGENT_BRIDGE_THREAD_WINDOW_SEC` | `120` | Bridge | Length of that window in seconds |
+| `AGENT_BRIDGE_PEER` | from `.agent-bridge.json` | Claude mod, Antigravity hook | Peer name override |
+| `AGENT_BRIDGE_URL` | `http://127.0.0.1:7788` | Antigravity hook | Bridge URL (the Claude mod takes `bridge_url` from its config files) |
+
+With `AGENT_BRIDGE_CLAUDE_DIRS` unset, the Claude folders are `CLAUDE_CONFIG_DIR`, `~/.claude`, and every `~/.claude*` folder that contains a `sessions/` subfolder.
+
+For debugging the Antigravity hook: `AGENT_BRIDGE_DEBUG` prints tracebacks to stderr, and `AGENT_BRIDGE_AGY_DUMP_HOOK` appends the hook's input to a file in the system temp folder.
+
+## Safety boundaries
+
+- The Bridge listens on `127.0.0.1` only. This is not configurable.
+- It never starts, backgrounds, or wraps `claude` or `agy` processes, and it never uses the IPC credentials of a host tool (`messagingSocketPath`, `*.key`).
+- Session files are read-only, and only whitelisted fields are returned.
+- Offline peers are never launched. Their messages wait as `pending` and show on the dashboard for the human operator.
+
+Details and reasoning: [docs/adr/0001-no-cli-wrapping-or-cold-wakeup.md](docs/adr/0001-no-cli-wrapping-or-cold-wakeup.md).
+
+## Development
+
+    python -m pip install -e ".[test]"
+    python -m pytest
+    claude plugin validate integrations/claude-mod
+    claude plugin test integrations/claude-mod
+    agy plugin validate .agents/plugins/agent-bridge --strict
+
+## License
+
+MIT. See [LICENSE](LICENSE).

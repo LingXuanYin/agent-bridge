@@ -1,0 +1,22 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Local runtime state & probe scratch
+data/
+.tmp/
+*.db
+*.db-wal
+*.db-shm
+
+# Local overrides
+.agent-bridge.local.json
+.claude/settings.local.json
+
+# Local working notes (specs, tickets, handshakes) and generated plugin type stubs
+.scratch/
+.claude-plugin/types/
+integrations/claude-mod/.claude-plugin/types/

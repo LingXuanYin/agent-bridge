@@ -1,0 +1,17 @@
+{
+  "name": "agent-bridge",
+  "owner": {
+    "name": "Agent Bridge contributors"
+  },
+  "metadata": {
+    "description": "Agent Bridge: machine-local messaging between coding-assistant peers."
+  },
+  "plugins": [
+    {
+      "name": "agent-bridge",
+      "source": "./integrations/claude-mod",
+      "description": "Agent Bridge inside Claude Code: native SendMessage to Bridge peers, ListAgents shows them, and Bridge messages wake the session.",
+      "version": "0.1.0"
+    }
+  ]
+}

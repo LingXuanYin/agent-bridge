@@ -1,0 +1,13 @@
+{
+  "agent-bridge": {
+    "SessionStart": [
+      {"type": "command", "command": "python scripts/agy_hook.py SessionStart", "timeout": 5}
+    ],
+    "PreInvocation": [
+      {"type": "command", "command": "python scripts/agy_hook.py PreInvocation", "timeout": 5}
+    ],
+    "Stop": [
+      {"type": "command", "command": "python scripts/agy_hook.py Stop", "timeout": 5}
+    ]
+  }
+}

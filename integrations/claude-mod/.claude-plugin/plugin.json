@@ -1,0 +1,9 @@
+{
+  "name": "agent-bridge",
+  "version": "0.1.0",
+  "description": "Agent Bridge inside Claude Code: native SendMessage to Bridge peers, ListAgents shows them, and Bridge messages wake the session.",
+  "author": {
+    "name": "Agent Bridge contributors"
+  },
+  "license": "MIT"
+}

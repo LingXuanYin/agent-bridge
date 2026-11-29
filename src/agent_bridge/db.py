@@ -1,0 +1,316 @@
+"""SQLite schema and queries for the Agent Bridge.
+
+`service.Bridge` owns the single connection and calls these methods from the event
+loop thread only. The journal is WAL and foreign keys are enforced. Timestamps are
+text supplied by the caller (`YYYY-MM-DDTHH:MM:SSZ`); message ordering uses the
+SQLite rowid of `messages`, never the timestamp (D5).
+"""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+from contextlib import contextmanager
+from typing import Any, Iterator, Sequence
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS peers (
+    peer          TEXT PRIMARY KEY,
+    runtime       TEXT NOT NULL,
+    handle        TEXT NOT NULL,
+    workspace     TEXT NOT NULL,
+    status        TEXT NOT NULL,
+    pid           INTEGER,
+    last_seen_at  TEXT NOT NULL,
+    meta          TEXT NOT NULL DEFAULT '{}'
+);
+CREATE TABLE IF NOT EXISTS messages (
+    id             TEXT PRIMARY KEY,
+    client_msg_id  TEXT,
+    from_peer      TEXT NOT NULL,
+    to_peer        TEXT NOT NULL,
+    thread         TEXT NOT NULL,
+    reply_to       TEXT,
+    kind           TEXT NOT NULL,
+    priority       TEXT NOT NULL,
+    summary        TEXT NOT NULL,
+    body           TEXT NOT NULL,
+    refs           TEXT NOT NULL DEFAULT '[]',
+    created_at     TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS messages_idempotency
+    ON messages (from_peer, client_msg_id) WHERE client_msg_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS messages_thread ON messages (thread);
+CREATE TABLE IF NOT EXISTS deliveries (
+    message_id    TEXT NOT NULL REFERENCES messages (id),
+    peer          TEXT NOT NULL,
+    delivered_at  TEXT,
+    acked_at      TEXT,
+    PRIMARY KEY (message_id, peer)
+);
+CREATE INDEX IF NOT EXISTS deliveries_peer ON deliveries (peer, delivered_at);
+CREATE TABLE IF NOT EXISTS wake_seq (
+    peer  TEXT PRIMARY KEY,
+    seq   INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS threads (
+    thread             TEXT PRIMARY KEY,
+    paused             INTEGER NOT NULL DEFAULT 0,
+    paused_reason      TEXT,
+    paused_at          TEXT,
+    breaker_reset_at   TEXT,
+    -- rowid high-water mark at the last resume (D6); messages with a larger rowid are new
+    breaker_reset_seq  INTEGER NOT NULL DEFAULT 0
+);
+"""
+
+_STATE_SQL = {
+    "pending": "d.delivered_at IS NULL",
+    "delivered": "d.delivered_at IS NOT NULL AND d.acked_at IS NULL",
+    "acked": "d.acked_at IS NOT NULL",
+    "unacked": "d.acked_at IS NULL",
+}
+
+
+def _marks(count: int) -> str:
+    return ",".join("?" * count)
+
+
+class Store:
+    def __init__(self, path: str) -> None:
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        # The Bridge may be built on one thread and run on another; access is still serialized by the loop.
+        self.conn = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute("PRAGMA foreign_keys=ON")
+        self.conn.executescript(SCHEMA)
+
+    def close(self) -> None:
+        self.conn.close()
+
+    @contextmanager
+    def tx(self) -> Iterator[None]:
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+        except BaseException:
+            self.conn.execute("ROLLBACK")
+            raise
+        self.conn.execute("COMMIT")
+
+    # ----------------------------------------------------------------- peers
+    def get_peer(self, peer: str) -> sqlite3.Row | None:
+        return self.conn.execute("SELECT * FROM peers WHERE peer = ?", (peer,)).fetchone()
+
+    def list_peers(self) -> list[sqlite3.Row]:
+        return self.conn.execute("SELECT * FROM peers ORDER BY peer").fetchall()
+
+    def upsert_peer(self, row: dict[str, Any]) -> None:
+        self.conn.execute(
+            "INSERT INTO peers (peer, runtime, handle, workspace, status, pid, last_seen_at, meta) "
+            "VALUES (:peer, :runtime, :handle, :workspace, :status, :pid, :last_seen_at, :meta) "
+            "ON CONFLICT(peer) DO UPDATE SET runtime = excluded.runtime, handle = excluded.handle, "
+            "workspace = excluded.workspace, status = excluded.status, pid = excluded.pid, "
+            "last_seen_at = excluded.last_seen_at, meta = excluded.meta",
+            row,
+        )
+
+    def update_peer(self, peer: str, *, handle: str, workspace: str, status: str,
+                    last_seen_at: str) -> None:
+        self.conn.execute(
+            "UPDATE peers SET handle = ?, workspace = ?, status = ?, last_seen_at = ? WHERE peer = ?",
+            (handle, workspace, status, last_seen_at, peer),
+        )
+
+    def next_wake_seq(self, peer: str) -> int:
+        """Increment the peer's wake sequence in one statement and return the new value."""
+        rows = self.conn.execute(
+            "INSERT INTO wake_seq (peer, seq) VALUES (?, 1) "
+            "ON CONFLICT(peer) DO UPDATE SET seq = seq + 1 RETURNING seq",
+            (peer,),
+        ).fetchall()  # fetch all rows so the statement completes and autocommits
+        return int(rows[0][0])
+
+    def current_wake_seq(self, peer: str) -> int:
+        row = self.conn.execute("SELECT seq FROM wake_seq WHERE peer = ?", (peer,)).fetchone()
+        return int(row[0]) if row is not None else 0
+
+    def unread_count(self, peer: str) -> int:
+        row = self.conn.execute(
+            "SELECT COUNT(*) FROM deliveries WHERE peer = ? AND acked_at IS NULL", (peer,)
+        ).fetchone()
+        return int(row[0])
+
+    # -------------------------------------------------------------- messages
+    def insert_message(self, row: dict[str, Any]) -> None:
+        self.conn.execute(
+            "INSERT INTO messages (id, client_msg_id, from_peer, to_peer, thread, reply_to, kind, "
+            "priority, summary, body, refs, created_at) "
+            "VALUES (:id, :client_msg_id, :from_peer, :to_peer, :thread, :reply_to, :kind, "
+            ":priority, :summary, :body, :refs, :created_at)",
+            row,
+        )
+
+    def get_message(self, message_id: str) -> sqlite3.Row | None:
+        return self.conn.execute("SELECT * FROM messages WHERE id = ?", (message_id,)).fetchone()
+
+    def find_by_client_id(self, from_peer: str, client_msg_id: str) -> sqlite3.Row | None:
+        return self.conn.execute(
+            "SELECT * FROM messages WHERE from_peer = ? AND client_msg_id = ?",
+            (from_peer, client_msg_id),
+        ).fetchone()
+
+    def messages_by_ids(self, ids: Sequence[str]) -> dict[str, sqlite3.Row]:
+        if not ids:
+            return {}
+        rows = self.conn.execute(
+            f"SELECT * FROM messages WHERE id IN ({_marks(len(ids))})", list(ids)
+        ).fetchall()
+        return {row["id"]: row for row in rows}
+
+    def latest_message_ids(self, limit: int) -> list[str]:
+        rows = self.conn.execute("SELECT id FROM messages ORDER BY rowid DESC LIMIT ?", (limit,))
+        return [row[0] for row in rows]
+
+    def max_rowid(self) -> int:
+        return int(self.conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM messages").fetchone()[0])
+
+    def select_message_ids(self, *, to: str | None, from_peer: str | None, thread: str | None,
+                           state: str | None, kind: str | None, limit: int,
+                           exclude_paused: bool) -> list[str]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if to is not None:
+            predicate = "d.peer = ?"
+            params.append(to)
+            if state is not None:
+                predicate += " AND " + _STATE_SQL[state]
+            clauses.append(f"EXISTS (SELECT 1 FROM deliveries d WHERE d.message_id = m.id AND {predicate})")
+        if from_peer is not None:
+            clauses.append("m.from_peer = ?")
+            params.append(from_peer)
+        if thread is not None:
+            clauses.append("m.thread = ?")
+            params.append(thread)
+        if kind is not None:
+            clauses.append("m.kind = ?")
+            params.append(kind)
+        if exclude_paused:
+            clauses.append("NOT EXISTS (SELECT 1 FROM threads t WHERE t.thread = m.thread AND t.paused = 1)")
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        params.append(limit)
+        rows = self.conn.execute(f"SELECT m.id FROM messages m{where} ORDER BY m.rowid LIMIT ?", params)
+        return [row[0] for row in rows.fetchall()]
+
+    # ------------------------------------------------------------ deliveries
+    def insert_delivery(self, message_id: str, peer: str) -> None:
+        self.conn.execute("INSERT INTO deliveries (message_id, peer) VALUES (?, ?)", (message_id, peer))
+
+    def get_delivery(self, message_id: str, peer: str) -> sqlite3.Row | None:
+        return self.conn.execute(
+            "SELECT * FROM deliveries WHERE message_id = ? AND peer = ?", (message_id, peer)
+        ).fetchone()
+
+    def deliveries_for(self, ids: Sequence[str]) -> list[sqlite3.Row]:
+        if not ids:
+            return []
+        return self.conn.execute(
+            f"SELECT * FROM deliveries WHERE message_id IN ({_marks(len(ids))}) ORDER BY message_id, peer",
+            list(ids),
+        ).fetchall()
+
+    def mark_delivered(self, message_id: str, peer: str, at: str) -> bool:
+        cur = self.conn.execute(
+            "UPDATE deliveries SET delivered_at = ? WHERE message_id = ? AND peer = ? AND delivered_at IS NULL",
+            (at, message_id, peer),
+        )
+        return cur.rowcount == 1
+
+    def ack(self, message_id: str, peer: str, at: str) -> None:
+        self.conn.execute(
+            "UPDATE deliveries SET acked_at = ?, delivered_at = COALESCE(delivered_at, ?) "
+            "WHERE message_id = ? AND peer = ? AND acked_at IS NULL",
+            (at, at, message_id, peer),
+        )
+
+    def pending_message_ids(self, peer: str, kinds: Sequence[str] | None) -> list[str]:
+        sql = (
+            "SELECT m.id FROM deliveries d "
+            "JOIN messages m ON m.id = d.message_id "
+            "JOIN threads t ON t.thread = m.thread "
+            "WHERE d.peer = ? AND d.delivered_at IS NULL AND t.paused = 0"
+        )
+        params: list[Any] = [peer]
+        if kinds:
+            sql += f" AND m.kind IN ({_marks(len(kinds))})"
+            params.extend(kinds)
+        rows = self.conn.execute(sql + " ORDER BY m.rowid", params).fetchall()
+        return [row[0] for row in rows]
+
+    def pending_on_thread(self, thread: str) -> list[sqlite3.Row]:
+        return self.conn.execute(
+            "SELECT d.peer AS peer, m.id AS message_id FROM deliveries d "
+            "JOIN messages m ON m.id = d.message_id "
+            "WHERE m.thread = ? AND d.delivered_at IS NULL ORDER BY m.rowid",
+            (thread,),
+        ).fetchall()
+
+    # --------------------------------------------------------------- threads
+    def ensure_thread(self, thread: str) -> None:
+        self.conn.execute("INSERT OR IGNORE INTO threads (thread) VALUES (?)", (thread,))
+
+    def thread_state(self, thread: str) -> sqlite3.Row | None:
+        return self.conn.execute("SELECT * FROM threads WHERE thread = ?", (thread,)).fetchone()
+
+    def thread_views(self, thread: str | None = None) -> list[sqlite3.Row]:
+        sql = (
+            "SELECT t.thread AS thread, t.paused AS paused, t.paused_reason AS paused_reason, "
+            "t.paused_at AS paused_at, COUNT(m.id) AS message_count, "
+            "MAX(m.created_at) AS last_message_at, MAX(m.rowid) AS last_rowid "
+            "FROM threads t LEFT JOIN messages m ON m.thread = t.thread"
+        )
+        params: list[Any] = []
+        if thread is not None:
+            sql += " WHERE t.thread = ?"
+            params.append(thread)
+        sql += " GROUP BY t.thread ORDER BY last_message_at DESC, last_rowid DESC"
+        return self.conn.execute(sql, params).fetchall()
+
+    def set_paused(self, thread: str, at: str, reason: str) -> None:
+        self.conn.execute(
+            "UPDATE threads SET paused = 1, paused_reason = ?, paused_at = ? WHERE thread = ?",
+            (reason, at, thread),
+        )
+
+    def clear_pause(self, thread: str, at: str, reset_seq: int) -> None:
+        self.conn.execute(
+            "UPDATE threads SET paused = 0, paused_reason = NULL, paused_at = NULL, "
+            "breaker_reset_at = ?, breaker_reset_seq = ? WHERE thread = ?",
+            (at, reset_seq, thread),
+        )
+
+    def count_window(self, thread: str, after_seq: int, since: str) -> int:
+        row = self.conn.execute(
+            "SELECT COUNT(*) FROM messages WHERE thread = ? AND from_peer != 'human' "
+            "AND rowid > ? AND created_at >= ?",
+            (thread, after_seq, since),
+        ).fetchone()
+        return int(row[0])
+
+    # ----------------------------------------------------------------- stats
+    def stats_counts(self) -> dict[str, Any]:
+        """Database-wide COUNT(*) figures for Bridge.stats(). The delivery states use the
+        same predicates as the message filters (_STATE_SQL)."""
+        def count(sql: str) -> int:
+            return int(self.conn.execute(sql).fetchone()[0])
+
+        return {
+            "total_messages": count("SELECT COUNT(*) FROM messages"),
+            "total_threads": count("SELECT COUNT(*) FROM threads"),
+            "paused_threads": count("SELECT COUNT(*) FROM threads WHERE paused = 1"),
+            "deliveries": {
+                state: count(f"SELECT COUNT(*) FROM deliveries d WHERE {_STATE_SQL[state]}")
+                for state in ("pending", "delivered", "acked")
+            },
+        }
