@@ -46,25 +46,35 @@ def test_lists_exactly_the_two_tools_with_their_parameters(live):
     tools = run_mcp(live, scenario).tools
     assert sorted(tool.name for tool in tools) == EXPECTED_TOOLS
     send = next(tool for tool in tools if tool.name == "send_message")
-    properties = send.model_dump(by_alias=True)["inputSchema"]["properties"]
-    assert sorted(properties) == ["body", "from_peer", "kind", "reply_to", "thread", "to"]
+    schema = send.model_dump(by_alias=True)["inputSchema"]
+    assert sorted(schema["properties"]) == ["body", "from_peer", "kind", "reply_to", "thread", "to"]
+    assert sorted(schema["required"]) == ["body", "from_peer", "to"]
 
 
 def test_send_message_and_list_peers_round_trip(live):
     async def scenario(client: Client):
-        sent = payload(await client.call_tool("send_message", {"to": "claude-assistant", "body": "review please"}))
+        sent = payload(await client.call_tool(
+            "send_message", {"from_peer": "agy-lead", "to": "claude-assistant", "body": "review please"}))
         peers = payload(await client.call_tool("list_peers", {}))
         return sent, peers
 
     sent, peers = run_mcp(live, scenario)
     assert sent["created"] is True
     assert sent["message"]["from"] == "agy-lead" and sent["message"]["kind"] == "request"
-    assert sorted(peers) == ["claude_sessions", "peers"]
+    assert sorted(peers) == ["peers"]
+
+
+def test_list_peers_adds_claude_sessions_only_when_asked(live):
+    async def scenario(client: Client):
+        return await client.call_tool("list_peers", {"include_sessions": True})
+
+    assert sorted(payload(run_mcp(live, scenario))) == ["claude_sessions", "peers"]
 
 
 def test_bridge_error_is_a_tool_error_that_carries_the_code(live):
     async def scenario(client: Client):
-        return await client.call_tool("send_message", {"to": "claude-assistant", "body": "x" * 40000})
+        return await client.call_tool(
+            "send_message", {"from_peer": "agy-lead", "to": "claude-assistant", "body": "x" * 40000})
 
     result = run_mcp(live, scenario)
     assert result.is_error is True

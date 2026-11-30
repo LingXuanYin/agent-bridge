@@ -24,13 +24,14 @@ def build_mcp(bridge: Bridge) -> MCPServer:
     mcp = MCPServer("agent-bridge")
 
     @mcp.tool()
-    async def list_peers() -> dict:
-        """List the registered peers with their status and unread counts."""
+    async def list_peers(include_sessions: bool = False) -> dict:
+        """List the registered peers with their status and unread counts; include_sessions adds the Claude sessions."""
         with _tool_errors():
-            return bridge.list_peers()
+            data = bridge.list_peers()
+        return data if include_sessions else {"peers": data["peers"]}
 
     @mcp.tool()
-    async def send_message(to: str, body: str, from_peer: str = "agy-lead", kind: Kind = "request",
+    async def send_message(to: str, body: str, from_peer: str, kind: Kind = "request",
                            thread: str | None = None, reply_to: str | None = None) -> dict:
         """Send a message to one peer, or "*" for everyone else; only kind "request" expects a reply."""
         with _tool_errors():

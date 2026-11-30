@@ -187,6 +187,21 @@ def test_wake_wait_exits_on_a_new_message_and_on_timeout(live, tmp_path):
     assert (quiet.returncode, quiet.stdout) == (1, b"agent-bridge: no new message within 1s\n")
 
 
+def test_wake_wait_gives_up_at_once_when_the_wake_file_is_unreadable(monkeypatch, tmp_path, capsys):
+    attempts = []
+
+    def refused(path, *args, **kwargs):  # stands in for open(): the sandbox cannot read the wake folder
+        attempts.append(path)
+        raise PermissionError(13, "Permission denied", path)
+
+    monkeypatch.setattr(wake_wait, "open", refused, raising=False)  # seen by wake_wait's open() only
+    wake = tmp_path / "wake"
+    monkeypatch.setattr(sys, "argv", ["agent-bridge-wake", PEER, "--timeout", "30", "--wake-dir", str(wake)])
+    assert wake_wait.main() == 2  # the 30 s timeout only bounds a regression: the fix returns after 3 refusals
+    assert attempts == [os.path.join(str(wake), PEER + ".json")] * 3
+    assert capsys.readouterr().out == f"agent-bridge: cannot read {attempts[0]}: permission denied\n"
+
+
 def test_wake_wait_default_dir_is_the_home_folder_unless_overridden(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))  # os.path.expanduser reads USERPROFILE on Windows
