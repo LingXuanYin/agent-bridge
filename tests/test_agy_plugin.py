@@ -26,7 +26,7 @@ CONV = "conv-main"
 EVENTS = ("SessionStart", "PreInvocation", "Stop")
 
 
-def run_hook(event, workspace, base_url, conv=CONV, **fields):
+def run_hook(event, workspace, base_url, conv=CONV, no_wake=True, **fields):
     """Run the hook the way Antigravity does: payload on stdin (docs' camelCase fields), plugin root as cwd."""
     payload = {
         "conversationId": conv, "workspacePaths": [str(workspace)], "transcriptPath": "",
@@ -41,6 +41,8 @@ def run_hook(event, workspace, base_url, conv=CONV, **fields):
     payload |= fields
     # A bare environment on purpose: the hook must not depend on what the shell exports (proxies, SSL, ...).
     env = {"PATH": os.environ.get("PATH", ""), "AGENT_BRIDGE_URL": base_url}
+    if no_wake:  # most tests are not about the "arm a waiter" nudge
+        env["AGENT_BRIDGE_NO_WAKE"] = "1"
     return subprocess.run([PYTHON, str(HOOK), event], input=json.dumps(payload).encode("utf-8"),
                           cwd=str(PLUGIN), env=env, capture_output=True, timeout=30)
 
@@ -105,14 +107,41 @@ def test_pre_invocation_injects_a_reply_and_auto_acks(live, workspace):
         assert delivery_state(client, msg_id) == "acked" and peer_row(client)["status"] == "busy"
 
 
-def test_stop_continues_for_a_request_and_auto_acks(live, workspace):
+def test_stop_continues_for_a_request_and_the_next_invocation_shows_it(live, workspace):
     with live.client() as client:
         register_peer(client, CONV, "busy")
         msg_id = send(client, PEER, "请跑一下测试")
         data = hook_json(run_hook("Stop", workspace, live.base_url))
         assert set(data) == {"decision", "reason"} and data["decision"] == "continue"
-        assert msg_id in data["reason"]
-        assert delivery_state(client, msg_id) == "acked" and peer_row(client)["status"] == "idle"
+        assert delivery_state(client, msg_id) == "pending" and peer_row(client)["status"] == "idle"
+        step = hook_json(run_hook("PreInvocation", workspace, live.base_url))["injectSteps"][0]["systemMessage"]
+        assert msg_id in step["systemMessage"]
+        assert "metadata" not in step  # agy CLI drops PreInvocation injectSteps when systemMessage.metadata is set
+        assert delivery_state(client, msg_id) == "acked"
+
+
+def test_stop_asks_to_arm_a_waiter_only_while_none_is_active(live, workspace):
+    with live.client() as client:
+        register_peer(client, CONV, "busy")
+        nudge = hook_json(run_hook("Stop", workspace, live.base_url, no_wake=False))
+        assert nudge["decision"] == "continue"
+        assert f"agent-bridge-wake {PEER} --handle {CONV}" in nudge["reason"]
+        waiter = subprocess.Popen([PYTHON, "-m", "agent_bridge.wake_wait", PEER, "--handle", CONV,
+                                   "--url", live.base_url], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            for _ in range(100):
+                if peer_row(client).get("waiter_active"):
+                    break
+                time.sleep(0.1)
+            assert peer_row(client)["waiter_active"] is True
+            assert hook_json(run_hook("Stop", workspace, live.base_url, no_wake=False)) == {}
+            msg_id = send(client, PEER, "wake up")
+            out, err = waiter.communicate(timeout=20)
+        finally:
+            if waiter.poll() is None:
+                waiter.kill()
+        assert waiter.returncode == 0 and out == f"agent-bridge: new message for {PEER}\n".encode(), err
+        assert delivery_state(client, msg_id) == "pending"  # peek: the hook, not the waiter, delivers
 
 
 @pytest.mark.parametrize("event", EVENTS)

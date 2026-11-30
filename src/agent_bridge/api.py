@@ -177,6 +177,7 @@ async def wait_for_peer(request: Request) -> JSONResponse:
         handle,
         timeout=_float_param(params, "timeout", 60.0),
         kinds=_csv_param(params.get("kinds")),
+        peek=params.get("peek") in ("1", "true"),
         # D2: a waiter whose client has gone must not mark messages delivered.
         is_disconnected=request.is_disconnected,
     )

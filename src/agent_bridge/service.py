@@ -457,9 +457,12 @@ class Bridge:
         elif row["runtime"] == "claude" and _dead_session(sessions or [], row["handle"]):
             # The registry still names this handle but its process is gone (spec §3.1).
             status, pid = "offline", None
+        elif row["runtime"] != "claude" and row["peer"] in self._waiters:
+            pass  # a non-Claude peer with a live waiter (e.g. agent-bridge-wake) is reachable
+        elif row["runtime"] != "claude" and _age_seconds(now, row["last_seen_at"]) > self.settings.offline_sec:
+            status = "offline"  # no waiter and no hook for a while: busy or idle, it is not reachable
         elif status == "busy" and _age_seconds(now, row["last_seen_at"]) > self.settings.offline_sec:
-            # Only a busy peer that went silent degrades (mid-turn crash). An idle peer emits no
-            # hooks while idle, so it keeps "idle"; the dashboard shows last_seen_at age (spec §3.1).
+            # A Claude peer without a registry row that went silent mid-turn (spec §3.1).
             status = "offline"
         return _peer_dict(row, self._db.unread_count(row["peer"]), status, pid,
                           row["peer"] in self._waiters, self._db.current_wake_seq(row["peer"]))
@@ -686,9 +689,12 @@ class Bridge:
     # ------------------------------------------------------------------ wait
     async def wait(self, peer: str, handle: str, timeout: float = 60,
                    kinds: list[str] | None = None,
-                   is_disconnected: Callable[[], Any] | None = None) -> dict:
+                   is_disconnected: Callable[[], Any] | None = None,
+                   peek: bool = False) -> dict:
         """Blocking long-poll (spec §5.1, decisions D1-D3).
         Returns {"status": "messages"|"superseded"|"timeout", "messages": [...]}.
+        - peek=True: when eligible messages exist, return {"status": "pending", "messages": []}
+          without marking anything (a wake-only waiter; the host's hooks deliver and ack).
         - Unregistered peer -> peer_not_registered (409).
         - handle != the peer's current handle -> immediately "superseded" (D1).
         - Otherwise this call becomes the peer's single active waiter; an earlier
@@ -741,6 +747,8 @@ class Bridge:
                         return {"status": "timeout", "messages": []}
                     if waiter.superseded:
                         return {"status": "superseded", "messages": []}
+                    if peek:
+                        return {"status": "pending", "messages": []}
                     claimed = self._claim(peer, kinds)
                     if claimed:
                         return {"status": "messages", "messages": self._messages(claimed)}

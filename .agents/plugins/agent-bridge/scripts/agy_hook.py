@@ -109,18 +109,26 @@ def handle(event, payload, env):
         "peer": peer, "runtime": "antigravity", "handle": conv, "workspace": cwd, "status": "idle" if stop else "busy"})
     if registered[0] != 200:
         return {}
-    if stop and (payload.get("terminationReason") != "NO_TOOL_CALL" or payload.get("continuationActive")):
+    if stop:
+        if payload.get("terminationReason") != "NO_TOOL_CALL" or payload.get("continuationActive"):
+            return {}
+        # Hand pending requests to the next PreInvocation so all message injection goes through one path.
+        query = {"to": peer, "state": "pending", "kind": "request", "limit": 1}
+        code, waiting = call("GET", "/api/messages?" + urllib.parse.urlencode(query))
+        if code == 200 and waiting.get("messages"):
+            return {"decision": "continue", "reason": "[agent-bridge] 收到新的 Bridge 请求，请查看下一条注入消息并处理。"}
+        if not (registered[1] or {}).get("waiter_active") and not env.get("AGENT_BRIDGE_NO_WAKE"):
+            return {"decision": "continue", "reason": (
+                "[agent-bridge] 本会话还没有挂 Bridge 监听。请用 run_command 运行下面的命令，IsDaemon 设为 true，"
+                f"然后结束本轮：agent-bridge-wake {peer} --handle {conv}")}
         return {}
     query = {"to": peer, "state": "pending", "mark_delivered": "true", "limit": PULL_LIMIT}
-    if stop:
-        query["kind"] = "request"
     code, pulled = call("GET", "/api/messages?" + urllib.parse.urlencode(query))
     msgs = pulled.get("messages") if code == 200 else None
     if not msgs:
         return {}
     text = render(msgs, peer)
-    result = ({"decision": "continue", "reason": text} if stop
-              else {"injectSteps": [{"systemMessage": {"systemMessage": text}}]})
+    result = {"injectSteps": [{"systemMessage": {"systemMessage": text}}]}
     for m in msgs:  # best effort, after the text is built: a failed ack must not cost the injection
         try:
             call("POST", f"/api/messages/{urllib.parse.quote(str(m.get('id')), safe='')}/ack", {"peer": peer})

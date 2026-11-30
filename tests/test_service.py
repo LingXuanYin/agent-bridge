@@ -127,13 +127,13 @@ def test_status_degrades_to_offline_after_offline_sec(make_bridge, clock):
     assert bridge.list_peers()["peers"][0]["status"] == "idle"
 
 
-def test_idle_peer_never_degrades_but_busy_does(make_bridge, clock):
+def test_agy_peers_without_a_waiter_degrade_whether_idle_or_busy(make_bridge, clock):
     bridge = make_bridge(offline_sec=180)
     bridge.register_peer("agy-idle", "antigravity", "c1", "ws", status="idle")
     bridge.register_peer("agy-busy", "antigravity", "c2", "ws", status="busy")
     clock.advance(10_000)
     peers = {p["peer"]: p["status"] for p in bridge.list_peers()["peers"]}
-    assert peers == {"agy-idle": "idle", "agy-busy": "offline"}
+    assert peers == {"agy-idle": "offline", "agy-busy": "offline"}  # no waiter: idle degrades too
 
 
 def test_claude_peer_without_registry_row_uses_stored_rule(make_bridge, clock, tmp_path):
@@ -1090,6 +1090,24 @@ async def test_observe_only_records_an_acked_message_without_waking_or_counting(
     result = await bridge.wait("b", "b-h", timeout=0)  # nothing pending for the recipient
     assert result == {"status": "timeout", "messages": []}
     sub.close()
+
+
+@pytest.mark.anyio
+async def test_peek_wait_reports_pending_without_claiming(bridge):
+    pair(bridge, "a", "b")
+    msg, _ = bridge.send_message("a", "b", "hi")
+    assert await bridge.wait("b", "b-h", timeout=0, peek=True) == {"status": "pending", "messages": []}
+    assert bridge.get_messages(to="b")["messages"][0]["deliveries"][0]["state"] == "pending"
+
+
+def test_non_claude_peer_without_waiter_goes_offline_even_when_idle(make_bridge, clock):
+    b = make_bridge()
+    b.register_peer("agy", runtime="antigravity", handle="h", workspace="w", status="idle")
+    clock.advance(b.settings.offline_sec + 1)
+    assert b.list_peers()["peers"][0]["status"] == "offline"
+    b._waiters["agy"] = object()  # a live waiter (e.g. agent-bridge-wake) keeps it reachable
+    assert b.list_peers()["peers"][0]["status"] == "idle"
+    del b._waiters["agy"]
 
 
 def test_observe_only_must_be_a_boolean(bridge):
