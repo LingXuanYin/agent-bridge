@@ -378,10 +378,10 @@ export const register: Register = (on) => {
     return r
   })
 
-  // Render Bridge deliveries in the transcript as peer mail rather than looking like user-typed `>` prompts.
+  // Render Bridge deliveries in the transcript as peer mail (`Message from <peer>`) rather than `Prompt from the agent-bridge plugin`.
   on('ui.render', { component: 'UserMessage' }, ($, e, next) => {
     const origin = e.props.origin
-    if (origin.kind !== 'plugin' || origin.name !== 'agent-bridge') return next(e)
+    if (origin.kind !== 'plugin' || (origin.name !== 'agent-bridge' && !origin.name.startsWith('agent-bridge@'))) return next(e)
     const items = parseDelivered(e.props.text)
     if (items.length === 0) return next(e)
     const { Box, Text } = $.ui.resolve(e)
@@ -395,7 +395,7 @@ export const register: Register = (on) => {
           return h(
             Box,
             { flexDirection: 'row' },
-            h(Text, { color: 'cyan', bold: true }, `⇄ ${item.from}`),
+            h(Text, { color: 'cyan', bold: true }, `Message from ${item.from}`),
             h(Text, { dimColor: true }, ` · ${item.kind}`),
             p.text ? h(Text, { dimColor: true }, `  ${p.text}${suffix}`) : h(Text, { dimColor: true }, ''),
           )
@@ -412,7 +412,7 @@ export const register: Register = (on) => {
           h(
             Box,
             { flexDirection: 'row' },
-            h(Text, { color: 'cyan', bold: true }, `⇄ ${item.from}`),
+            h(Text, { color: 'cyan', bold: true }, `Message from ${item.from}`),
             h(Text, { dimColor: true }, ` · ${item.kind} · ${item.id}`),
           ),
           h(Box, { paddingLeft: 2 }, h(Text, {}, item.body)),

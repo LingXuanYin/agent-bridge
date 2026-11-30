@@ -326,9 +326,9 @@ test('ui.render: Bridge deliveries draw as peer mail (compact & expanded); user 
     surface: 'terminal',
     component: 'UserMessage',
     requestId: 'r2',
-    props: { text, origin: { kind: 'plugin', name: 'agent-bridge' }, isExpanded: false },
+    props: { text, origin: { kind: 'plugin', name: 'agent-bridge@agent-bridge' }, isExpanded: false },
   })
-  expect(JSON.stringify(compact)).toContain('⇄ agy-lead')
+  expect(JSON.stringify(compact)).toContain('Message from agy-lead')
   expect(JSON.stringify(compact)).toContain('first line')
   expect(JSON.stringify(compact)).toContain('Ctrl+O')
 
@@ -338,6 +338,7 @@ test('ui.render: Bridge deliveries draw as peer mail (compact & expanded); user 
     requestId: 'r3',
     props: { text, origin: { kind: 'plugin', name: 'agent-bridge' }, isExpanded: true },
   })
+  expect(JSON.stringify(expanded)).toContain('Message from agy-lead')
   expect(JSON.stringify(expanded)).toContain('msg_1')
   expect(JSON.stringify(expanded)).toContain('second line')
 })
