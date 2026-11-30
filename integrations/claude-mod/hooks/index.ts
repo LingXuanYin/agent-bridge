@@ -10,7 +10,7 @@ const RETRY_MS = 10_000
 const PEERS_TTL_MS = 5_000
 const BODY_MAX = 20_000 // characters of one body that go into the prompt
 
-type Identity = { peer: string; url: string; workspace: string }
+type Identity = { peer: string; url: string; workspace: string; explicitPeer: boolean }
 type Msg = { id: string; from: string; kind: string; body: string; refs?: string[] }
 type Peer = { peer: string; runtime: string; status: string }
 type SendResult = { isDelivered: true } | { isDelivered: false; reason: string }
@@ -82,12 +82,11 @@ async function identity($: EngineInterface, cwd: string, sessionId: string): Pro
   const files = [await readJson($, `${cwd}/.agent-bridge.local.json`), await readJson($, `${cwd}/.agent-bridge.json`)]
   const base = cwd.split(/[\\/]+/).filter(Boolean).pop() ?? 'workspace'
   const fallback = `claude-${base.replace(UNSAFE, '-').trim() || 'workspace'}`
-  const peer = str(await $.env.get('AGENT_BRIDGE_PEER'))
+  const explicit = str(await $.env.get('AGENT_BRIDGE_PEER'))
     ?? files.map(c => str(c?.peers?.claude) ?? str(c?.peer)).find(Boolean)
-    ?? (await nativeName($, sessionId))
-    ?? fallback
+  const peer = explicit ?? (await nativeName($, sessionId)) ?? fallback
   const url = files.map(c => str(c?.bridge_url)).find(Boolean) ?? DEFAULT_URL
-  return { peer, url, workspace: cwd }
+  return { peer, url, workspace: cwd, explicitPeer: explicit !== undefined }
 }
 
 async function http($: EngineInterface, base: string, method: string, path: string, body?: unknown): Promise<{ status: number; text: string }> {
@@ -238,10 +237,35 @@ async function deliver($: EngineInterface, ctx: Ctx, me: Identity, msgs: Msg[]):
   }
 }
 
+async function bind($: EngineInterface, ctx: Ctx, cwd: string): Promise<void> {
+  const handle = await $.session.id()
+  const me = await identity($, cwd, handle)
+  if (handle !== ctx.handle) {
+    ctx.pending.clear()
+    ctx.asked.clear()
+    ctx.turns.clear()
+  }
+  ctx.me = me
+  ctx.handle = handle
+  try {
+    await registerPeer($, ctx, me) // one attempt; the loop registers again on 409
+  } catch (err) {
+    $.ui.log(`[agent-bridge] register: ${String(err)}`, { to: 'debug' })
+  }
+  void receive($, ctx, me, ++ctx.gen)
+}
+
 async function receive($: EngineInterface, ctx: Ctx, me: Identity, gen: number): Promise<void> {
   while (ctx.gen === gen) {
     try {
+      const liveHandle = await $.session.id()
+      if (liveHandle && liveHandle !== ctx.handle) {
+        // Session switched (e.g. /resume or /clear) before bind ran: rebind to the new session id and peer name.
+        await bind($, ctx, me.workspace)
+        return
+      }
       const r = await http($, me.url, 'GET', `/api/peers/${enc(me.peer)}/wait?handle=${enc(ctx.handle)}&timeout=${WAIT_SECONDS}`)
+      if (ctx.gen !== gen) return
       if (r.status === 409) {
         // Not registered (the Bridge restarted, or the peer was dropped): register again, then wait.
         if ((await registerPeer($, ctx, me)) !== 200) await $.clock.sleep(RETRY_MS)
@@ -249,10 +273,25 @@ async function receive($: EngineInterface, ctx: Ctx, me: Identity, gen: number):
       }
       const res = r.status === 200 ? JSON.parse(r.text) : undefined
       if (res?.status === 'superseded') {
+        const afterHandle = await $.session.id()
+        if (afterHandle && afterHandle !== ctx.handle) {
+          await bind($, ctx, me.workspace)
+          return
+        }
         $.ui.log(`[agent-bridge] ${me.peer}: superseded (another waiter or registration took the peer), receive loop stops`, { to: 'debug' })
         return
       }
-      if (res?.status === 'timeout') continue
+      if (res?.status === 'timeout') {
+        // Catch /rename or delayed sessions/<pid>.json flush after /resume without adding I/O to active turns.
+        if (!me.explicitPeer) {
+          const renamed = await nativeName($, ctx.handle)
+          if (renamed && renamed !== me.peer) {
+            await bind($, ctx, me.workspace)
+            return
+          }
+        }
+        continue
+      }
       if (res?.status !== 'messages') throw new Error(`wait answered HTTP ${r.status}`)
       // The Bridge already marked these delivered: deliver them even if this loop has gone stale.
       if (res.messages.length > 0) await deliver($, ctx, me, res.messages)
@@ -267,22 +306,21 @@ export const register: Register = (on) => {
   const ctx: Ctx = { handle: '', gen: 0, pending: new Map(), asked: new Map(), turns: new Map() }
 
   on('session.start', async ($, e, next) => {
-    const handle = await $.session.id()
-    const me = await identity($, e.cwd, handle)
-    ctx.me = me
-    ctx.handle = handle
-    try {
-      await registerPeer($, ctx, me) // one attempt; the loop registers again on 409
-    } catch (err) {
-      $.ui.log(`[agent-bridge] register: ${String(err)}`, { to: 'debug' })
-    }
-    void receive($, ctx, me, ++ctx.gen)
+    await bind($, ctx, e.cwd)
     return next(e)
   })
 
+  // /resume and /clear replace the session inside the same process without firing session.start again;
+  // classic.SessionStart fires once the new session is active, so rebind right away.
+  on('classic.SessionStart', async ($, e, next) => {
+    const r = await next(e)
+    if (e.source === 'resume' || e.source === 'clear') await bind($, ctx, e.cwd)
+    return r
+  })
+
   on('session.end', ($, e, next) => {
-    // /clear keeps the process going and no session.start follows, so the loop stays. Any other end stops it.
-    if (e.reason !== 'clear') ctx.gen++
+    // /clear and /resume keep the process going under a new session id; only stop on actual exit.
+    if (e.reason !== 'clear' && e.reason !== 'resume') ctx.gen++
     return next(e)
   })
 

@@ -26,6 +26,7 @@ type Opts = {
   peers?: object[]
   peersStatus?: number
   waits?: (object | 'conflict')[]
+  onWait?: (url: string) => void
   submit?: 'ok' | 'drop'
 }
 
@@ -42,6 +43,7 @@ function fake(on: On, opts: Opts = {}) {
   const transcript: string[] = []
   const sent: string[] = [] // recipients that reached the native session.send
   let n = 0
+  let sessionId = ME
   const clock = mock.clock(on, { now: NOW })
   mock.env(on, o.env ?? {})
   on('fs.exists', (_, e) => ({ value: norm(e.path) in files }))
@@ -58,7 +60,9 @@ function fake(on: On, opts: Opts = {}) {
     return { value }
   })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('session.id', () => ({ value: ME }))
+  on('session.end', (_, e) => ({ sessionId: e.sessionId }))
+  on('classic.SessionStart', () => ({}))
+  on('session.id', () => ({ value: sessionId }))
   on('ui.log', (_, e) => {
     if (e.to === 'transcript') transcript.push(e.text)
     return { value: undefined }
@@ -97,6 +101,7 @@ function fake(on: On, opts: Opts = {}) {
     }
     if (method === 'GET' && path.endsWith('/wait')) {
       log.push('wait')
+      o.onWait?.(url.toString())
       const next = waits.shift() ?? { status: 'superseded', messages: [] }
       return next === 'conflict' ? reply(409, { error: 'peer_not_registered' }) : reply(200, next)
     }
@@ -109,7 +114,12 @@ function fake(on: On, opts: Opts = {}) {
     return reply(404, 'not found')
   }
 
-  return { o, reqs, log, submitted, transcript, sent, clock, listed }
+  return {
+    o, reqs, log, submitted, transcript, sent, clock, listed,
+    setSession(id: string) { sessionId = id },
+    setFile(path: string, content: string) { files[norm(path)] = content },
+    pushWait(...items: (object | 'conflict')[]) { waits.push(...items) },
+  }
 }
 
 const posts = (reqs: Req[], path: string) => reqs.filter(r => r.method === 'POST' && new URL(r.url).pathname === path)
@@ -330,4 +340,46 @@ test('ui.render: Bridge deliveries draw as peer mail (compact & expanded); user 
   })
   expect(JSON.stringify(expanded)).toContain('msg_1')
   expect(JSON.stringify(expanded)).toContain('second line')
+})
+
+test('resume: session.end(resume) + classic.SessionStart(resume) rebinds peer & handle and delivers messages', async ($: Engine, on) => {
+  const RESUMED = '5e5e5e5e-0000-4000-8000-000000000002'
+  const { reqs, submitted, clock, setSession, setFile, pushWait } = fake(on, {
+    env: { CLAUDE_CONFIG_DIR: '/cfg' },
+    files: { '/cfg/sessions/102.json': JSON.stringify({ sessionId: ME, name: 'temp-01', pid: 102 }) },
+  })
+  await $.session.start(START)
+  await clock.settle()
+  expect(posts(reqs, '/api/peers/register')[0]!.body).toMatchObject({ peer: 'temp-01', handle: ME })
+
+  await $.session.end({ reason: 'resume', sessionId: ME, resume: { id: ME } })
+  setSession(RESUMED)
+  setFile('/cfg/sessions/102.json', JSON.stringify({ sessionId: RESUMED, name: 'app-lead', pid: 102 }))
+  pushWait({ status: 'messages', messages: [REQ] })
+  await $.classic.SessionStart({ source: 'resume', cwd: CWD, session_id: RESUMED, transcript_path: '/t.jsonl' })
+  await clock.settle()
+
+  const regs = posts(reqs, '/api/peers/register')
+  expect(regs.length).toBe(2)
+  expect(regs[1]!.body).toMatchObject({ peer: 'app-lead', handle: RESUMED })
+  expect(reqs.some(r => r.method === 'GET' && r.url.includes(`/api/peers/app-lead/wait?handle=${RESUMED}`))).toBe(true)
+  expect(submitted.length).toBe(1)
+})
+
+test('rename / delayed registry write: receive detects updated nativeName after a timeout and rebinds', async ($: Engine, on) => {
+  const f = fake(on, {
+    env: { CLAUDE_CONFIG_DIR: '/cfg' },
+    files: { '/cfg/sessions/102.json': JSON.stringify({ sessionId: ME, name: 'temp-01', pid: 102 }) },
+    waits: [{ status: 'timeout', messages: [] }, { status: 'messages', messages: [REQ] }],
+    onWait(url) {
+      if (url.includes('/api/peers/temp-01/wait')) {
+        f.setFile('/cfg/sessions/102.json', JSON.stringify({ sessionId: ME, name: 'renamed-leader', pid: 102 }))
+      }
+    },
+  })
+  await $.session.start(START)
+  await f.clock.settle()
+  const regs = posts(f.reqs, '/api/peers/register').map(r => r.body.peer)
+  expect(regs).toEqual(['temp-01', 'renamed-leader'])
+  expect(f.submitted.length).toBe(1)
 })
