@@ -16,6 +16,10 @@ dependencies = [
     "sse-starlette",
 ]
 
+[project.urls]
+Homepage = "https://github.com/LingXuanYin/agent-bridge"
+Repository = "https://github.com/LingXuanYin/agent-bridge"
+
 [project.optional-dependencies]
 test = ["pytest", "httpx", "anyio"]
 

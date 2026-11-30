@@ -1,7 +1,7 @@
 {
   "name": "agent-bridge",
   "owner": {
-    "name": "Agent Bridge contributors"
+    "name": "LingXuanYin"
   },
   "metadata": {
     "description": "Agent Bridge: machine-local messaging between coding-assistant peers."

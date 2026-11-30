@@ -23,12 +23,12 @@ Then open http://127.0.0.1:7788/. Stop the Bridge with Ctrl+C. Requires Python 3
 
 Claude Code, from the marketplace in this repository:
 
-    claude plugin marketplace add <path or git URL of this repository>
+    claude plugin marketplace add https://github.com/LingXuanYin/agent-bridge.git
     claude plugin install agent-bridge@agent-bridge
 
-Antigravity, from the plugin folder in this repository:
+Antigravity, from a local clone of this repository:
 
-    agy plugin install <path of this repository>/.agents/plugins/agent-bridge
+    agy plugin install <path-to-agent-bridge>/.agents/plugins/agent-bridge
 
 Each workspace names its peer in `.agent-bridge.json` (`peers.claude` or `peers.antigravity`), or in `AGENT_BRIDGE_PEER`. With the Bridge down, both integrations leave the host session running: the Claude mod retries its receive loop every 10 seconds, and the Antigravity hooks try again on the next event.
 
