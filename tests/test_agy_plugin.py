@@ -26,7 +26,7 @@ CONV = "conv-main"
 EVENTS = ("SessionStart", "PreInvocation", "Stop")
 
 
-def run_hook(event, workspace, base_url, conv=CONV, no_wake=True, **fields):
+def run_hook(event, workspace, base_url, conv=CONV, **fields):
     """Run the hook the way Antigravity does: payload on stdin (docs' camelCase fields), plugin root as cwd."""
     payload = {
         "conversationId": conv, "workspacePaths": [str(workspace)], "transcriptPath": "",
@@ -41,8 +41,6 @@ def run_hook(event, workspace, base_url, conv=CONV, no_wake=True, **fields):
     payload |= fields
     # A bare environment on purpose: the hook must not depend on what the shell exports (proxies, SSL, ...).
     env = {"PATH": os.environ.get("PATH", ""), "AGENT_BRIDGE_URL": base_url}
-    if no_wake:  # most tests are not about the "arm a waiter" nudge
-        env["AGENT_BRIDGE_NO_WAKE"] = "1"
     return subprocess.run([PYTHON, str(HOOK), event], input=json.dumps(payload).encode("utf-8"),
                           cwd=str(PLUGIN), env=env, capture_output=True, timeout=30)
 
@@ -120,28 +118,68 @@ def test_stop_continues_for_a_request_and_the_next_invocation_shows_it(live, wor
         assert delivery_state(client, msg_id) == "acked"
 
 
-def test_stop_asks_to_arm_a_waiter_only_while_none_is_active(live, workspace):
+def test_stop_with_nothing_pending_stays_quiet_and_registers_the_surface(live, workspace):
     with live.client() as client:
-        register_peer(client, CONV, "busy")
-        nudge = hook_json(run_hook("Stop", workspace, live.base_url, no_wake=False))
-        assert nudge["decision"] == "continue"
-        assert f"agent-bridge-wake {PEER} --handle {CONV}" in nudge["reason"]
-        waiter = subprocess.Popen([PYTHON, "-m", "agent_bridge.wake_wait", PEER, "--handle", CONV,
-                                   "--url", live.base_url], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        try:
-            for _ in range(100):
-                if peer_row(client).get("waiter_active"):
-                    break
-                time.sleep(0.1)
-            assert peer_row(client)["waiter_active"] is True
-            assert hook_json(run_hook("Stop", workspace, live.base_url, no_wake=False)) == {}
-            msg_id = send(client, PEER, "wake up")
-            out, err = waiter.communicate(timeout=20)
-        finally:
-            if waiter.poll() is None:
-                waiter.kill()
-        assert waiter.returncode == 0 and out == f"agent-bridge: new message for {PEER}\n".encode(), err
-        assert delivery_state(client, msg_id) == "pending"  # peek: the hook, not the waiter, delivers
+        app = hook_json(run_hook("Stop", workspace, live.base_url,
+                                 transcriptPath="C:/Users/u/.gemini/antigravity/brain/x/t.jsonl"))
+        assert app == {} and peer_row(client)["meta"] == {"surface": "app"}
+        hook_json(run_hook("PreInvocation", workspace, live.base_url,
+                           transcriptPath="C:/Users/u/.gemini/antigravity-cli/brain/x/t.jsonl"))
+        assert peer_row(client)["meta"] == {"surface": "cli"}
+
+
+def load_relay():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("relay", PLUGIN / "sidecars" / "bridge_relay" / "relay.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_relay_delivers_app_messages_with_agentapi_and_acks_only_on_success(live, monkeypatch):
+    relay = load_relay()
+    monkeypatch.setattr(relay, "BRIDGE", live.base_url)
+    monkeypatch.setattr(relay, "WAIT_SEC", 1)
+    sent = []
+
+    def fake_run(cmd, capture_output, timeout):
+        sent.append(cmd)
+        ok = "fail-me" not in cmd[-1]
+        return subprocess.CompletedProcess(cmd, 0 if ok else 1, b"", b"" if ok else b"no such conversation")
+
+    monkeypatch.setattr(relay.subprocess, "run", fake_run)
+    with live.client() as client:
+        register_peer(client, CONV, "idle")
+        assert relay.app_peers(client.get("/api/peers").json()) == {}  # not an App peer yet
+        client.post("/api/peers/register", json={"peer": PEER, "runtime": "antigravity", "handle": CONV,
+                                                  "workspace": "ws", "meta": {"surface": "app"}})
+        assert relay.app_peers(client.get("/api/peers").json()) == {PEER: CONV}
+        good = send(client, PEER, "a & b | %PATH% \"quoted\"\nline 2")
+        bad = send(client, PEER, "fail-me", kind="notice")
+        worker = relay.Worker(PEER, CONV, ["agentapi-exe", "agentapi"])
+        worker.start()
+        for _ in range(100):
+            if len(sent) >= 2:
+                break
+            time.sleep(0.1)
+        worker.stopped.set()
+        assert delivery_state(client, good) == "acked"
+        assert delivery_state(client, bad) == "delivered"  # agentapi failed: taken but not acked
+    cmd = sent[0]
+    assert cmd[:4] == ["agentapi-exe", "agentapi", "send-message", "--title=⇄ human · request"]
+    assert cmd[4] == CONV and cmd[5].startswith(f"[agent-bridge] human · request · {good}")
+    assert "a & b | %PATH%" in cmd[5] and "send_message(from_peer='agy-test'" in cmd[5]
+
+
+def test_relay_calls_the_exe_behind_agentapi_bat_not_cmd(tmp_path, monkeypatch):
+    relay = load_relay()
+    exe = tmp_path / "language_server.exe"
+    exe.write_bytes(b"")
+    bat = tmp_path / "agentapi.bat"
+    bat.write_text(f'@echo off\n"{exe}" agentapi %*\n', encoding="utf-8")
+    monkeypatch.setattr(relay.os, "name", "nt")
+    monkeypatch.setattr(relay.shutil, "which", lambda name: str(bat) if name == "agentapi.bat" else None)
+    assert relay.agentapi_argv() == [str(exe), "agentapi"]
 
 
 @pytest.mark.parametrize("event", EVENTS)
@@ -253,7 +291,7 @@ def test_plugin_files_have_the_documented_shapes():
         assert hooks[event] == [{"type": "command", "command": f"python scripts/agy_hook.py {event}", "timeout": 5}]
     rules = (PLUGIN / "rules" / "AGENTS.md").read_bytes()
     assert len(rules) < 24_000  # Antigravity's per-file rule cap (rules.md)
-    for needle in ("list_peers", "send_message", "from_peer", "reply", "notice", "agent-bridge-wake"):
+    for needle in ("list_peers", "send_message", "from_peer", "reply", "notice"):
         assert needle.encode() in rules
 
 

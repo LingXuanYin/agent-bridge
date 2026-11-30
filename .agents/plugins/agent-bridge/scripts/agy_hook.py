@@ -105,8 +105,11 @@ def handle(event, payload, env):
     mine = next((r for r in board.get("peers", []) if r.get("peer") == peer), None)
     if mine and mine.get("handle") != conv and mine.get("status") == "busy":
         return {}
-    registered = call("POST", "/api/peers/register", {
-        "peer": peer, "runtime": "antigravity", "handle": conv, "workspace": cwd, "status": "idle" if stop else "busy"})
+    fields = {"peer": peer, "runtime": "antigravity", "handle": conv, "workspace": cwd, "status": "idle" if stop else "busy"}
+    where = " ".join(str(payload.get(k) or "") for k in ("transcriptPath", "artifactDirectoryPath"))
+    if where.strip():  # the App's sidecar relays only to App conversations
+        fields["meta"] = {"surface": "cli" if "antigravity-cli" in where else "app"}
+    registered = call("POST", "/api/peers/register", fields)
     if registered[0] != 200:
         return {}
     if stop:
@@ -117,10 +120,6 @@ def handle(event, payload, env):
         code, waiting = call("GET", "/api/messages?" + urllib.parse.urlencode(query))
         if code == 200 and waiting.get("messages"):
             return {"decision": "continue", "reason": "[agent-bridge] 收到新的 Bridge 请求，请查看下一条注入消息并处理。"}
-        if not (registered[1] or {}).get("waiter_active") and not env.get("AGENT_BRIDGE_NO_WAKE"):
-            return {"decision": "continue", "reason": (
-                "[agent-bridge] 本会话还没有挂 Bridge 监听。请用 run_command 运行下面的命令，IsDaemon 设为 true，"
-                f"然后结束本轮：agent-bridge-wake {peer} --handle {conv}")}
         return {}
     query = {"to": peer, "state": "pending", "mark_delivered": "true", "limit": PULL_LIMIT}
     code, pulled = call("GET", "/api/messages?" + urllib.parse.urlencode(query))

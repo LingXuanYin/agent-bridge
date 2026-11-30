@@ -1,0 +1,7 @@
+{
+  "display_name": "Agent Bridge Relay",
+  "description": "Pushes Agent Bridge messages into Antigravity App conversations with agentapi send-message.",
+  "command": "python",
+  "args": ["relay.py"],
+  "restart_policy": "always"
+}
