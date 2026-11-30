@@ -1,0 +1,7 @@
+{
+  "display_name": "Agent Bridge Server",
+  "description": "Runs the local Agent Bridge HTTP/SSE/MCP server on 127.0.0.1:7788.",
+  "command": "agent-bridge",
+  "args": [],
+  "restart_policy": "always"
+}
