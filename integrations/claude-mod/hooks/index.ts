@@ -1,4 +1,4 @@
-import type { EngineInterface, Register } from 'claude-code'
+import type { EngineInterface, Register, RenderElement } from 'claude-code'
 
 // Agent Bridge as an in-process Claude Code mod (ticket 06). Peer naming: spec §4.
 // REST calls: spec §5.1 and src/agent_bridge/api.py. Nothing blocks the session: the receive
@@ -186,6 +186,34 @@ function format(m: Msg): string {
 const REQUEST_HEADER = /\[agent-bridge\] [^\n]+? · request · (\S+)/g
 const requestIds = (text: string): string[] => [...text.matchAll(REQUEST_HEADER)].map(m => m[1] ?? '')
 
+type DeliveredItem = { from: string; kind: string; id: string; body: string }
+const BRIDGE_HEADER = /^\[agent-bridge\] ([^\n]+?) · (request|reply|notice) · (\S+)$/
+
+// Parse formatted `[agent-bridge]` message block(s) back into structured items for transcript rendering.
+function parseDelivered(text: string): DeliveredItem[] {
+  const lines = text.replace(/\r\n?/g, '\n').split('\n')
+  const items: DeliveredItem[] = []
+  let cur: { from: string; kind: string; id: string; bodyLines: string[] } | undefined
+  for (const line of lines) {
+    const m = BRIDGE_HEADER.exec(line)
+    if (m) {
+      if (cur) items.push({ from: cur.from, kind: cur.kind, id: cur.id, body: cur.bodyLines.join('\n').trim() })
+      cur = { from: m[1]!, kind: m[2]!, id: m[3]!, bodyLines: [] }
+    } else if (cur) {
+      cur.bodyLines.push(line)
+    }
+  }
+  if (cur) items.push({ from: cur.from, kind: cur.kind, id: cur.id, body: cur.bodyLines.join('\n').trim() })
+  return items
+}
+
+function previewLine(body: string, max = 96): { text: string; truncated: boolean } {
+  const nonEmpty = body.split('\n').map(l => l.trim()).filter(Boolean)
+  const first = nonEmpty[0] ?? ''
+  if (first.length > max) return { text: `${first.slice(0, max - 1)}…`, truncated: true }
+  return { text: first, truncated: nonEmpty.length > 1 }
+}
+
 // Submit first, ack only after the prompt went in. A refused prompt ({ drop }) counts as a failure.
 // On failure nothing is acked: wait never returns a delivered message again (D3), so it stays unacked on the Bridge.
 async function deliver($: EngineInterface, ctx: Ctx, me: Identity, msgs: Msg[]): Promise<void> {
@@ -310,5 +338,48 @@ export const register: Register = (on) => {
       }
     }
     return r
+  })
+
+  // Render Bridge deliveries in the transcript as peer mail rather than looking like user-typed `>` prompts.
+  on('ui.render', { component: 'UserMessage' }, ($, e, next) => {
+    const origin = e.props.origin
+    if (origin.kind !== 'plugin' || origin.name !== 'agent-bridge') return next(e)
+    const items = parseDelivered(e.props.text)
+    if (items.length === 0) return next(e)
+    const { Box, Text } = $.ui.resolve(e)
+    if (!e.props.isExpanded) {
+      return h(
+        Box,
+        { flexDirection: 'column' },
+        ...items.map(item => {
+          const p = previewLine(item.body)
+          const suffix = p.truncated ? '  (Ctrl+O 展开)' : ''
+          return h(
+            Box,
+            { flexDirection: 'row' },
+            h(Text, { color: 'cyan', bold: true }, `⇄ ${item.from}`),
+            h(Text, { dimColor: true }, ` · ${item.kind}`),
+            p.text ? h(Text, { dimColor: true }, `  ${p.text}${suffix}`) : h(Text, { dimColor: true }, ''),
+          )
+        }),
+      ) as RenderElement
+    }
+    return h(
+      Box,
+      { flexDirection: 'column' },
+      ...items.map((item, idx) =>
+        h(
+          Box,
+          { flexDirection: 'column', marginTop: idx === 0 ? 0 : 1 },
+          h(
+            Box,
+            { flexDirection: 'row' },
+            h(Text, { color: 'cyan', bold: true }, `⇄ ${item.from}`),
+            h(Text, { dimColor: true }, ` · ${item.kind} · ${item.id}`),
+          ),
+          h(Box, { paddingLeft: 2 }, h(Text, {}, item.body)),
+        ),
+      ),
+    ) as RenderElement
   })
 }

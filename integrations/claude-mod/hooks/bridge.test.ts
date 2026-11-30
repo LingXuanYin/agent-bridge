@@ -300,3 +300,34 @@ test('a request the model already answered with SendMessage is not answered agai
   expect(sent).toEqual({ isDelivered: true })
   expect(messagesPosted(reqs)).toEqual([{ from: SELF, to: 'agy-lead', body: 'sent via SendMessage', kind: 'reply', reply_to: 'msg_req' }])
 })
+
+test('ui.render: Bridge deliveries draw as peer mail (compact & expanded); user prompts pass through', async ($: Engine, on) => {
+  fake(on)
+  const text = '[agent-bridge] agy-lead · request · msg_1\nfirst line\nsecond line'
+  const userRow = await $.ui.render({
+    surface: 'terminal',
+    component: 'UserMessage',
+    requestId: 'r1',
+    props: { text: 'hello from user', origin: { kind: 'composer' }, isExpanded: false },
+  })
+  expect(userRow).toMatchObject({ type: 'engine' })
+
+  const compact = await $.ui.render({
+    surface: 'terminal',
+    component: 'UserMessage',
+    requestId: 'r2',
+    props: { text, origin: { kind: 'plugin', name: 'agent-bridge' }, isExpanded: false },
+  })
+  expect(JSON.stringify(compact)).toContain('⇄ agy-lead')
+  expect(JSON.stringify(compact)).toContain('first line')
+  expect(JSON.stringify(compact)).toContain('Ctrl+O')
+
+  const expanded = await $.ui.render({
+    surface: 'terminal',
+    component: 'UserMessage',
+    requestId: 'r3',
+    props: { text, origin: { kind: 'plugin', name: 'agent-bridge' }, isExpanded: true },
+  })
+  expect(JSON.stringify(expanded)).toContain('msg_1')
+  expect(JSON.stringify(expanded)).toContain('second line')
+})
