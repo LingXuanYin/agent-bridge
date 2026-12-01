@@ -28,6 +28,7 @@ type Opts = {
   waits?: (object | 'conflict')[]
   onWait?: (url: string) => void
   submit?: 'ok' | 'drop'
+  finalName?: string // the name a derived registration is answered with (the Bridge suffixes a taken default)
 }
 
 function fake(on: On, opts: Opts = {}) {
@@ -94,7 +95,7 @@ function fake(on: On, opts: Opts = {}) {
     const path = url.pathname
     if (method === 'POST' && path === '/api/peers/register') {
       log.push('register')
-      return reply(200, { peer: body.peer })
+      return reply(200, { peer: body.derived && o.finalName ? o.finalName : body.peer })
     }
     if (method === 'GET' && path === '/api/peers') {
       return o.peersStatus === 200 ? reply(200, { peers: o.peers ?? [], claude_sessions: [] }) : reply(o.peersStatus!, 'down')
@@ -151,13 +152,32 @@ test('peer name: .agent-bridge.local.json beats .agent-bridge.json, and bridge_u
   expect(listed).toEqual([])
 })
 
+test('bridge URL: AGENT_BRIDGE_URL beats bridge_url in the config, and a trailing slash is dropped', async ($: Engine, on) => {
+  const { reqs, clock } = fake(on, {
+    env: { AGENT_BRIDGE_URL: 'http://127.0.0.1:7790/' },
+    files: { [FILE('.agent-bridge.json')]: JSON.stringify({ peer: 'flat-peer', bridge_url: 'http://127.0.0.1:9999/' }) },
+  })
+  await $.session.start(START)
+  await clock.settle()
+  expect(posts(reqs, '/api/peers/register')[0]!.url).toBe('http://127.0.0.1:7790/api/peers/register')
+})
+
+test('bridge URL: the config bridge_url is used without AGENT_BRIDGE_URL, with its trailing slash dropped', async ($: Engine, on) => {
+  const { reqs, clock } = fake(on, {
+    files: { [FILE('.agent-bridge.json')]: JSON.stringify({ peer: 'flat-peer', bridge_url: 'http://127.0.0.1:9999/' }) },
+  })
+  await $.session.start(START)
+  await clock.settle()
+  expect(posts(reqs, '/api/peers/register')[0]!.url).toBe('http://127.0.0.1:9999/api/peers/register')
+})
+
 test('peer name: with no config and no registry record for this session it is claude-<workspace basename> on the default URL', async ($: Engine, on) => {
   const { reqs, clock } = fake(on)
   await $.session.start(START)
   await clock.settle()
   const reg = posts(reqs, '/api/peers/register')[0]!
   expect(reg.url).toBe('http://127.0.0.1:7788/api/peers/register')
-  expect(reg.body).toEqual({ peer: SELF, runtime: 'claude', handle: ME, workspace: CWD })
+  expect(reg.body).toEqual({ peer: SELF, runtime: 'claude', handle: ME, workspace: CWD, derived: true })
 })
 
 test('peer name: with no config, this session\'s name in its registry record is the peer name', async ($: Engine, on) => {
@@ -412,4 +432,34 @@ test('relay session: registers as the relay, waits relay=only, forwards, never p
   expect(submitted).toEqual([])
   expect(sent.length).toBe(1)
   expect(await $.session.receive({ origin: { kind: 'peer' }, text: 'hello relay' })).toMatchObject({ consumed: expect.any(String) })
+})
+
+test('a send to a Bridge peer named by its handle (session id) goes to the Bridge with that handle as to', async ($: Engine, on) => {
+  const { reqs, sent, clock } = fake(on, { peers: [{ peer: 'codex-app', runtime: 'codex', status: 'idle', handle: 'thread-9' }] })
+  await $.session.start(START)
+  await clock.settle()
+  const result = await $.session.send({ to: 'thread-9', text: 'by handle', origin: { kind: 'model' } })
+  await clock.settle()
+  expect(result).toEqual({ isDelivered: true })
+  expect(messagesPosted(reqs)).toEqual([{ from: SELF, to: 'thread-9', body: 'by handle' }])
+  expect(sent).toEqual([])
+})
+
+test('a handle of a native Claude session is not a Bridge target: the native send goes through', async ($: Engine, on) => {
+  const { reqs, sent, clock } = fake(on, { peers: [{ peer: 'claude-b', runtime: 'claude', status: 'idle', handle: 'sess-b' }] })
+  await $.session.start(START)
+  await clock.settle()
+  await $.session.send({ to: 'sess-b', text: 'native', origin: { kind: 'plugin', name: 'other-mod' } })
+  await clock.settle()
+  expect(sent).toEqual(['sess-b'])
+  expect(messagesPosted(reqs)).toEqual([])
+})
+
+test('a derived name the Bridge suffixes: the receive loop waits, and the sends go, under the final name', async ($: Engine, on) => {
+  const { reqs, clock } = fake(on, { finalName: 'claude-app-5e5e', waits: [{ status: 'superseded', messages: [] }] })
+  await $.session.start(START)
+  await clock.settle()
+  expect(posts(reqs, '/api/peers/register')[0]!.body).toEqual({ peer: SELF, runtime: 'claude', handle: ME, workspace: CWD, derived: true })
+  const wait = reqs.find(r => r.method === 'GET' && r.url.includes('/wait'))!
+  expect(new URL(wait.url).pathname).toBe('/api/peers/claude-app-5e5e/wait')
 })

@@ -2,21 +2,21 @@
 
 This module is the single seam every surface calls: REST (`api.py`), SSE, and the
 thin MCP facade (`mcp_server.py`). Every function returns plain JSON-able dicts in
-the canonical flat schema of spec §3 (`.scratch/agent-bridge/spec.md`); surfaces
+the canonical flat schema (peers, messages, deliveries, launches); surfaces
 pass them through verbatim, never renaming fields.
 
 Concurrency model: one asyncio event loop, one `Bridge` instance, one SQLite
 connection used only from the loop thread (all SQL calls are short and sync).
 Waiters are asyncio futures held in memory, one per peer.
 
-Implementation decisions that the spec leaves open are fixed here and in
-`.scratch/agent-bridge/impl-notes.md` (D1..D9); the notes say why.
+The reasoning behind each rule is in the comment next to it.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import http.client
 import inspect
 import json
@@ -72,6 +72,7 @@ ANTIGRAVITY_CONNECT_TIMEOUT = 15
 # for launch requests and answers with the session it opened. Nothing is stored; a restart forgets it all.
 DSH_LAUNCH_TIMEOUT = 30  # seconds a launch waits for the host's answer
 DSH_HOST_STALE_SEC = 30  # a host with no open long-poll stays available this long after its last poll
+HOLDER_SILENT_SEC = 12 * 3600  # a non-Claude peer silent this long no longer holds its derived name
 DSH_DISCONNECT_CHECK_SEC = 1.0  # how often an idle launcher long-poll checks that its dsh is still connected
 _log = logging.getLogger(__name__)
 
@@ -271,6 +272,8 @@ def _peer_dict(row: Any, unread: int, status: str, pid: int | None,
         "meta": json.loads(row["meta"]),
         "waiter_active": waiter_active,
         "wake_seq": wake_seq,
+        # the STORED status is offline: explicitly closed or retired (not the computed "no waiter for a while" offline)
+        "closed": row["status"] == "offline",
     }
 
 
@@ -468,14 +471,51 @@ class Bridge:
         }
 
     # ----------------------------------------------------------------- peers
+    def _derived_name(self, base: str, handle: str, now: str) -> str:
+        """The final name of a derived (folder-based) peer name, so that two sessions in one folder do not take
+        each other's name. Order: a name this handle already holds (base or base-<hex>) is kept, so a session keeps
+        its choice across turns; else the base is taken when it is free or its holder is offline; else
+        base-<first 4 hex of the handle>, widened to 8, 12, ... characters while that is held online by another
+        handle. Hex digits are taken from the handle itself (a UUID gives its own first hex digits); a handle with
+        fewer than 4 hex digits uses the first 4 of its sha256."""
+        rows = self._db.list_peers()
+        held = [row["peer"] for row in rows if row["handle"] == handle
+                and (row["peer"] == base or row["peer"].startswith(base + "-"))]
+        if base in held:
+            return base
+        if held:
+            return sorted(held)[0]
+        old = self._db.get_peer(base)
+        if old is None or old["handle"] == handle or self._holder_gone(old, now):
+            return base
+        digits = "".join(ch for ch in handle.lower() if ch in "0123456789abcdef")
+        if len(digits) < 4:
+            digits = hashlib.sha256(handle.encode("utf-8")).hexdigest()
+        for length in range(4, len(digits) + 1, 4):
+            candidate = f"{base}-{digits[:length]}"
+            other = self._db.get_peer(candidate)
+            if other is None or other["handle"] == handle or self._holder_gone(other, now):
+                return candidate
+        return f"{base}-{digits[:len(digits) // 4 * 4]}"  # only reached when every length is held online
+
+    def _holder_gone(self, row: Any, now: str) -> bool:
+        """Whether a derived name held by `row` is free for a newcomer. A Claude holder: its registry liveness
+        (computed status). Any other: only a stored offline status, or silence past HOLDER_SILENT_SEC. The computed
+        status alone is not enough: an idle Codex peer reads offline after offline_sec and still takes its messages."""
+        if row["runtime"] == "claude":
+            return self._compute_peer(row, now)["status"] == "offline"
+        return row["status"] == "offline" or _age_seconds(now, row["last_seen_at"]) > HOLDER_SILENT_SEC
+
     def register_peer(self, peer: str, runtime: Runtime, handle: str, workspace: str,
                       status: Status | None = None, pid: int | None = None,
-                      meta: dict | None = None) -> dict:
-        """Create or rebind a Peer (spec §4). Returns the Peer dict (§3.1).
+                      meta: dict | None = None, derived: bool = False) -> dict:
+        """Create or rebind a Peer. Returns the Peer dict (see list_peers).
         If the peer existed with a different handle: emit peer_rebound
         {"peer", "old_handle", "new_handle"} and resolve that peer's active waiter
         with "superseded". Always emit peer_updated. Sets last_seen_at=now.
-        Default status when omitted: "busy"."""
+        Default status when omitted: "busy".
+        derived=True means `peer` is a default name a hook computed from the folder (not one the user chose):
+        the Bridge picks the final name (_derived_name) and the returned Peer carries it."""
         _peer_name(peer)
         _choice(runtime, "runtime", RUNTIMES)
         _text(handle, "handle")
@@ -484,9 +524,16 @@ class Bridge:
         _pid(pid)
         if meta is not None and not isinstance(meta, dict):
             raise _invalid("meta must be an object")
+        if meta is not None and "push" in meta:
+            why = codex_push.refusal(meta["push"])  # a bad push target is dropped; the registration itself stands
+            if why is not None:
+                _log.warning("meta.push of %r dropped: %s", peer, why)
+                meta = {key: value for key, value in meta.items() if key != "push"}
         meta_text = None if meta is None else _meta_json(meta)  # validated before anything is written
         now = _stamp(self._clock())
         with self._db.tx():
+            if derived:
+                peer = self._derived_name(peer, handle, now)
             old = self._db.get_peer(peer)
             if meta_text is None:  # not listed in the rebind rule, so an omitted meta keeps the stored one
                 meta_text = old["meta"] if old is not None else "{}"
@@ -532,9 +579,9 @@ class Bridge:
         return view
 
     def list_peers(self, runtime: str | None = None, workspace: str | None = None) -> dict:
-        """{"peers": [<Peer §3.1, computed status/pid/unread_count>],
+        """{"peers": [<Peer, with computed status/pid/unread_count>],
             "claude_sessions": [<claude_sessions.scan() rows>]}
-        Status computation (spec §3.1): for runtime "claude", a live session row
+        Status computation: for runtime "claude", a live session row
         whose sessionId == handle gives status and pid, and a matching row whose
         process is gone gives "offline" at once; otherwise a stored "busy" older
         than offline_sec -> "offline"; a stored "idle" never degrades.
@@ -567,14 +614,14 @@ class Bridge:
                 status = live["status"]
             pid = live.get("pid")
         elif row["runtime"] == "claude" and _dead_session(sessions or [], row["handle"]):
-            # The registry still names this handle but its process is gone (spec §3.1).
+            # The registry still names this handle but its process is gone.
             status, pid = "offline", None
         elif row["runtime"] != "claude" and row["peer"] in self._waiters:
             pass  # a non-Claude peer with a live waiter (e.g. agent-bridge-wake) is reachable
         elif row["runtime"] != "claude" and _age_seconds(now, row["last_seen_at"]) > self.settings.offline_sec:
             status = "offline"  # no waiter and no hook for a while: busy or idle, it is not reachable
         elif status == "busy" and _age_seconds(now, row["last_seen_at"]) > self.settings.offline_sec:
-            # A Claude peer without a registry row that went silent mid-turn (spec §3.1).
+            # A Claude peer without a registry row that went silent mid-turn.
             status = "offline"
         return _peer_dict(row, self._db.unread_count(row["peer"]), status, pid,
                           row["peer"] in self._waiters, self._db.current_wake_seq(row["peer"]),
@@ -604,7 +651,7 @@ class Bridge:
     def record_launch(self, opened_by: str, runtime: Runtime, peer: str, cwd: str,
                       handle: str | None = None, pid: int | None = None,
                       task_message_id: str | None = None) -> dict:
-        """Add a Launch with status "launched" (spec ADR 0002). Returns the Launch dict.
+        """Add a Launch with status "launched" (ADR 0002). Returns the Launch dict.
         Emits launch_updated with the Launch dict."""
         _peer_name(opened_by, "opened_by")
         _peer_name(peer, "peer")
@@ -633,8 +680,9 @@ class Bridge:
         return view
 
     def update_launch(self, launch_id: str, handle: str | None = None, pid: int | None = None,
-                      status: LaunchStatus | None = None) -> dict:
+                      status: LaunchStatus | None = None, task_message_id: str | None = None) -> dict:
         """Change only the given fields of a Launch. Unknown id -> launch_not_found (404).
+        task_message_id is set once the task was sent after the session registered (session_cli start).
         Emits launch_updated with the Launch dict and returns it."""
         _text(launch_id, "launch_id")
         if handle is not None:
@@ -642,9 +690,11 @@ class Bridge:
         _pid(pid)
         if status is not None:
             _choice(status, "status", LAUNCH_STATUSES)
+        if task_message_id is not None:
+            _text(task_message_id, "task_message_id")
         if self._db.get_launch(launch_id) is None:
             raise BridgeError("launch_not_found", 404, f"launch {launch_id!r} not found")
-        self._db.update_launch(launch_id, handle=handle, pid=pid, status=status)
+        self._db.update_launch(launch_id, handle=handle, pid=pid, status=status, task_message_id=task_message_id)
         view = self._launch_views([self._db.get_launch(launch_id)])[0]
         self._emit("launch_updated", view)
         return view
@@ -719,7 +769,7 @@ class Bridge:
         """Long-poll for the next launch request of `host`: {"request": {...}}, or {"request": None} on timeout.
         The request is {"request_id", "opened_by", "peer", "cwd", "model"}; the task is never in it.
         Timeout is clamped to 0..wait_max_sec like wait(). Requests whose launch has already given up are skipped.
-        As in wait() (D2), a client that is gone when a request arrives does not take it: the request goes back
+        As in wait(), a client that is gone when a request arrives does not take it: the request goes back
         to the queue for the next poll, so an abandoned long-poll never swallows a launch."""
         _text(host, "host")
         try:
@@ -894,12 +944,54 @@ class Bridge:
         return out
 
     # -------------------------------------------------------------- messages
+    def _closed_for_broadcast(self, row: Any, now: str) -> bool:
+        """A peer a broadcast should skip: stored as offline (session end, relay retire, launcher exit), or a Claude
+        peer whose session registry says it is gone. Not the computed status alone: an idle Codex peer goes
+        "offline" after offline_sec and still takes its messages at its next turn."""
+        if row["status"] == "offline":
+            return True
+        return row["runtime"] == "claude" and self._compute_peer(row, now)["status"] == "offline"
+
+    def _resolve_to(self, to: str, observe_only: bool) -> str:
+        """The peer name a message addressed to `to` goes to. An exact peer name is used as is. Otherwise the
+        peers whose handle (the session id) is `to`: one of them is taken; several are narrowed to the one
+        online, and still several is 409 ambiguous_handle. No match is 404 peer_not_found, except for
+        observe_only traffic, which keeps any name it is given."""
+        if to == "human":  # the dashboard's sender: never registered, its messages wait in the feed as before
+            return to
+        if self._db.get_peer(to) is not None:
+            return to
+        by_handle = [row["peer"] for row in self._db.list_peers() if row["handle"] == to]
+        if len(by_handle) == 1:
+            return by_handle[0]
+        if len(by_handle) > 1:
+            now = _stamp(self._clock())
+            online = [name for name in by_handle
+                      if self._compute_peer(self._db.get_peer(name), now)["status"] != "offline"]
+            if online:  # the most recently seen online peer wins (a /rename leaves two rows on one session)
+                seen = {name: self._db.get_peer(name)["last_seen_at"] for name in online}
+                newest = max(seen.values())
+                if list(seen.values()).count(newest) == 1:
+                    return next(name for name, at in seen.items() if at == newest)
+                names = sorted(name for name, at in seen.items() if at == newest)
+            else:
+                names = sorted(by_handle)
+            raise BridgeError("ambiguous_handle", 409,
+                              f"session id {to!r} belongs to several peers: {', '.join(names)}. "
+                              "Send to one of them by name instead.")
+        if observe_only:
+            return to
+        raise BridgeError("peer_not_found", 404,
+                          f"no peer is named {to!r}, and no peer has it as a session id. Call list_peers "
+                          "(with include_offline: true for offline peers) to see the valid names; `to` accepts "
+                          "a peer name or a session id.")
+
     def send_message(self, from_peer: str, to: str, body: str, reply_to: str | None = None,
                      priority: Priority = "normal", summary: str | None = None,
                      refs: list[str] | None = None,
                      client_msg_id: str | None = None,
                      observe_only: bool = False) -> tuple[dict, bool]:
-        """Store a Message (spec §3.2). Returns (message_dict, created).
+        """Store a Message. Returns (message_dict, created).
         - observe_only=True records traffic that was already delivered elsewhere (a native
           Claude-to-Claude SendMessage reported by the mod): deliveries are stored delivered
           and acked at once, message_created is emitted for the dashboard, and the circuit
@@ -908,9 +1000,10 @@ class Bridge:
         stored message unchanged, no deliveries, no events, no wake (REST: 200;
         created=True -> 201).
         - to == "*": one delivery per registered peer except from_peer (snapshot at
-          send time). Otherwise one delivery for `to`, even if unregistered.
+          send time). Otherwise `to` is resolved by _resolve_to (exact peer name, else a peer whose handle
+          is `to`), and one delivery goes to the resolved name. The stored message and the receipt carry it.
         - reply_to, when given, must name an existing message; otherwise invalid_argument.
-        - Circuit breaker (§3.3), per pair of peers (_pair_key; a broadcast counts as (from, "*")):
+        - Circuit breaker, per pair of peers (_pair_key; a broadcast counts as (from, "*")):
           count the pair's messages with from != "human" created within the last
           thread_window_sec, including this one; if > thread_max_msgs, pause the pair
           (paused_reason "rate_limit_exceeded", emit pair_paused). Only resume_pair un-pauses.
@@ -952,11 +1045,15 @@ class Bridge:
             _text(reply_to, "reply_to")
             if self._db.get_message(reply_to) is None:
                 raise _invalid(f"reply_to {reply_to!r} does not exist")
-        if to == "*":
-            recipients = [row["peer"] for row in self._db.list_peers()
-                          if row["peer"] != from_peer and json.loads(row["meta"]).get("role") != "relay"]
-        else:
+        if to != "*":
             _peer_name(to, "to")
+            to = self._resolve_to(to, observe_only)
+        if to == "*":
+            now_for_broadcast = _stamp(self._clock())
+            recipients = [row["peer"] for row in self._db.list_peers()
+                          if row["peer"] != from_peer and json.loads(row["meta"]).get("role") != "relay"
+                          and not self._closed_for_broadcast(row, now_for_broadcast)]
+        else:
             recipients = [to]
         pair = _pair_key(from_peer, to)
 
@@ -1079,22 +1176,22 @@ class Bridge:
     async def wait(self, peer: str, handle: str, timeout: float = 60,
                    is_disconnected: Callable[[], Any] | None = None,
                    peek: bool = False, relay: bool | str = False) -> dict:
-        """Blocking long-poll (spec §5.1, decisions D1-D3).
+        """Blocking long-poll.
         Returns {"status": "messages"|"superseded"|"timeout", "messages": [...]}.
         - peek=True: when eligible messages exist, return {"status": "pending", "messages": []}
           without marking anything (a wake-only waiter; the host's hooks deliver and ack).
         - Unregistered peer -> peer_not_registered (409).
-        - handle != the peer's current handle -> immediately "superseded" (D1).
+        - handle != the peer's current handle -> immediately "superseded" (the current waiter is not evicted).
         - Otherwise this call becomes the peer's single active waiter; an earlier
           active waiter for the peer resolves "superseded".
         - Eligible messages: deliveries for `peer` that are pending, on pairs that
           are not paused. If any exist now, or when one
           arrives before `timeout` (clamped to 0..wait_max_sec), they are marked
           delivered (message_delivered events) and returned.
-        - D2: before marking delivered, `await is_disconnected()` (if given); if the
+        - Before marking delivered, `await is_disconnected()` (if given); if the
           client is gone, return without marking anything, so the messages stay
           pending for the next waiter.
-        - Delivered-but-unacked messages are never returned again by wait (D3).
+        - Delivered-but-unacked messages are never returned again by wait.
         - relay=True (a Claude peer's waiter): also takes the pending messages of every other
           Claude peer that is waiting now, marked delivered to that peer and returned under
           "relay": [{"peer", "handle", "message"}]; the caller forwards each to that session
@@ -1117,7 +1214,7 @@ class Bridge:
             raise _invalid("timeout must be a number, not NaN")
         # +inf and -inf are accepted and clamped to 0..wait_max_sec like any other value.
         if handle != row["handle"]:
-            return {"status": "superseded", "messages": []}  # D1: no eviction of the current waiter
+            return {"status": "superseded", "messages": []}  # no eviction of the current waiter
         budget = min(max(requested, 0.0), float(self.settings.wait_max_sec))
         loop = asyncio.get_running_loop()  # the deadline runs on loop time, not on the injected clock
         deadline = loop.time() + budget
@@ -1145,7 +1242,7 @@ class Bridge:
                     gone = is_disconnected() if is_disconnected is not None else False
                     if inspect.isawaitable(gone):
                         gone = await gone
-                    if gone:  # D2: nothing is marked, the messages stay pending
+                    if gone:  # nothing is marked, the messages stay pending
                         return {"status": "timeout", "messages": []}
                     if waiter.superseded:
                         return {"status": "superseded", "messages": []}
@@ -1249,7 +1346,7 @@ class Bridge:
         return _pair_view(key, self._db.thread_state(key))
 
     def _clear_pause(self, key: str, now: str) -> None:
-        # D6: the window restarts after this point. The rowid high-water mark is what
+        # The window restarts after this point. The rowid high-water mark is what
         # separates old from new messages, since timestamps only have whole seconds.
         self._db.clear_pause(key, now, self._db.max_rowid())
 
@@ -1287,6 +1384,8 @@ class Bridge:
         push = json.loads(row["meta"]).get("push")
         if not isinstance(push, dict) or not all(isinstance(push.get(k), str) and push[k]
                                                  for k in ("remote", "token_file", "codex")):
+            return None
+        if codex_push.refusal(push) is not None:  # rows stored before the check existed are not trusted either
             return None
         return push
 

@@ -28,13 +28,14 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.parse
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from agent_bridge.codex_guard import kill_tree, pid_alive
+from agent_bridge.codex_guard import kill_tree
 
 DEFAULT_URL = "http://127.0.0.1:7788"
 URL_ENV = "AGENT_BRIDGE_URL"
@@ -46,6 +47,7 @@ CODEX_REMOTE_ENV = "AGENT_BRIDGE_CODEX_REMOTE"
 CODEX_TOKEN_FILE_ENV = "AGENT_BRIDGE_CODEX_TOKEN_FILE"
 CODEX_TOKEN_ENV = "AGENT_BRIDGE_CODEX_TOKEN"
 CODEX_READY_SEC = 15
+STOP_WAIT_SEC = 10  # how long a stopped guard gets to stop its server before it is killed outright
 PEER_ENV = "AGENT_BRIDGE_PEER"
 RUNTIMES = ("claude", "codex", "antigravity", "dsh")
 RUNTIME_ALIASES = {"agy": "antigravity"}
@@ -145,21 +147,31 @@ class BridgeClient:
             ) from None
         finally:
             conn.close()
+        not_bridge = (f"{self.base_url} answered {status} to {method} {path} without the Agent Bridge's JSON; "
+                      "is it an Agent Bridge? Check AGENT_BRIDGE_URL or --url.")
+        try:
+            parsed = json.loads(raw) if raw else None
+        except ValueError:
+            raise CliError(EXIT_USAGE, not_bridge) from None
         if status >= 400:
-            detail = raw.decode("utf-8", "replace")[:300]
-            try:
-                parsed = json.loads(raw)
-            except ValueError:
-                parsed = None
-            if isinstance(parsed, dict) and "error" in parsed:  # the Bridge's {"error": code, "detail": ...}
-                detail = str(parsed["error"]) + (f": {parsed['detail']}" if parsed.get("detail") else "")
+            if not isinstance(parsed, dict) or "error" not in parsed:
+                raise CliError(EXIT_USAGE, not_bridge, status=status)
+            detail = str(parsed["error"]) + (f": {parsed['detail']}" if parsed.get("detail") else "")
             raise CliError(EXIT_USAGE, f"Agent Bridge answered {status} to {method} {path}: {detail}",
                            status=status)
-        return json.loads(raw) if raw else None
+        return parsed
+
+
+def bridge_field(bridge: BridgeClient, data: Any, key: str) -> Any:
+    """A field of a Bridge answer. A server that answers with JSON lacking it is not an Agent Bridge: a plain error."""
+    if not isinstance(data, dict) or key not in data:
+        raise CliError(EXIT_USAGE, f"{bridge.base_url} answered without the Agent Bridge field {key!r}; is it an "
+                                   "Agent Bridge? Check AGENT_BRIDGE_URL or --url.")
+    return data[key]
 
 
 def find_peer(bridge: BridgeClient, name: str) -> dict | None:
-    for row in bridge.call("GET", "/api/peers")["peers"]:
+    for row in bridge_field(bridge, bridge.call("GET", "/api/peers"), "peers"):
         if row.get("peer") == name:
             return row
     return None
@@ -236,6 +248,11 @@ def build_session_command(runtime: str, name: str, cwd: str, *, opener: str, mod
 def window_argv(name: str, cwd: str, command: list[str]) -> list[str]:
     # wt splits its own command line at ';' (its subcommand separator) unless it is escaped.
     return [arg.replace(";", "\\;") for arg in ["wt", "-w", "new", "--title", name, "-d", cwd, *command]]
+
+
+def windows_terminal_found() -> bool:
+    """Whether `wt` (Windows Terminal) is on PATH. Tests replace this."""
+    return shutil.which("wt") is not None
 
 
 def start_window(argv: list[str], env: Mapping[str, str]) -> None:
@@ -315,7 +332,8 @@ def start_bridge_opened(args: argparse.Namespace, name: str, cwd: str, opener: s
             raise CliError(EXIT_ONLINE, exc.message) from None
         raise
     print(json.dumps({
-        "launch_id": launch["id"], "peer": launch.get("peer", name), "runtime": launch.get("runtime", args.runtime),
+        "launch_id": bridge_field(bridge, launch, "id"), "peer": launch.get("peer", name),
+        "runtime": launch.get("runtime", args.runtime),
         "handle": launch.get("handle"), "pid": launch.get("pid"), "registered": True,
         "task_message_id": launch.get("task_message_id"),
     }))
@@ -346,6 +364,10 @@ def start(args: argparse.Namespace) -> int:
             "agent-bridge-session starts sessions in Windows Terminal only for now. "
             "On this system run the session yourself:\n" + shlex.join(command),
         )
+    if not windows_terminal_found():  # before anything is sent or recorded
+        raise CliError(EXIT_USAGE, "Windows Terminal (wt) was not found on PATH. Install Windows Terminal "
+                                   "(winget install Microsoft.WindowsTerminal, or from the Microsoft Store) "
+                                   "and run this again.")
 
     bridge = BridgeClient(resolve_url(args.url))
     existing = find_peer(bridge, name)
@@ -357,15 +379,10 @@ def start(args: argparse.Namespace) -> int:
         )
     seen_before = registration_marker(existing)
 
+    # The task is sent once the session has registered (below): the Bridge refuses a message to a name nobody holds.
     task_id = None
-    if args.task is not None:
-        task = bridge.call("POST", "/api/messages",
-                           {"from": args.sender, "to": name, "body": args.task})
-        task_id = task["id"]
     fields: dict[str, Any] = {"opened_by": opener, "runtime": args.runtime, "peer": name, "cwd": cwd}
-    if task_id is not None:
-        fields["task_message_id"] = task_id
-    launch_id = bridge.call("POST", "/api/launches", fields)["id"]
+    launch_id = bridge_field(bridge, bridge.call("POST", "/api/launches", fields), "id")
     launch_path = f"/api/launches/{urllib.parse.quote(str(launch_id), safe='')}"
 
     env = build_env(os.environ, name, persistent_env())
@@ -380,11 +397,20 @@ def start(args: argparse.Namespace) -> int:
     row = wait_for_registration(bridge, name, seen_before, args.wait)
     handle = row.get("handle") if row is not None else None
     pid = claude_pid(name, handle, env) if row is not None and args.runtime == "claude" else None
+    task_error: str | None = None
+    if row is not None and args.task is not None:
+        try:
+            task = bridge.call("POST", "/api/messages", {"from": args.sender, "to": name, "body": args.task})
+            task_id = bridge_field(bridge, task, "id")
+        except CliError as exc:  # the session is up: the launch is still recorded as registered, without the task
+            task_error = exc.message
     patch: dict[str, Any] = {"status": "registered" if row is not None else "timeout"}
     if handle is not None:
         patch["handle"] = handle
     if pid is not None:
         patch["pid"] = pid
+    if task_id is not None:
+        patch["task_message_id"] = task_id
     bridge.call("PATCH", launch_path, patch)
 
     print(json.dumps({
@@ -393,8 +419,12 @@ def start(args: argparse.Namespace) -> int:
     }))
     if row is None:
         print(f"{name!r} did not register within {args.wait:g} s. The window is left open and the launch "
-              f"is marked timeout.", file=sys.stderr)
+              f"is marked timeout." + (" The task was not sent: send it with send_message once the session is "
+                                       "online." if args.task is not None else ""), file=sys.stderr)
         return EXIT_TIMEOUT
+    if task_error is not None:
+        print(f"{name!r} registered, but the task was not sent ({task_error}). Send it with send_message; "
+              "task_message_id is null in the output above.", file=sys.stderr)
     return EXIT_OK
 
 
@@ -405,7 +435,10 @@ def list_launches(args: argparse.Namespace) -> int:
     if args.runtime:
         query["runtime"] = args.runtime
     path = "/api/launches" + ("?" + urllib.parse.urlencode(query) if query else "")
-    print(json.dumps(BridgeClient(resolve_url(args.url)).call("GET", path), indent=2))
+    bridge = BridgeClient(resolve_url(args.url))
+    data = bridge.call("GET", path)
+    bridge_field(bridge, data, "launches")  # the whole answer is printed, as before; this only refuses a non-Bridge one
+    print(json.dumps(data, indent=2))
     return EXIT_OK
 
 
@@ -485,29 +518,68 @@ def write_token(path: str) -> str:
     return token
 
 
-def guard_argv(parent: int, server: list[str]) -> list[str]:
-    return [sys.executable, "-m", "agent_bridge.codex_guard", "--parent", str(parent), "--", *server]
+def guard_argv(parent: int, server: list[str], token_file: str, child_pythonpath: str | None) -> list[str]:
+    argv = [sys.executable, "-m", "agent_bridge.codex_guard", "--parent", str(parent), f"--token-file={token_file}"]
+    if child_pythonpath is not None:
+        argv.append(f"--child-pythonpath={child_pythonpath}")
+    return [*argv, "--", *server]
 
 
-def spawn_guard(argv: list[str], env: Mapping[str, str], log_path: str) -> int:
-    """Start codex_guard detached from this terminal and return its pid. Its output, and the server's, go to the log.
-    Tests replace this."""
-    guard_env = dict(env)
+def _importable_by_python() -> bool:
+    """Whether sys.executable imports agent_bridge without PYTHONPATH. -I ignores PYTHONPATH, the working folder and
+    user settings; the probe runs in a temp folder so the checkout is not on the path by accident."""
+    try:
+        done = subprocess.run([sys.executable, "-I", "-c", "import agent_bridge"], cwd=tempfile.gettempdir(),
+                              capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.returncode == 0
+
+
+def guard_environment(env: Mapping[str, str]) -> tuple[dict[str, str], str | None]:
+    """(environment of the guard process, PYTHONPATH the server gets back from the guard; None leaves the server's
+    environment alone). The guard runs as `-m agent_bridge.codex_guard`, so it must import the package. Only when
+    sys.executable cannot do that without PYTHONPATH (a src checkout) is PYTHONPATH set, and only for the guard: the
+    server gets the caller's own value back (or none), so the app-server never sees the checkout's path."""
+    if _importable_by_python():
+        return dict(env), None
     package_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # the folder holding agent_bridge
-    guard_env["PYTHONPATH"] = os.pathsep.join(p for p in (package_root, guard_env.get("PYTHONPATH", "")) if p)
+    original = env.get("PYTHONPATH", "")
+    guard_env = dict(env)
+    guard_env["PYTHONPATH"] = os.pathsep.join(p for p in (package_root, original) if p)
+    return guard_env, original
+
+
+def spawn_guard(argv: list[str], env: Mapping[str, str], log_path: str) -> subprocess.Popen:
+    """Start codex_guard detached from this terminal and return its Popen (pid, and poll() for liveness). Its output,
+    and the server's, go to the log. Tests replace this."""
     try:
         with open(log_path, "ab") as log:
             if os.name == "nt":
                 flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
-                proc = subprocess.Popen(argv, env=guard_env, stdin=subprocess.DEVNULL, stdout=log,
+                return subprocess.Popen(argv, env=dict(env), stdin=subprocess.DEVNULL, stdout=log,
                                         stderr=subprocess.STDOUT, creationflags=flags, close_fds=True)
-            else:
-                proc = subprocess.Popen(argv, env=guard_env, stdin=subprocess.DEVNULL, stdout=log,
-                                        stderr=subprocess.STDOUT, start_new_session=True)
+            return subprocess.Popen(argv, env=dict(env), stdin=subprocess.DEVNULL, stdout=log,
+                                    stderr=subprocess.STDOUT, start_new_session=True)
     except OSError as exc:
         raise CliError(EXIT_USAGE, "could not start the Codex app-server guard "
                                    f"({exc.strerror or exc.__class__.__name__})") from None
-    return proc.pid
+
+
+def stop_guard(proc: subprocess.Popen) -> None:
+    """Stop the guard and the server it runs. Windows: taskkill /T takes the whole tree. POSIX: SIGTERM makes the
+    guard kill its server's process group and exit (the server is in its own session, so this is the only way)."""
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        kill_tree(proc.pid)
+    else:
+        with contextlib.suppress(OSError):
+            proc.terminate()
+    try:
+        proc.wait(timeout=STOP_WAIT_SEC)
+    except subprocess.TimeoutExpired:
+        kill_tree(proc.pid)
 
 
 def run_tui(argv: list[str], env: Mapping[str, str]) -> int:
@@ -515,10 +587,11 @@ def run_tui(argv: list[str], env: Mapping[str, str]) -> int:
     return subprocess.call(argv, env=dict(env))
 
 
-def wait_ready(url: str, guard: int, log_path: str) -> None:
+def wait_ready(url: str, guard: subprocess.Popen, log_path: str) -> None:
     deadline = time.monotonic() + CODEX_READY_SEC
     while not readyz_ok(url):
-        if not pid_alive(guard) or time.monotonic() >= deadline:
+        # poll() reaps a guard that exited; a zombie would still read as alive to os.kill(pid, 0).
+        if guard.poll() is not None or time.monotonic() >= deadline:
             raise CliError(EXIT_USAGE, f"the Codex app-server did not answer /readyz; see {log_path}")
         time.sleep(0.2)
 
@@ -544,10 +617,11 @@ def codex_session(args: argparse.Namespace) -> int:
     token_file = os.path.join(state, f"token-{run_id}.txt")
     log_path = os.path.join(state, f"server-{run_id}.log")
     token = write_token(token_file)
-    guard: int | None = None
+    guard: subprocess.Popen | None = None
     try:
-        guard = spawn_guard(guard_argv(run_id, server_argv(codex, port, token_file)),
-                            server_env(os.environ, url, token_file, codex, peer), log_path)
+        server = server_argv(codex, port, token_file)
+        guard_env, child_pythonpath = guard_environment(server_env(os.environ, url, token_file, codex, peer))
+        guard = spawn_guard(guard_argv(run_id, server, token_file, child_pythonpath), guard_env, log_path)
         wait_ready(url, guard, log_path)
         extra = list(args.codex_args)
         if extra[:1] == ["--"]:  # argparse keeps the separator in REMAINDER
@@ -557,7 +631,7 @@ def codex_session(args: argparse.Namespace) -> int:
         return run_tui([codex, "--remote", url, "--remote-auth-token-env", CODEX_TOKEN_ENV, *extra], env)
     finally:
         if guard is not None:
-            kill_tree(guard)  # the guard's server goes with it
+            stop_guard(guard)  # the guard's server goes with it
         with contextlib.suppress(OSError):
             os.remove(token_file)
         if peer is not None:

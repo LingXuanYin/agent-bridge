@@ -48,8 +48,8 @@ def read_json(path):
     return data if isinstance(data, dict) else {}
 
 
-def resolve_peer(cwd, env, configs):
-    """AGENT_BRIDGE_PEER, then peers.codex (or a flat peer) per config, then codex-<basename of cwd>."""
+def explicit_peer(env, configs):
+    """AGENT_BRIDGE_PEER, then peers.codex (or a flat peer) per config; None when the user named none."""
     candidates = [env.get("AGENT_BRIDGE_PEER")]
     for cfg in configs:
         peers = cfg.get("peers") if isinstance(cfg.get("peers"), dict) else {}
@@ -57,6 +57,14 @@ def resolve_peer(cwd, env, configs):
     for value in candidates:
         if isinstance(value, str) and value.strip():
             return value.strip()
+    return None
+
+
+def resolve_peer(cwd, env, configs):
+    """The explicit name, else codex-<basename of cwd>. The default is derived: the Bridge may give it a suffix."""
+    explicit = explicit_peer(env, configs)
+    if explicit is not None:
+        return explicit
     name = UNSAFE.sub("-", os.path.basename(os.path.normpath(cwd))).strip(" .")
     return "codex-" + (name or "workspace")
 
@@ -105,6 +113,7 @@ def handle(event, payload, env):
     urls = [env.get("AGENT_BRIDGE_URL"), *(cfg.get("bridge_url") for cfg in configs)]
     url = next((u.strip() for u in urls if isinstance(u, str) and u.strip()), "http://127.0.0.1:7788")
     host, peer, stop = urllib.parse.urlsplit(url.rstrip("/")), resolve_peer(cwd, env, configs), event == "Stop"
+    derived = explicit_peer(env, configs) is None  # the Bridge picks the final name for a folder-based default
     per_call, budget = (2.0, 4.0) if event == "SessionStart" else (0.5, 1.5)
     deadline = time.monotonic() + budget
 
@@ -135,17 +144,26 @@ def handle(event, payload, env):
             except Exception:
                 break
 
-    # Isolation: a peer held busy by another conversation (a parent mid-turn, or another session) is not ours to touch.
+    # Isolation: a peer held busy by another conversation (a parent mid-turn, or a subagent thread) is not ours to touch.
+    # For a derived name the session that already holds a name of this folder is exempt (it is ours, not a stranger).
     code, board = call("GET", "/api/peers")
     if code != 200:
         return {}
     mine = next((r for r in board.get("peers", []) if r.get("peer") == peer), None)
-    if mine and mine.get("handle") != session and mine.get("status") == "busy":
+    held_by_us = derived and any(
+        r.get("handle") == session and (r.get("peer") == peer or str(r.get("peer")).startswith(peer + "-"))
+        for r in board.get("peers", []))
+    if mine and mine.get("handle") != session and mine.get("status") == "busy" and not held_by_us:
         return {}
     fields = {"peer": peer, "runtime": "codex", "handle": session, "workspace": cwd,
               "status": "idle" if stop else "busy", "meta": push_meta(env)}
-    if call("POST", "/api/peers/register", fields)[0] != 200:
+    if derived:
+        fields["derived"] = True
+    code, view = call("POST", "/api/peers/register", fields)
+    if code != 200:
         return {}
+    peer = (view or {}).get("peer") or peer  # the final name: every later call and the prompt use it
+    fields["peer"] = peer
     if stop:
         if payload.get("stop_hook_active") is True:  # this Stop follows our own block: never block twice
             return {}

@@ -62,10 +62,15 @@ def fake_codex(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def push_meta(tmp_path) -> dict:
-    token_file = tmp_path / "token.txt"
+def push_meta(tmp_path, monkeypatch) -> dict:
+    """A push target the Bridge accepts: codex is an absolute codex.exe path, the token file is in the Codex state dir."""
+    state = tmp_path / "codex-state"
+    state.mkdir()
+    monkeypatch.setenv(codex_push.STATE_ENV, str(state))
+    token_file = state / "token.txt"
     token_file.write_text(TOKEN, encoding="utf-8")
-    return {"push": {"remote": "ws://127.0.0.1:17799", "token_file": str(token_file), "codex": "codex.exe"}}
+    return {"push": {"remote": "ws://127.0.0.1:17799", "token_file": str(token_file),
+                     "codex": str(tmp_path / "bin" / "codex.exe")}}
 
 
 def register(bridge, tmp_path, *, handle="thread-1", meta=None, status="idle", peer=PEER):
@@ -99,7 +104,7 @@ def test_push_argv_is_exact_token_only_in_env_and_the_message_is_acked(make_brid
     (call,) = fake_codex()
     text = f"[agent-bridge] alpha · {message_id}\n请看 spec 第 6 节\n" + codex_push.TAIL_ONE.format(
         peer=PEER, to="alpha", id=message_id)
-    assert call["argv"] == ["codex.exe", "queue", "--remote", "ws://127.0.0.1:17799", "--remote-auth-token-env",
+    assert call["argv"] == [push_meta["push"]["codex"], "queue", "--remote", "ws://127.0.0.1:17799", "--remote-auth-token-env",
                             "AGENT_BRIDGE_CODEX_TOKEN", "--thread", "thread-1", "--message", text, "--resume"]
     assert call["token"] == TOKEN and TOKEN not in json.dumps(call["argv"])
     assert delivery(bridge, message_id) == "acked"

@@ -47,6 +47,7 @@ def isolated(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     for name in session_cli.DROPPED_ENV:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(session_cli, "_windows", lambda: True)
+    monkeypatch.setattr(session_cli, "windows_terminal_found", lambda: True)
     monkeypatch.setattr(session_cli, "persistent_env", lambda: {})
     monkeypatch.setattr(session_cli, "POLL_SECONDS", 0.05)
     return claude_config
@@ -181,6 +182,18 @@ def test_non_windows_exits_2_without_side_effects(live, tmp_path, fake_start, mo
     assert peer_names(live) == []
 
 
+def test_missing_windows_terminal_exits_2_before_anything_is_recorded(live, tmp_path, fake_start, monkeypatch, capsys):
+    monkeypatch.setattr(session_cli, "windows_terminal_found", lambda: False)
+    code = run(live, "start", "--runtime", "claude", "--cwd", str(tmp_path), "--name", NEW_PEER,
+               "--from", OPENER, "--task", "hi")
+    assert code == 2
+    err = capsys.readouterr().err
+    assert "Windows Terminal" in err and "install" in err.lower() and "wt" in err
+    assert fake_start.calls == []
+    assert ledger(live) == []
+    assert peer_names(live) == []
+
+
 def test_offline_name_may_be_reused(live, tmp_path, fake_start, capsys):
     register(live, NEW_PEER, "claude", "old-sess", str(tmp_path), status="offline")
     fake_start.on_start = register_as_session(live, tmp_path)
@@ -191,28 +204,24 @@ def test_offline_name_may_be_reused(live, tmp_path, fake_start, capsys):
 
 # ----------------------------------------------------------------- the task and the environment
 
-def test_task_is_pending_before_the_session_registers(live, tmp_path, fake_start, capsys):
-    seen: dict[str, Any] = {}
+def test_task_is_sent_after_the_session_registers_and_recorded_on_the_launch(live, tmp_path, fake_start, capsys):
+    """The Bridge refuses a message to a name nobody holds, so the task goes out once the session has registered:
+    before that there is no message, and afterwards it is pending for the new session and on the launch record."""
 
-    def check_then_register() -> None:
-        # Sent before the window opened: the new peer does not exist yet, so the task waits as pending.
-        response = live.client().get("/api/messages", params={"to": NEW_PEER})
-        assert response.status_code == 200, response.text
-        listed = response.json()
-        listed = listed["messages"] if isinstance(listed, dict) else listed
-        assert len(listed) == 1, listed
-        seen["task"] = listed[0]
-        detail = live.client().get(f"/api/messages/{listed[0]['id']}").json()
-        seen["state"] = next(d["state"] for d in detail["deliveries"] if d["peer"] == NEW_PEER)
+    def register_then_check() -> None:
+        assert live.client().get("/api/messages", params={"to": NEW_PEER}).json()["messages"] == []
         register_as_session(live, tmp_path)()
 
-    fake_start.on_start = check_then_register
+    fake_start.on_start = register_then_check
     code = run(live, *start_args(tmp_path, task="Review the diff in src/"))
     assert code == 0
-    task = seen["task"]
-    assert seen["state"] == "pending"
+    listed = live.client().get("/api/messages", params={"to": NEW_PEER, "state": "pending"}).json()["messages"]
+    assert len(listed) == 1, listed
+    task = listed[0]
     assert task["from"] == OPENER and task["to"] == NEW_PEER and task["body"] == "Review the diff in src/"
     assert read_stdout_json(capsys)["task_message_id"] == task["id"]
+    launches = ledger(live, opened_by=OPENER)
+    assert launches[0]["task_message_id"] == task["id"]
 
 
 def test_real_persistent_env_reads_the_registry_without_values_leaking(monkeypatch):
@@ -539,3 +548,30 @@ def test_dsh_failed_answer_exits_2_and_records_nothing(live, tmp_path, fake_star
     assert code == 2
     assert "dsh_launch_failed" in capsys.readouterr().err
     assert ledger(live) == []
+
+
+def test_a_task_that_cannot_be_sent_after_registration_still_records_the_launch_as_registered(
+        live, tmp_path, fake_start, monkeypatch, capsys):
+    claude_config = Path(os.environ["CLAUDE_CONFIG_DIR"])
+    real_call = session_cli.BridgeClient.call
+
+    def failing_task(self, method, path, body=None, timeout=session_cli.REQUEST_TIMEOUT):
+        if method == "POST" and path == "/api/messages":
+            raise session_cli.CliError(session_cli.EXIT_USAGE, "Agent Bridge answered 500 to POST /api/messages")
+        return real_call(self, method, path, body, timeout)
+
+    monkeypatch.setattr(session_cli.BridgeClient, "call", failing_task)
+
+    def start_and_register() -> None:
+        make_session_record(claude_config, NEW_PEER, 4242, "sess-1")
+        register_as_session(live, tmp_path, handle="sess-1")()
+
+    fake_start.on_start = start_and_register
+    code = run(live, *start_args(tmp_path, task="go"))
+    assert code == 0  # the session is up
+    captured = capsys.readouterr()
+    out = json.loads(captured.out)
+    assert out["registered"] is True and out["task_message_id"] is None
+    (launch,) = ledger(live)
+    assert launch["status"] == "registered" and launch.get("task_message_id") in (None, "")
+    assert "task was not sent" in captured.err

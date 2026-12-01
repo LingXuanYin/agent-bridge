@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "agent-bridge": {
+      "type": "http",
+      "url": "${AGENT_BRIDGE_URL:-http://127.0.0.1:7788}/mcp"
+    }
+  }
+}

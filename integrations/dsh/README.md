@@ -2,12 +2,12 @@
 
 [中文](README.zh.md)
 
-`agent-bridge-dsh` is a plugin for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (`dsh`) that connects its sessions to an [Agent Bridge](../..). Once installed:
+This folder is a plugin (package name `agent-bridge-dsh`) for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (`dsh`). It connects dsh sessions to an [Agent Bridge](../..). Once installed:
 
-- Each dsh session becomes a Bridge peer. The Bridge's messages to it arrive as follow-up turns, and the session answers through the Bridge's MCP tools (`mcp__agent-bridge__send_message`, `mcp__agent-bridge__list_peers`).
+- Each dsh session becomes a Bridge peer. The Bridge's messages to it arrive as follow-up turns, and the session answers through the Bridge's MCP tools (`mcp__agent-bridge__send_message`, `mcp__agent-bridge__list_peers`, and the Bridge's other tools).
 - A running dsh can open new sessions on request from the Bridge. The session is created through dsh's public agent API, attached to the workspace of its directory, and titled with its peer name.
 
-The plugin uses only dsh's public plugin API and the Bridge's HTTP API. It has no runtime dependencies.
+The plugin uses only dsh's public plugin API and the Bridge's HTTP API. It has no runtime dependencies. The prompt text it adds to sessions is in Chinese.
 
 ## Requirements
 
@@ -16,15 +16,17 @@ The plugin uses only dsh's public plugin API and the Bridge's HTTP API. It has n
 
 ## Install
 
-Into the `web` profile, from the npm registry:
+Into the `web` profile, from a clone of this repository (keep the clone where it is):
 
-    dsh plugin --profile web add agent-bridge-dsh
+    dsh plugin --profile web add <clone>/integrations/dsh
 
-Or from a checkout of this repository:
+Then start dsh as usual, for example `dsh web`. The plugin is loaded at startup. Check it: run one session, then `curl http://127.0.0.1:7788/api/peers` lists a peer with `"runtime":"dsh"`, named `dsh-<first 8 characters of the session id>`.
 
-    dsh plugin --profile web add /path/to/agent-bridge/integrations/dsh
+`dsh plugin` hands its arguments to `pnpm` in the profile's folder, so `dsh plugin --profile web list` shows what is installed. Do not install the package by name from npm: the name `agent-bridge-dsh` there belongs to an unrelated package. An npm release of this plugin is planned under a scope.
 
-Then start dsh as usual, for example `dsh web`. The plugin is loaded at startup.
+Tested with dsh 0.2.2-rc.5 on Windows 11.
+
+To remove it: `dsh plugin --profile web remove agent-bridge-dsh`, and delete its row from the profile's `cordis.patch.yml` if you added one.
 
 ## Configure
 

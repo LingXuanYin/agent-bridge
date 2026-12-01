@@ -19,8 +19,10 @@ export function makeAgent({ id, cwd, origin, parentSession, status = 'idle' }) {
     ctx: {
       systemPrompt: {
         section(section) {
-          if (sections.some((item) => item.name === section.name)) throw new Error(`duplicate section ${section.name}`)
-          sections.push(section)
+          // Same name replaces the section: the plugin rewrites its identity when the Bridge gives a suffixed name.
+          const at = sections.findIndex((item) => item.name === section.name)
+          if (at >= 0) sections[at] = section
+          else sections.push(section)
         },
       },
     },
@@ -111,6 +113,7 @@ export async function startFakeBridge({ launcher = true, waitHoldMs = 300 } = {}
   const launchHolders = []
   const log = { requests: [], registers: [], statuses: [], acks: [], launchResults: [], launcherWaits: [] }
   const forced = new Map() // peer -> status to answer on the next wait ('superseded' | 'peer_not_registered')
+  const finalNames = new Map() // derived name asked -> the name answered (the real Bridge suffixes a taken default)
 
   function deliverWaiting(peer) {
     const holder = holders.get(peer)
@@ -127,11 +130,12 @@ export async function startFakeBridge({ launcher = true, waitHoldMs = 300 } = {}
     }
     try {
       if (req.method === 'POST' && url.pathname === '/api/peers/register') {
-        const peer = body.peer
+        const asked = body.peer
+        const peer = (body.derived && finalNames.get(asked)) || asked
         peers.set(peer, { handle: body.handle, status: body.status, workspace: body.workspace, runtime: body.runtime, meta: body.meta })
         if (!queues.has(peer)) queues.set(peer, [])
         log.registers.push({ ...body })
-        return send(200, { peer, ...body })
+        return send(200, { ...body, peer })
       }
       const statusMatch = /^\/api\/peers\/([^/]+)\/status$/.exec(url.pathname)
       if (req.method === 'POST' && statusMatch) {
@@ -225,6 +229,10 @@ export async function startFakeBridge({ launcher = true, waitHoldMs = 300 } = {}
       queues.set(message.to, queue)
       queue.push({ reply_to: null, ...message })
       deliverWaiting(message.to)
+    },
+    /** Answer a derived registration of `asked` with `final` (as the Bridge does when the default name is taken). */
+    finalName(asked, final) {
+      finalNames.set(asked, final)
     },
     /** Queue a launch request for the next launcher long-poll. */
     queueLaunch(request) {

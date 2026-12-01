@@ -1,4 +1,4 @@
-"""Antigravity lifecycle hook for the Agent Bridge (spec §6.1). Stdlib only, fail-open.
+"""Antigravity lifecycle hook for the Agent Bridge. Stdlib only, fail-open.
 
 `python scripts/agy_hook.py <SessionStart|PreInvocation|Stop>`, cwd = plugin root. stdout is one JSON
 object: `{}` unless there is something new to inject (Stop: a request to continue).
@@ -30,8 +30,8 @@ def read_json(path):
     return data if isinstance(data, dict) else {}
 
 
-def resolve_peer(cwd, env, configs):
-    """Spec §4: AGENT_BRIDGE_PEER, then peers.antigravity (or a flat peer) per config, then agy-<basename>."""
+def explicit_peer(env, configs):
+    """AGENT_BRIDGE_PEER, then peers.antigravity (or a flat peer) per config; None when the user named none."""
     candidates = [env.get("AGENT_BRIDGE_PEER")]
     for cfg in configs:
         peers = cfg.get("peers") if isinstance(cfg.get("peers"), dict) else {}
@@ -39,6 +39,14 @@ def resolve_peer(cwd, env, configs):
     for value in candidates:
         if isinstance(value, str) and value.strip():
             return value.strip()
+    return None
+
+
+def resolve_peer(cwd, env, configs):
+    """The explicit name, else agy-<basename>. The default is derived: the Bridge may give it a suffix."""
+    explicit = explicit_peer(env, configs)
+    if explicit is not None:
+        return explicit
     name = UNSAFE.sub("-", os.path.basename(os.path.normpath(cwd))).strip(" .")
     return "agy-" + (name or "workspace")
 
@@ -152,22 +160,28 @@ def handle(event, payload, env):
     # conversation; it may have no workspace of its own (an App conversation outside any project).
     bound = next((r for r in board.get("peers", [])
                   if r.get("handle") == conv and r.get("runtime") == "antigravity"), None)
+    derived = False  # a folder-based default: the Bridge picks the final name (a session in the folder may hold it)
     if bound is not None:
         peer, cwd = bound["peer"], cwd or str(bound.get("workspace") or "")
     elif cwd:
         peer = resolve_peer(cwd, env, configs)
+        derived = explicit_peer(env, configs) is None
     else:
         return {}
     mine = next((r for r in board.get("peers", []) if r.get("peer") == peer), None)
+    # A derived name is guarded too: a conversation that holds a name here is bound above, so it never reaches this.
     if mine and mine.get("handle") != conv and mine.get("status") == "busy":
         return {}
     fields = {"peer": peer, "runtime": "antigravity", "handle": conv, "workspace": cwd, "status": "idle" if stop else "busy"}
     where = " ".join(str(payload.get(k) or "") for k in ("transcriptPath", "artifactDirectoryPath"))
     if where.strip():  # the App's sidecar relays only to App conversations
         fields["meta"] = {"surface": "cli" if "antigravity-cli" in where else "app"}
+    if derived:
+        fields["derived"] = True
     registered = call("POST", "/api/peers/register", fields)
     if registered[0] != 200:
         return {}
+    peer = (registered[1] or {}).get("peer") or peer  # the final name: the pull, the acks and the prompt use it
     if stop:
         if payload.get("terminationReason") != "NO_TOOL_CALL" or payload.get("continuationActive"):
             return {}

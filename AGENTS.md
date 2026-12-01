@@ -4,7 +4,7 @@
 
 ### Issue tracker
 
-Issues and specs live as local markdown files under `.scratch/<feature-slug>/`. See `docs/agents/issue-tracker.md`.
+Issues and specs live as local markdown files under `.scratch/<feature-slug>/`. These are the maintainers' local notes: `.scratch/` is git-ignored and not in the repository. See `docs/agents/issue-tracker.md`.
 
 ### Triage labels
 

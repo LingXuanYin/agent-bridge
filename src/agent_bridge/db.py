@@ -3,7 +3,7 @@
 `service.Bridge` owns the single connection and calls these methods from the event
 loop thread only. The journal is WAL and foreign keys are enforced. Timestamps are
 text supplied by the caller (`YYYY-MM-DDTHH:MM:SSZ`); message ordering uses the
-SQLite rowid of `messages`, never the timestamp (D5).
+SQLite rowid of `messages`, never the timestamp (two messages can share one second).
 """
 
 from __future__ import annotations
@@ -59,7 +59,7 @@ CREATE TABLE IF NOT EXISTS threads (
     paused_reason      TEXT,
     paused_at          TEXT,
     breaker_reset_at   TEXT,
-    -- rowid high-water mark at the last resume (D6); messages with a larger rowid are new
+    -- rowid high-water mark at the last resume; messages with a larger rowid are new
     breaker_reset_seq  INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS launches (
@@ -332,12 +332,12 @@ class Store:
         return self.conn.execute("SELECT * FROM launches WHERE id = ?", (launch_id,)).fetchone()
 
     def update_launch(self, launch_id: str, *, handle: str | None, pid: int | None,
-                      status: str | None) -> None:
+                      status: str | None, task_message_id: str | None = None) -> None:
         """A None argument leaves that column as it is."""
         self.conn.execute(
             "UPDATE launches SET handle = COALESCE(?, handle), pid = COALESCE(?, pid), "
-            "status = COALESCE(?, status) WHERE id = ?",
-            (handle, pid, status, launch_id),
+            "status = COALESCE(?, status), task_message_id = COALESCE(?, task_message_id) WHERE id = ?",
+            (handle, pid, status, task_message_id, launch_id),
         )
 
     def list_launches(self, opened_by: str | None, runtime: str | None) -> list[sqlite3.Row]:

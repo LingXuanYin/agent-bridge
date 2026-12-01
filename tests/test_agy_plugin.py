@@ -60,6 +60,11 @@ def injected_text(data: dict) -> str:
 
 
 def send(client, to, body="hello", summary=None) -> str:
+    """A message to `to`. The Bridge refuses a name nobody holds, so an unknown name first gets an idle peer
+    (a different handle: the hook's own conversation is not this one)."""
+    if not any(p["peer"] == to for p in client.get("/api/peers").json()["peers"]):
+        client.post("/api/peers/register", json={"peer": to, "runtime": "antigravity", "handle": "conv-earlier",
+                                                 "workspace": "elsewhere", "status": "idle"}).raise_for_status()
     fields = {"from": "human", "to": to, "body": body}
     if summary is not None:
         fields["summary"] = summary
@@ -192,6 +197,69 @@ def test_relay_calls_the_exe_behind_agentapi_bat_not_cmd(tmp_path, monkeypatch):
     monkeypatch.setattr(relay.os, "name", "nt")
     monkeypatch.setattr(relay.shutil, "which", lambda name: str(bat) if name == "agentapi.bat" else None)
     assert relay.agentapi_argv() == [str(exe), "agentapi"]
+
+
+def test_relay_app_peers_skips_only_the_closed_ones():
+    relay = load_relay()
+    board = {"peers": [
+        {"peer": "agy-closed", "runtime": "antigravity", "status": "offline", "closed": True, "handle": "conv-old",
+         "meta": {"surface": "app"}},
+        # no waiter for over 180 s: the computed status is offline, but the stored one is not: still wanted
+        {"peer": "agy-quiet", "runtime": "antigravity", "status": "offline", "closed": False, "handle": "conv-quiet",
+         "meta": {"surface": "app"}},
+        {"peer": "agy-held", "runtime": "antigravity", "status": "idle", "closed": False, "handle": "conv-held",
+         "meta": {"surface": "app"}},
+        {"peer": "agy-busy", "runtime": "antigravity", "status": "busy", "closed": False, "handle": "conv-busy",
+         "meta": {"surface": "app"}},
+    ]}
+    assert relay.app_peers(board) == {"agy-quiet": "conv-quiet", "agy-held": "conv-held", "agy-busy": "conv-busy"}
+
+
+def _fake_workers(relay, started):
+    class FakeWorker:
+        def __init__(self, peer, handle, argv):
+            self.peer, self.handle, self.stopped = peer, handle, relay.threading.Event()
+            started.append(peer)
+
+        def start(self):
+            pass
+
+        def is_alive(self):
+            return True
+
+    relay.Worker = FakeWorker
+
+
+def test_relay_keeps_the_worker_of_a_peer_that_only_computes_offline():
+    relay = load_relay()
+    started, workers = [], {}
+    _fake_workers(relay, started)
+    peer = {"peer": "agy-x", "runtime": "antigravity", "status": "idle", "closed": False, "handle": "conv-x",
+            "meta": {"surface": "app"}}
+    relay.sync_round({"peers": [peer]}, None, ["agentapi"], workers, set())
+    assert started == ["agy-x"]
+    # restart or silence: the computed status is offline, the stored one is not closed; the live worker stays
+    relay.sync_round({"peers": [{**peer, "status": "offline"}]}, None, ["agentapi"], workers, set())
+    assert workers["agy-x"].stopped.is_set() is False and started == ["agy-x"]
+    # a relay restarted while the peer computes offline starts its worker
+    fresh = {}
+    relay.sync_round({"peers": [{**peer, "status": "offline"}]}, None, ["agentapi"], fresh, set())
+    assert started == ["agy-x", "agy-x"] and "agy-x" in fresh
+
+
+def test_relay_stops_the_worker_of_a_closed_peer_and_starts_it_again_on_re_register():
+    relay = load_relay()
+    started, workers = [], {}
+    _fake_workers(relay, started)
+    live = {"peers": [{"peer": "agy-x", "runtime": "antigravity", "status": "idle", "closed": False,
+                       "handle": "conv-x", "meta": {"surface": "app"}}]}
+    relay.sync_round(live, None, ["agentapi"], workers, set())
+    assert started == ["agy-x"] and workers["agy-x"].handle == "conv-x"
+    closed = {"peers": [{**live["peers"][0], "status": "offline", "closed": True}]}
+    relay.sync_round(closed, None, ["agentapi"], workers, set())
+    assert "agy-x" not in workers  # stopped on the round the peer shows closed
+    relay.sync_round(live, None, ["agentapi"], workers, set())
+    assert started == ["agy-x", "agy-x"] and "agy-x" in workers
 
 
 LS = ("127.0.0.1:1", "csrf-test")
@@ -366,6 +434,9 @@ def test_wake_wait_exits_on_a_new_message_and_on_timeout(live, tmp_path):
         [PYTHON, "-m", "agent_bridge.wake_wait", PEER, "--timeout", "30", "--wake-dir", str(live.bridge.settings.wake_dir)],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     with live.client() as client:
+        # sends to an unregistered name are refused (peer_not_found), so the peer registers first
+        client.post("/api/peers/register", json={"peer": PEER, "runtime": "antigravity", "handle": "conv-wake",
+                                                 "workspace": str(tmp_path), "status": "idle"})
         for _ in range(100):  # keep sending until the waiter exits: a send before its first read is not news
             if waiter.poll() is not None:
                 break
@@ -405,7 +476,7 @@ def test_wake_wait_default_dir_is_the_home_folder_unless_overridden(monkeypatch,
 def test_plugin_files_have_the_documented_shapes():
     manifest = json.loads((PLUGIN / "plugin.json").read_text(encoding="utf-8"))
     assert {key: manifest[key] for key in ("name", "version", "license")} == {
-        "name": "agent-bridge", "version": "0.1.0", "license": "MIT"}
+        "name": "agent-bridge", "version": "0.1.8", "license": "MIT"}
     assert manifest["description"]
     mcp = json.loads((PLUGIN / "mcp_config.json").read_text(encoding="utf-8"))
     assert mcp == {"mcpServers": {"agent-bridge": {"url": "http://127.0.0.1:7788/mcp"}}}
@@ -486,3 +557,25 @@ def test_subagent_and_ephemeral_btw_conversations_never_hijack_an_idle_peer(live
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_two_conversations_in_one_folder_get_two_names_and_each_keeps_its_own(live, tmp_path):
+    """W1 item 4: the default name is taken by the first conversation; the second gets a suffix, which the hook
+    uses for its pull and its prompt (from_peer) on every later turn."""
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    with live.client() as client:
+        hook_json(run_hook("SessionStart", shared, live.base_url, conv="conv-a"))
+        hook_json(run_hook("Stop", shared, live.base_url, conv="conv-a"))  # idle: a busy holder is left alone
+        hook_json(run_hook("SessionStart", shared, live.base_url, conv="conv-b"))
+        names = {p["handle"]: p["peer"] for p in client.get("/api/peers").json()["peers"]
+                 if p["runtime"] == "antigravity" and p["handle"] in ("conv-a", "conv-b")}
+        assert names["conv-a"] == "agy-shared" and names["conv-b"].startswith("agy-shared-")
+        second = names["conv-b"]
+        msg_id = send(client, second, "for the second conversation")
+        text = injected_text(hook_json(run_hook("PreInvocation", shared, live.base_url, conv="conv-b")))
+        assert msg_id in text and f"from_peer='{second}'" in text
+        hook_json(run_hook("Stop", shared, live.base_url, conv="conv-b"))
+        again = {p["handle"]: p["peer"] for p in client.get("/api/peers").json()["peers"]
+                 if p["handle"] == "conv-b"}
+        assert again == {"conv-b": second}

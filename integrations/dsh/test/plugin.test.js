@@ -127,7 +127,26 @@ describe('plugin', () => {
       status: 'busy',
       meta: { surface: 'web' },
       workspace: '/tmp',
+      derived: true,
     })
+  })
+
+  it('uses the name the Bridge gave a derived peer for its identity, status, waits and deliveries', async () => {
+    await setup()
+    const suffixed = `${PEER_A}-9988`
+    bridge.finalName(PEER_A, suffixed) // another online session holds the default name
+    const agent = ctx.addAgent({ id: SESSION_A, cwd: '/tmp', status: 'running' })
+    await waitFor(() => bridge.log.registers.length === 1, { message: 'not registered' })
+    assert.match(agent.sections.at(-1).text, new RegExp(`Peer 名是 ${suffixed}`))
+    ctx.setStatus(agent, 'idle')
+    await waitFor(() => bridge.log.statuses.length === 1, { message: 'no status post' })
+    assert.equal(bridge.log.statuses[0].peer, suffixed)
+    await waitFor(() => bridge.log.requests.some((r) => r.wait && r.path === `/api/peers/${suffixed}/wait`), { message: 'not waiting under the final name' })
+    bridge.send({ id: 'msg_7', from: 'agy-lead', to: suffixed, body: 'hello' })
+    await waitFor(() => agent.followups.length === 1, { message: 'message not delivered' })
+    assert.match(agent.followups[0].content[0].text, new RegExp(`from_peer="${suffixed}"`))
+    await waitFor(() => bridge.log.acks.length === 1, { message: 'not acked' })
+    assert.deepEqual(bridge.log.acks[0], { id: 'msg_7', peer: suffixed })
   })
 
   it('mirrors status changes to the Bridge after registration', async () => {

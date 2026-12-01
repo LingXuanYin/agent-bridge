@@ -1,7 +1,6 @@
 import type { EngineInterface, Register, RenderElement } from 'claude-code'
 
-// Agent Bridge as an in-process Claude Code mod (ticket 06). Peer naming: spec §4.
-// REST calls: spec §5.1 and src/agent_bridge/api.py. Nothing blocks the session: the receive
+// Agent Bridge as an in-process Claude Code mod. REST calls: see src/agent_bridge/api.py. Nothing blocks the session: the receive
 // loop runs in the background and each network call is one `$.http.fetch`.
 
 const DEFAULT_URL = 'http://127.0.0.1:7788'
@@ -11,10 +10,11 @@ const PEERS_TTL_MS = 5_000
 const BODY_MAX = 20_000 // characters of one body that go into the prompt
 const RELAY_NAME = 'agent-bridge-relay' // the dedicated relay session's name and peer name
 
-type Identity = { peer: string; url: string; workspace: string; explicitPeer: boolean; relayOnly: boolean }
+// `derived`: the name is the folder-based default (claude-<dir>); the Bridge may give it a suffix at register.
+type Identity = { peer: string; url: string; workspace: string; explicitPeer: boolean; relayOnly: boolean; derived: boolean }
 type Msg = { id: string; from: string; body: string; refs?: string[] }
 type Relay = { peer: string; handle: string; message: Msg }
-type Peer = { peer: string; runtime: string; status: string }
+type Peer = { peer: string; runtime: string; status: string; handle: string }
 type SendResult = { isDelivered: true } | { isDelivered: false; reason: string }
 
 // Per-registration state, built in `register`. `gen` is bumped by every session.start and by
@@ -75,25 +75,26 @@ async function nativeName($: EngineInterface, sessionId: string): Promise<string
   return undefined
 }
 
-// Peer naming (spec §4, with the session's own name before the basename): AGENT_BRIDGE_PEER, .agent-bridge.local.json,
+// Peer naming (the session's own name comes before the folder name): AGENT_BRIDGE_PEER, .agent-bridge.local.json,
 // .agent-bridge.json (peers.claude or a flat peer; bridge_url), the session's name, then claude-<workspace basename>.
-// The registry is read only when the three before it are empty. spec.md §4 still lists the basename alone.
+// The registry is read only when the three before it are empty.
 async function identity($: EngineInterface, cwd: string, sessionId: string): Promise<Identity> {
   const files = [await readJson($, `${cwd}/.agent-bridge.local.json`), await readJson($, `${cwd}/.agent-bridge.json`)]
   const base = cwd.split(/[\\/]+/).filter(Boolean).pop() ?? 'workspace'
   const fallback = `claude-${base.replace(UNSAFE, '-').trim() || 'workspace'}`
   const explicit = str(await $.env.get('AGENT_BRIDGE_PEER'))
     ?? files.map(c => str(c?.peers?.claude) ?? str(c?.peer)).find(Boolean)
-  const url = files.map(c => str(c?.bridge_url)).find(Boolean) ?? DEFAULT_URL
+  const url = (str(await $.env.get('AGENT_BRIDGE_URL')) ?? files.map(c => str(c?.bridge_url)).find(Boolean) ?? DEFAULT_URL)
+    .replace(/\/+$/, '') // the paths below start with '/': a trailing slash would make '//api/...'
   // The dedicated relay: AGENT_BRIDGE_RELAY_ONLY=1, or a session named agent-bridge-relay (a --bg session may not
   // carry the launcher's environment). It forwards Bridge messages to other sessions and never starts a turn.
   // The registry is read only when no explicit name is set, so start the relay outside a configured workspace.
   const native = explicit === undefined ? await nativeName($, sessionId) : undefined
   if ((await $.env.get('AGENT_BRIDGE_RELAY_ONLY')) === '1' || native === RELAY_NAME) {
-    return { peer: RELAY_NAME, url, workspace: cwd, explicitPeer: true, relayOnly: true }
+    return { peer: RELAY_NAME, url, workspace: cwd, explicitPeer: true, relayOnly: true, derived: false }
   }
   const peer = explicit ?? native ?? fallback
-  return { peer, url, workspace: cwd, explicitPeer: explicit !== undefined, relayOnly: false }
+  return { peer, url, workspace: cwd, explicitPeer: explicit !== undefined, relayOnly: false, derived: explicit === undefined && native === undefined }
 }
 
 async function http($: EngineInterface, base: string, method: string, path: string, body?: unknown): Promise<{ status: number; text: string }> {
@@ -105,8 +106,14 @@ async function http($: EngineInterface, base: string, method: string, path: stri
 async function registerPeer($: EngineInterface, ctx: Ctx, me: Identity): Promise<number> {
   const r = await http($, me.url, 'POST', '/api/peers/register', {
     peer: me.peer, runtime: 'claude', handle: ctx.handle, workspace: me.workspace, ...(me.relayOnly ? { meta: { role: 'relay' } } : {}),
+    ...(me.derived ? { derived: true } : {}),
   })
   if (r.status !== 200) $.ui.log(`[agent-bridge] register ${me.peer}: HTTP ${r.status}`, { to: 'debug' })
+  else {
+    // The Bridge answers with the final name; the receive loop, sends and acks all use `me.peer` from here on.
+    const final = (() => { try { return str(JSON.parse(r.text)?.peer) } catch { return undefined } })()
+    if (final !== undefined) me.peer = final
+  }
   return r.status
 }
 
@@ -129,8 +136,12 @@ async function peers($: EngineInterface, ctx: Ctx, me: Identity): Promise<Peer[]
 async function bridgeTarget($: EngineInterface, ctx: Ctx, me: Identity, to: string): Promise<string | undefined> {
   if (to === '*') return '*'
   if (to.startsWith('bridge:')) return to.slice('bridge:'.length).trim() || undefined
-  const p = (await peers($, ctx, me)).find(x => x.peer === to)
-  return p && p.runtime !== 'claude' ? to : undefined
+  const list = await peers($, ctx, me)
+  const p = list.find(x => x.peer === to)
+  if (p) return p.runtime !== 'claude' ? to : undefined
+  // A Bridge peer named by its handle (its session id): the Bridge resolves the handle to the peer name.
+  const byHandle = list.find(x => x.handle === to && x.runtime !== 'claude')
+  return byHandle ? to : undefined
 }
 
 function detail(text: string): string {
@@ -205,7 +216,7 @@ function previewLine(body: string, max = 96): { text: string; truncated: boolean
 }
 
 // Submit first, ack only after the prompt went in. A refused prompt ({ drop }) counts as a failure.
-// On failure nothing is acked: wait never returns a delivered message again (D3), so it stays unacked on the Bridge.
+// On failure nothing is acked: wait never returns a delivered message again, so it stays unacked on the Bridge.
 async function deliver($: EngineInterface, ctx: Ctx, me: Identity, msgs: Msg[]): Promise<void> {
   try {
     const sent = await $.prompt.submit({ text: msgs.map(format).join('\n\n') })

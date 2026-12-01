@@ -1,4 +1,4 @@
-"""REST (`/api/*`), SSE (`/api/events`) and dashboard (`/`) surfaces over the Bridge (spec §5.1).
+"""REST (`/api/*`), SSE (`/api/events`) and dashboard (`/`) surfaces over the Bridge.
 
 Every handler is `async def` on purpose: the Bridge runs on one event loop (one SQLite
 connection, asyncio waiters, subscription queues), so no handler may be pushed to
@@ -17,15 +17,17 @@ from typing import Any
 
 from sse_starlette.sse import EventSourceResponse
 from starlette.applications import Starlette
+from starlette.middleware import Middleware
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse
 from starlette.routing import Mount, Route
+from starlette.types import ASGIApp, Receive, Scope, Send
 
-from . import config
+from . import __version__, config
 from .mcp_server import build_mcp
 from .service import Bridge, BridgeError, Settings
 
-VERSION = "0.1.0"
+VERSION = __version__
 INDEX_PATH = Path(__file__).resolve().parent / "web" / "index.html"
 PLACEHOLDER_PAGE = (
     '<!doctype html><meta charset="utf-8"><title>Agent Bridge</title>'
@@ -110,6 +112,7 @@ async def register_peer(request: Request) -> JSONResponse:
         status=payload.get("status"),
         pid=payload.get("pid"),
         meta=payload.get("meta"),
+        derived=payload.get("derived") is True,  # a hook's folder-based default name: the Bridge picks the final one
     )
     return JSONResponse(view)
 
@@ -172,7 +175,7 @@ async def wait_for_peer(request: Request) -> JSONResponse:
         timeout=_float_param(params, "timeout", 60.0),
         peek=params.get("peek") in ("1", "true"),
         relay="only" if params.get("relay") == "only" else params.get("relay") in ("1", "true"),
-        # D2: a waiter whose client has gone must not mark messages delivered.
+        # A waiter whose client has gone must not mark messages delivered.
         is_disconnected=request.is_disconnected,
     )
     return JSONResponse(result)
@@ -247,6 +250,7 @@ async def update_launch(request: Request) -> JSONResponse:
         handle=payload.get("handle"),
         pid=payload.get("pid"),
         status=payload.get("status"),
+        task_message_id=payload.get("task_message_id"),
     )
     return JSONResponse(view)
 
@@ -276,13 +280,98 @@ async def event_stream(request: Request) -> EventSourceResponse:
 
 
 async def index(request: Request) -> HTMLResponse:
+    # The dashboard may not be framed by another site (clickjacking); a top-level navigation is unaffected.
+    headers = {"X-Frame-Options": "DENY", "Content-Security-Policy": "frame-ancestors 'none'"}
     if INDEX_PATH.is_file():
-        return HTMLResponse(INDEX_PATH.read_text(encoding="utf-8"))
-    return HTMLResponse(PLACEHOLDER_PAGE)
+        return HTMLResponse(INDEX_PATH.read_text(encoding="utf-8"), headers=headers)
+    return HTMLResponse(PLACEHOLDER_PAGE, headers=headers)
 
 
 async def bridge_error(request: Request, exc: BridgeError) -> JSONResponse:
     return JSONResponse({"error": exc.code, "detail": exc.detail}, status_code=exc.status)
+
+
+UNSAFE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+
+class LocalOnlyGuard:
+    """Refuses the requests a web page in the user's browser could make to the Bridge (every route, MCP included).
+
+    - Host must be the Bridge's own listening address (127.0.0.1, localhost or [::1] with the port the server
+      listens on): a DNS-rebound name is refused with 421.
+    - An Origin header, when sent, must be the Bridge's own page (http://127.0.0.1:<port>, localhost, [::1]);
+      anything else, "null" included, is refused with 403. Requests without Origin (CLI clients, hooks) pass.
+    - A Sec-Fetch-Site header other than same-origin or none is refused with 403: it covers the no-cors GETs
+      (wait, mark_delivered) that a browser sends without Origin.
+    - A state-changing request that carries a body must declare application/json, so a cross-site form or
+      fetch with text/plain cannot reach a route; it is refused with 415.
+
+    Pure ASGI, not BaseHTTPMiddleware: SSE streams and long-poll disconnect checks must see the raw
+    connection. The listening port comes from the server socket (scope["server"]), so it is right for any
+    port, including the free ports tests bind.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        refusal = _refusal(scope, _listen_port(scope))
+        if refusal is None:
+            await self.app(scope, receive, send)
+            return
+        status, code, detail = refusal
+        await JSONResponse({"error": code, "detail": detail}, status_code=status)(scope, receive, send)
+
+
+def _listen_port(scope: Scope) -> int:
+    server = scope.get("server")
+    if server and isinstance(server[1], int):
+        return server[1]
+    return config.load_port()
+
+
+def _refusal(scope: Scope, port: int) -> tuple[int, str, str] | None:
+    headers = {key.decode("latin-1").lower(): value.decode("latin-1") for key, value in scope["headers"]}
+    host = headers.get("host", "").lower()
+    if host not in {f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"}:
+        return 421, "forbidden_host", "Host must be the Bridge's own address (127.0.0.1, localhost or [::1]) and port"
+    origin = headers.get("origin")
+    if origin is not None and origin.lower() not in {
+        f"http://127.0.0.1:{port}", f"http://localhost:{port}", f"http://[::1]:{port}",
+    }:
+        return 403, "forbidden_origin", "cross-origin requests to the Bridge are refused"
+    # Browsers omit Origin on a no-cors GET (an <img> or fetch to /wait or ?mark_delivered=true), but every
+    # current browser sends Sec-Fetch-Site: only the Bridge's own page ("same-origin") and a typed URL ("none")
+    # pass. "same-site" is refused too: another local web app on a different port is same-site.
+    fetch_site = headers.get("sec-fetch-site")
+    # The one exception: a top-level navigation to the dashboard page (typing or following a link from another site).
+    navigating = (scope["method"] == "GET" and scope["path"] == "/"
+                  and headers.get("sec-fetch-mode", "").lower() == "navigate"
+                  and headers.get("sec-fetch-dest", "").lower() == "document")
+    if fetch_site is not None and fetch_site.lower() not in {"same-origin", "none"} and not navigating:
+        return 403, "forbidden_origin", "cross-site requests to the Bridge are refused"
+    if scope["method"] in UNSAFE_METHODS and _has_body(headers):
+        if not _is_json(headers.get("content-type", "")):
+            return 415, "unsupported_media_type", "the request body must be application/json"
+    return None
+
+
+def _is_json(content_type: str) -> bool:
+    """The media type, compared exactly: application/json, or a +json structured suffix."""
+    media = content_type.split(";")[0].strip().lower()
+    return media == "application/json" or media.endswith("+json")
+
+
+def _has_body(headers: dict[str, str]) -> bool:
+    if "transfer-encoding" in headers:
+        return True
+    try:
+        return int(headers.get("content-length", "0") or 0) > 0
+    except ValueError:
+        return True
 
 
 def create_app(settings: Settings | None = None) -> Starlette:
@@ -323,7 +412,8 @@ def create_app(settings: Settings | None = None) -> Starlette:
         Route("/api/events", event_stream),
         Mount("/", app=mcp_app),  # last: everything not matched above, /mcp included
     ]
-    app = Starlette(routes=routes, lifespan=lifespan, exception_handlers={BridgeError: bridge_error})
+    app = Starlette(routes=routes, lifespan=lifespan, exception_handlers={BridgeError: bridge_error},
+                    middleware=[Middleware(LocalOnlyGuard)])
     app.state.bridge = bridge
     app.state.started_at = time.monotonic()
     return app

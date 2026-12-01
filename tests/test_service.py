@@ -72,7 +72,7 @@ def test_register_new_peer_defaults(bridge):
         "peer": "agy-lead", "runtime": "antigravity", "handle": "conv-1",
         "workspace": "/workspace/app", "status": "busy", "pid": None,
         "last_seen_at": "2026-11-29T08:00:00Z", "unread_count": 0, "direct_unread_count": 0, "meta": {},
-        "waiter_active": False, "wake_seq": 0,
+        "waiter_active": False, "wake_seq": 0, "closed": False,
     }
 
 
@@ -190,8 +190,17 @@ def test_unsafe_peer_names_are_rejected(bridge):
 
 # ---------------------------------------------------------------- messages
 
-def test_direct_send_to_unregistered_peer_creates_pending_delivery(bridge):
+def test_direct_send_to_unregistered_peer_is_refused_and_stores_nothing(bridge):
+    """A message to a name nobody holds used to wait forever as pending; now it is 404 peer_not_found."""
     pair(bridge, "agy-lead")
+    with pytest.raises(BridgeError) as refused:
+        bridge.send_message("agy-lead", "ghost", "hello")
+    assert refused.value.code == "peer_not_found" and refused.value.status == 404
+    assert bridge.get_messages(to="ghost", state="pending")["messages"] == []
+
+
+def test_direct_send_to_registered_peer_creates_pending_delivery(bridge):
+    pair(bridge, "agy-lead", "ghost")
     msg, created = bridge.send_message("agy-lead", "ghost", "hello")
     assert created is True
     assert msg["to"] == "ghost" and msg["priority"] == "normal"
@@ -891,7 +900,6 @@ def test_register_without_meta_keeps_stored_meta(bridge):
 
 def test_broadcast_skips_unregistered_peers(bridge):
     pair(bridge, "a", "b")
-    bridge.send_message("human", "ghost", "direct to a peer that never registered")
     msg, _ = bridge.send_message("a", "*", "to registered peers only")
     assert sorted(d["peer"] for d in msg["deliveries"]) == ["b"]
 

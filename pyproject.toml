@@ -4,24 +4,33 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-bridge"
-version = "0.1.0"
-description = "Machine-local messaging between coding-assistant peers (Claude Code, Antigravity) through a 127.0.0.1 Bridge."
+version = "0.1.8"
+description = "Machine-local message bus between Claude Code, Codex, Antigravity and DeepSeek Harness sessions, through a 127.0.0.1 Bridge."
 readme = "README.md"
 license = "MIT"
+authors = [{ name = "LingXuanYin" }]
+keywords = ["agent", "bridge", "claude-code", "codex", "antigravity", "deepseek", "mcp", "messaging"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+]
 requires-python = ">=3.11"
 dependencies = [
     "mcp>=2.3.0,<3",
-    "starlette",
-    "uvicorn",
-    "sse-starlette",
+    "starlette>=1.10.0",
+    "uvicorn>=0.55.0",
+    "sse-starlette>=3.7.1",
 ]
 
 [project.urls]
 Homepage = "https://github.com/LingXuanYin/agent-bridge"
 Repository = "https://github.com/LingXuanYin/agent-bridge"
+Issues = "https://github.com/LingXuanYin/agent-bridge/issues"
 
 [project.optional-dependencies]
-test = ["pytest", "httpx", "anyio"]
+test = ["pytest>=9.2.0", "httpx>=0.29.0", "anyio>=4.16.0"]
 
 [project.scripts]
 agent-bridge = "agent_bridge.__main__:main"

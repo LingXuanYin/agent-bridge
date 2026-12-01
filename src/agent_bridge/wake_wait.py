@@ -5,8 +5,9 @@ waiter on the Bridge (waiter_active) without taking the messages; the host's hoo
 Without --handle, or when the Bridge cannot be reached over HTTP, it watches the wake file
 <wake-dir>/<peer>.json instead.
 
-Exit 0: a message is waiting. 1: --timeout passed. 2: the wake file stays unreadable.
-3: another waiter for this peer took over, or the parent process ended.
+Exit 0: a message is waiting. 1: --timeout passed. 2: the wake file stays unreadable, or the URL answers but is not
+an Agent Bridge. 3: another waiter for this peer took over, or the parent process ended. When HTTP is unreachable
+the wake file is watched, and HTTP is retried after a backoff (HTTP_RETRY_MIN_SEC doubling to HTTP_RETRY_MAX_SEC).
 
 Run as `agent-bridge-wake <peer> --handle <conversationId>` (or `python -m agent_bridge.wake_wait`).
 """
@@ -69,21 +70,44 @@ def host_pid() -> int:
     return ppid
 
 
+HTTP_RETRY_MIN_SEC = 1.0  # after HTTP fails: the wake file is watched, and HTTP is tried again after this backoff
+HTTP_RETRY_MAX_SEC = 30.0
+CONNECT_TIMEOUT_SEC = 5.0
+
+
+class NotABridge(Exception):
+    """The server at the URL answered, but not with the Bridge's JSON."""
+
+
 def poll_http(url, peer, handle, timeout):
-    """One /wait round: 'pending', 'superseded', 'timeout', or None when HTTP is unusable."""
+    """One /wait round: 'pending', 'superseded', 'timeout', or None when the server cannot be reached or answers with
+    a Bridge error status. Raises NotABridge when the answer is not the Bridge's JSON."""
     parts = urllib.parse.urlsplit(url.rstrip("/"))
     query = urllib.parse.urlencode({"handle": handle, "timeout": timeout, "peek": 1})
     try:
-        conn = http.client.HTTPConnection(parts.hostname, parts.port or 80, timeout=timeout + 15)
+        # A short connect, so a blackholed address does not hold the wake-file watch; the long poll gets the read time.
+        conn = http.client.HTTPConnection(parts.hostname, parts.port or 80, timeout=CONNECT_TIMEOUT_SEC)
+        conn.connect()
+        conn.sock.settimeout(timeout + 15)
         conn.request("GET", f"{parts.path}/api/peers/{urllib.parse.quote(peer, safe='')}/wait?{query}")
         resp = conn.getresponse()
         body = resp.read()
         conn.close()
-    except OSError:
+    except (OSError, http.client.HTTPException):
         return None
-    if resp.status != 200:
+    if resp.status >= 500:  # the server is failing, whatever it sent: retry later
         return None
-    return json.loads(body).get("status")
+    try:
+        data = json.loads(body)
+    except ValueError:
+        raise NotABridge("the answer is not JSON") from None
+    if not isinstance(data, dict):
+        raise NotABridge("the answer is not a JSON object")
+    if resp.status == 200 and "status" in data:
+        return data["status"]
+    if resp.status == 200 or "error" not in data:  # a 200 without status, or an error without the Bridge's shape
+        raise NotABridge("the answer has none of the Bridge's fields")
+    return None  # the Bridge answered with an error (e.g. no such peer yet): retry later
 
 
 def main():
@@ -99,6 +123,7 @@ def main():
     ppid = host_pid()
     end = time.monotonic() + args.timeout if args.timeout > 0 else None
     path, base, denied, use_http = os.path.join(args.wake_dir, args.peer + ".json"), None, 0, bool(args.handle)
+    retry_at, backoff = 0.0, HTTP_RETRY_MIN_SEC  # while HTTP is off: when to try it again, and how long after that
     while True:
         if not parent_alive(ppid):
             line, code = "agent-bridge: parent process ended", 3
@@ -106,16 +131,25 @@ def main():
         if end is not None and time.monotonic() >= end:
             line, code = f"agent-bridge: no new message within {args.timeout:g}s", 1
             break
-        if use_http:
-            status = poll_http(args.url, args.peer, args.handle, 20)
+        if args.handle and (use_http or time.monotonic() >= retry_at):
+            try:
+                status = poll_http(args.url, args.peer, args.handle, 20)
+            except NotABridge as exc:
+                line, code = (f"agent-bridge: {args.url} is not an Agent Bridge ({exc}). Check AGENT_BRIDGE_URL "
+                              "or --url, or open that address in a browser and look for the Bridge page."), 2
+                break
             if status == "pending":
                 line, code = f"agent-bridge: new message for {args.peer}", 0
                 break
             if status == "superseded":
                 line, code = "agent-bridge: superseded by a newer waiter for this peer; nothing to do", 3
                 break
-            if status is None:
-                use_http = False  # no HTTP here (e.g. a sandbox): fall back to the wake file
+            if status is None:  # unreachable (e.g. a sandbox): watch the wake file, and try HTTP again after a backoff
+                use_http = False
+                retry_at = time.monotonic() + backoff
+                backoff = min(backoff * 2, HTTP_RETRY_MAX_SEC)
+            else:  # the Bridge answered (a poll that timed out is fine too)
+                use_http, backoff = True, HTTP_RETRY_MIN_SEC
             continue
         try:  # a missing file is seq 0; an unreadable one (mid-replace) is retried on the next poll
             with open(path, encoding="utf-8-sig") as fh:

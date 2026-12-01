@@ -54,7 +54,7 @@ def test_health_reports_ok_version_and_uptime(live):
     assert response.status_code == 200
     body = response.json()
     assert body["ok"] is True
-    assert body["version"] == "0.1.0"
+    assert body["version"] == "0.1.8"
     assert isinstance(body["uptime_sec"], int) and body["uptime_sec"] >= 0
 
 
@@ -92,7 +92,8 @@ def test_register_status_and_list_peers_return_service_dicts(live):
     assert listing["claude_sessions"] == []  # the fixture account folder is empty
     [peer] = listing["peers"]
     assert set(peer) == {"peer", "runtime", "handle", "workspace", "status", "pid",
-                         "last_seen_at", "unread_count", "direct_unread_count", "meta", "waiter_active", "wake_seq"}
+                         "last_seen_at", "unread_count", "direct_unread_count", "meta", "waiter_active", "wake_seq",
+                         "closed"}
     assert peer["status"] == "idle" and peer["meta"] == {"lane": "review"}
 
 
@@ -111,6 +112,7 @@ def test_send_is_201_then_200_for_a_duplicate_client_msg_id(live):
 
 def test_body_limit_is_32768_utf8_bytes_and_413_beyond(live):
     with live.client() as client:
+        register(client, CLAUDE, "h-claude", runtime="claude")
         at_limit = send(client, AGY, CLAUDE, body="a" * 32768)
         over = send(client, AGY, CLAUDE, body="a" * 32769)
         over_multibyte = send(client, AGY, CLAUDE, body="中" * 10923)  # 32769 UTF-8 bytes
@@ -140,6 +142,7 @@ def test_unknown_message_is_404(live):
 def test_get_messages_filters_and_mark_delivered(live):
     with live.client() as client:
         register(client, CLAUDE, "h-claude", runtime="claude")
+        register(client, AGY, "h-agy")  # the Bridge refuses a message to a name nobody holds
         first = send(client, AGY, CLAUDE, body="one").json()
         # An old client still sends kind and thread: they are accepted and ignored.
         second = send(client, AGY, CLAUDE, body="two", kind="notice", thread="thr_b")
@@ -452,7 +455,8 @@ def test_dsh_launcher_routes_answer_as_documented(live):
         unknown = client.post("/api/dsh/launcher/result", json={
             "host": "dsh-host-idle", "request_id": "dshreq_gone", "ok": True, "session_id": "s"})
         bad_result = client.post("/api/dsh/launcher/result", json={"host": "dsh-host-idle", "request_id": "x"})
-        not_object = client.post("/api/dsh/launcher/result", content=b"[]")
+        not_object = client.post("/api/dsh/launcher/result", content=b"[]",
+                                 headers={"Content-Type": "application/json"})
     assert unavailable.status_code == 503 and unavailable.json()["error"] == "dsh_unavailable"
     assert bad_launch.status_code == 400 and bad_launch.json()["error"] == "invalid_argument"
     assert idle.status_code == 200 and idle.json() == {"request": None}

@@ -201,3 +201,21 @@ def test_codex_subcommand_name_is_checked(monkeypatch, codex_exe, fake_server):
     with pytest.raises(session_cli.CliError) as caught:
         session_cli.codex_session(Namespace(codex=codex_exe, codex_args=[], name="bad/name"))
     assert caught.value.code == 2
+
+
+@pytest.mark.parametrize("importable, caller_value, expected", [
+    (True, "user/path", "user/path"),       # importable without PYTHONPATH: the caller's value passes through as is
+    (False, "user/path", "user/path"),      # a src checkout: the guard gets the package path, the server gets back its own
+    (False, None, None),                    # ... and no PYTHONPATH at all when the caller had none
+])
+def test_the_app_server_never_sees_the_guards_pythonpath(monkeypatch, codex_exe, fake_server, importable,
+                                                         caller_value, expected):
+    monkeypatch.setattr(session_cli, "_importable_by_python", lambda: importable)
+    if caller_value is None:
+        monkeypatch.delenv("PYTHONPATH", raising=False)
+    else:
+        monkeypatch.setenv("PYTHONPATH", caller_value)
+    recording_tui(monkeypatch)
+    session_cli.codex_session(Namespace(codex=codex_exe, codex_args=[], name="gamma"))
+    server_env = json.loads(fake_server["env_file"].read_text(encoding="utf-8"))
+    assert server_env.get("PYTHONPATH") == expected

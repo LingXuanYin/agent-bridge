@@ -10,6 +10,7 @@ Copies skills/agent-bridge-sessions/ next to it when that folder exists. Never t
 import argparse
 import json
 import os
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -50,8 +51,21 @@ def command_for(python: str, event: str) -> str:
     return f'"{line}"' if os.name == "nt" else line
 
 
+# Windows 8.3 short names turn codex_hook.py into CODEX_~1.PY (the digit grows when a sibling name collides),
+# so an entry written with a short path matches by that form too.
+# Both forms must be whole file names: after a path separator or quote (or the start), and before a quote, space or the
+# end. So my_codex_hook.py and codex_hook.py.bak are not ours.
+HOOK_NAME = re.compile(r"""(^|[\\/"'\s])codex_hook\.py(["'\s]|$)""", re.IGNORECASE)
+SHORT_HOOK_NAME = re.compile(r"""[\\/]codex_~\d+\.py(["'\s]|$)""", re.IGNORECASE)
+
+
 def is_ours(handler) -> bool:
-    return isinstance(handler, dict) and HOOK.as_posix() in str(handler.get("command", "")).replace("\\", "/")
+    """Whether a hook entry was written by this installer, whatever path it was written with: a space, a
+    Windows short path, or a moved clone."""
+    if not isinstance(handler, dict):
+        return False
+    command = str(handler.get("command", ""))
+    return HOOK_NAME.search(command) is not None or SHORT_HOOK_NAME.search(command) is not None
 
 
 def merge_event(groups: list, command: str) -> list:
@@ -120,8 +134,17 @@ def main(argv=None) -> int:
 
     print()
     print("Two manual steps:")
-    print("  1. codex mcp add agent-bridge --url http://127.0.0.1:7788/mcp")
+    base = (os.environ.get("AGENT_BRIDGE_URL") or "http://127.0.0.1:7788").strip().rstrip("/")
+    print(f"  1. codex mcp add agent-bridge --url {base}/mcp")
     print("  2. open Codex and approve the new hooks once in /hooks")
+    print()
+    print("Optional. In ~/.codex/config.toml, so ask_advisor can run for minutes and Bridge tools need no approval prompt:")
+    print("[mcp_servers.agent-bridge]")
+    print("tool_timeout_sec = 600")
+    print('default_tools_approval_mode = "approve"')
+    print()
+    print("To receive Bridge messages while Codex is idle, start it with:")
+    print("  agent-bridge-session codex")
     return 0
 
 

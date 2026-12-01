@@ -1,7 +1,7 @@
 {
   "name": "agent-bridge",
-  "version": "0.1.7",
-  "description": "Agent Bridge inside Claude Code: native SendMessage to Bridge peers, ListAgents shows them, and Bridge messages wake the session.",
+  "version": "0.1.8",
+  "description": "Machine-local message bus between Claude Code, Codex, Antigravity and DeepSeek Harness sessions, through a 127.0.0.1 Bridge.",
   "author": {
     "name": "LingXuanYin"
   },

@@ -9,11 +9,11 @@ The single machine-local messaging and observability backbone through which **Pe
 _Avoid_: bus, hub, broker, server
 
 **Peer**:
-An addressable logical participant on the **Bridge** (for example `agy-lead` or `claude-assistant`), identified by a stable logical name and bound at any moment to at most one active **Runtime Handle**.
+An addressable logical participant on the **Bridge** (for example `agy-myproject` or `claude-myproject`), identified by a stable logical name and bound at any moment to at most one active **Runtime Handle**.
 _Avoid_: agent, session, bot, client
 
 **Runtime Handle**:
-The ephemeral host-CLI identifier currently attached to a **Peer** (such as an Antigravity `conversationId` or a Claude `session_id`), replaceable across restarts or context compactions without losing the **Peer**'s identity or unread **Messages**.
+The ephemeral host-CLI identifier currently attached to a **Peer** (such as an Antigravity `conversationId` or a Claude `session_id`), replaceable across restarts or context compactions without losing the **Peer**'s identity or unread **Messages**. A **Message** may be addressed to a handle instead of a **Peer** name; the **Bridge** resolves it to the **Peer** that holds it.
 _Avoid_: session, conversation, instance
 
 **Workspace**:

@@ -43,14 +43,22 @@ def call(method, path, body=None, timeout=10.0):
         return resp.status, None
 
 
+def posix_agentapi(which=shutil.which, home=None):
+    """POSIX: agentapi on PATH, else the install folder the Windows branch falls back to (~/.gemini/antigravity/bin)."""
+    found = which("agentapi")
+    if found:
+        return [found]
+    guess = os.path.join(home or os.path.expanduser("~"), ".gemini", "antigravity", "bin", "agentapi")
+    return [guess] if os.path.isfile(guess) and os.access(guess, os.X_OK) else None
+
+
 def agentapi_argv():
     """The agentapi command as an argument vector that never passes through cmd.exe.
 
     On Windows `agentapi.bat` is a one-line wrapper around language_server.exe; message text passed
     through a .bat would be parsed by cmd (`&`, `|`, `%`, quotes), so the exe is called directly."""
     if os.name != "nt":
-        found = shutil.which("agentapi")
-        return [found] if found else None
+        return posix_agentapi()
     bat = shutil.which("agentapi.bat") or shutil.which("agentapi")
     if not bat:
         guess = os.path.join(os.path.expanduser("~"), ".gemini", "antigravity", "bin", "agentapi.bat")
@@ -206,7 +214,10 @@ def app_peers(board):
     out = {}
     for p in (board or {}).get("peers", []):
         meta = p.get("meta") if isinstance(p.get("meta"), dict) else {}
-        if p.get("runtime") == "antigravity" and meta.get("surface") == "app" and p.get("handle"):
+        # closed = the STORED status is offline (set explicitly, or retired as gone), not the computed one: a peer with
+        # no waiter for a while computes offline and must keep its worker. A closed peer's worker stops on the next round.
+        if p.get("runtime") == "antigravity" and meta.get("surface") == "app" and p.get("handle") \
+                and not p.get("closed"):
             out[p["peer"]] = p["handle"]
     return out
 
@@ -234,11 +245,11 @@ def main():
 
 def sync_round(board, ls, argv, workers, gone):
     """One discovery pass over the Bridge board: retire the AGY peers whose conversation is gone, then keep one
-    Worker per wanted App peer. A pair in `gone` is checked again once the Bridge shows its peer not offline
+    Worker per wanted App peer. A pair in `gone` is checked again once the Bridge shows its peer not closed
     (a hook re-registered it, or the mark-offline call failed), so a stale answer does not stick."""
-    status = {p.get("peer"): p.get("status") for p in board.get("peers", [])}
+    closed = {p.get("peer"): bool(p.get("closed")) for p in board.get("peers", [])}
     for pair in list(gone):
-        if status.get(pair[0]) != "offline":
+        if not closed.get(pair[0]):
             gone.discard(pair)
     wanted = {p: h for p, h in app_peers(board).items() if (p, h) not in gone}
     if ls is not None:

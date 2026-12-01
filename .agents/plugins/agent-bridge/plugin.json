@@ -1,6 +1,6 @@
 {
   "name": "agent-bridge",
-  "version": "0.1.0",
-  "description": "Antigravity side of Agent Bridge: lifecycle hooks deliver peer messages into the session, and MCP tools send them.",
+  "version": "0.1.8",
+  "description": "Machine-local message bus between Claude Code, Codex, Antigravity and DeepSeek Harness sessions, through a 127.0.0.1 Bridge.",
   "license": "MIT"
 }

@@ -8,19 +8,27 @@ from __future__ import annotations
 import hashlib
 import json
 import shlex
+import sys
 from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import anyio
 import httpx2
+import pytest
 from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 
-from agent_bridge import service
+from agent_bridge import mcp_server, service
 from conftest_http import LiveServer, live, play_dsh_host, start_server, wait_until  # noqa: F401 (fixtures)
 
 EXPECTED_TOOLS = ["ask_advisor", "launch_session", "list_peers", "list_sessions", "send_message"]
+
+
+@pytest.fixture
+def windows_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    """claude and codex launches are Windows-only; pin the platform so these tests hold on any host."""
+    monkeypatch.setattr(mcp_server, "_windows", lambda: True)
 
 
 def run_mcp(live_server: LiveServer, scenario: Callable[[Client], Awaitable[Any]]) -> Any:
@@ -57,6 +65,8 @@ def test_lists_exactly_the_five_tools_with_their_parameters(live):
 
 def test_send_message_still_accepts_the_retired_kind_and_thread_arguments(live):
     """An old client that still sends kind and thread is not refused; the receipt carries neither."""
+    register_claude_assistant(live)
+
     async def scenario(client: Client):
         return payload(await client.call_tool(
             "send_message", {"from_peer": "agy-lead", "to": "claude-assistant", "body": "old client",
@@ -67,7 +77,16 @@ def test_send_message_still_accepts_the_retired_kind_and_thread_arguments(live):
     assert "kind" not in sent and "thread" not in sent
 
 
+def register_claude_assistant(live) -> None:
+    """The Bridge refuses a message to a name nobody holds: the recipient registers first."""
+    with live.client() as client:
+        client.post("/api/peers/register", json={"peer": "claude-assistant", "runtime": "other",
+                                                  "handle": "h-claude-assistant", "workspace": "/w"}).raise_for_status()
+
+
 def test_send_message_and_list_peers_round_trip(live):
+    register_claude_assistant(live)
+
     async def scenario(client: Client):
         sent = payload(await client.call_tool(
             "send_message", {"from_peer": "agy-lead", "to": "claude-assistant", "body": "review please"}))
@@ -154,7 +173,7 @@ def test_list_sessions_shows_the_recorded_launches(live):
     assert listing["launches"][0]["alive"] is False  # cx-helper is not registered
 
 
-def test_launch_session_returns_the_command_and_records_nothing(live):
+def test_launch_session_returns_the_command_and_records_nothing(live, windows_host):
     async def scenario(client: Client):
         result = payload(await client.call_tool(
             "launch_session", {**LAUNCH, "task": "review the diff", "model": "gpt-5", "effort": "high"}))
@@ -171,7 +190,7 @@ def test_launch_session_returns_the_command_and_records_nothing(live):
     assert ledger == {"launches": []}
 
 
-def test_launch_session_command_has_only_the_optional_flags_given(live):
+def test_launch_session_command_has_only_the_optional_flags_given(live, windows_host):
     async def scenario(client: Client):
         return await client.call_tool("launch_session", {**LAUNCH, "runtime": "claude", "effort": "low"})
 
@@ -180,7 +199,7 @@ def test_launch_session_command_has_only_the_optional_flags_given(live):
                                   "--name", "cx-helper", "--from", "agy-lead", "--effort", "low"])
 
 
-def test_launch_session_refuses_a_name_that_is_online(live):
+def test_launch_session_refuses_a_name_that_is_online(live, windows_host):
     register_peer(live, "cx-helper", "codex", "thread-1")
 
     async def scenario(client: Client):
@@ -189,6 +208,22 @@ def test_launch_session_refuses_a_name_that_is_online(live):
     result = run_mcp(live, scenario)
     assert result.is_error is True
     assert "peer_online" in result.content[0].text and "send_message" in result.content[0].text
+
+
+@pytest.mark.parametrize("runtime", ["claude", "codex"])
+def test_launch_session_on_a_non_windows_host_says_unsupported_platform(live, monkeypatch, runtime):
+    monkeypatch.setattr(mcp_server, "_windows", lambda: False)
+
+    async def scenario(client: Client):
+        result = await client.call_tool("launch_session", {**LAUNCH, "runtime": runtime})
+        ledger = payload(await client.call_tool("list_sessions", {}))
+        return result, ledger
+
+    result, ledger = run_mcp(live, scenario)
+    assert result.is_error is True
+    text = result.content[0].text
+    assert "unsupported_platform: " in text and "Windows Terminal" in text and sys.platform in text
+    assert "run_in_caller_shell" not in text and ledger == {"launches": []}
 
 
 def test_launch_session_antigravity_without_the_sidecar_is_unavailable(live, monkeypatch):

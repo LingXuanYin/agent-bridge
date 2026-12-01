@@ -1,6 +1,6 @@
 # Domain Docs
 
-How the engineering skills should consume this repo's domain documentation when exploring the codebase.
+How the engineering skills should consume this repo's domain documentation when exploring the codebase. Specs and tickets in `.scratch/` are the maintainers' local notes (git-ignored, not in the repository); the glossary and the ADRs are the documents that ship.
 
 ## Before exploring, read these
 

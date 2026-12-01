@@ -2,9 +2,9 @@
 
 [English](README.md)
 
-`agent-bridge-dsh` 是 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（`dsh`）的插件，把它的会话接入 [Agent Bridge](../..)。装好以后：
+本目录是 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（`dsh`）的插件（包名 `agent-bridge-dsh`），把它的会话接入 [Agent Bridge](../..)。装好以后：
 
-- 每个 dsh 会话都是一个 Bridge Peer。发给它的 Bridge 消息会作为后续一轮对话进入会话，会话用 Bridge 的 MCP 工具回复（`mcp__agent-bridge__send_message`、`mcp__agent-bridge__list_peers`）。
+- 每个 dsh 会话都是一个 Bridge Peer。发给它的 Bridge 消息会作为后续一轮对话进入会话，会话用 Bridge 的 MCP 工具回复（`mcp__agent-bridge__send_message`、`mcp__agent-bridge__list_peers` 等）。
 - 正在运行的 dsh 可以按 Bridge 的请求开新会话。会话通过 dsh 公开的 agent API 创建，挂到它所在目录的工作区下，标题设为它的 Peer 名。
 
 插件只用 dsh 公开的插件 API 和 Bridge 的 HTTP API，没有运行时依赖。
@@ -16,15 +16,17 @@
 
 ## 安装
 
-装进 `web` profile，从 npm 安装：
+从本仓库的克隆装进 `web` profile（克隆目录不要移动）：
 
-    dsh plugin --profile web add agent-bridge-dsh
+    dsh plugin --profile web add <克隆目录>/integrations/dsh
 
-或者从本仓库的 checkout 安装：
+然后照常启动 dsh，例如 `dsh web`。插件在启动时加载。验证：跑一个会话，再执行 `curl http://127.0.0.1:7788/api/peers`，会看到一个 `"runtime":"dsh"` 的 Peer，名字是 `dsh-<会话 id 的前 8 个字符>`。
 
-    dsh plugin --profile web add /path/to/agent-bridge/integrations/dsh
+`dsh plugin` 会把参数原样交给 profile 目录里的 `pnpm`，所以 `dsh plugin --profile web list` 可以看已装的插件。不要按名字从 npm 安装：npm 上的 `agent-bridge-dsh` 是另一个无关的包。本插件计划以带 scope 的名字发布到 npm。
 
-然后照常启动 dsh，例如 `dsh web`。插件在启动时加载。
+测试环境：Windows 11、dsh 0.2.2-rc.5。
+
+卸载：`dsh plugin --profile web remove agent-bridge-dsh`，如果加过 `cordis.patch.yml` 里的一行，也一并删掉。
 
 ## 配置
 

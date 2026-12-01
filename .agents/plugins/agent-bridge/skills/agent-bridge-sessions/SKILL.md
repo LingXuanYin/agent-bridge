@@ -7,12 +7,24 @@ description: Find other agent sessions (Claude Code, Codex, Antigravity, DeepSee
 
 A **session** opened here is a new, independent, visible session of Claude Code, Codex, Antigravity or DeepSeek Harness (dsh). It registers on the Agent Bridge as a Peer of its own, keeps its own context, and talks to you only through Bridge messages. It is not a subagent: it does not run inside your turn and does not report back by itself.
 
+## The Bridge tools
+
+The Bridge gives you five MCP tools:
+
+- `list_peers`: the online Peers (name, runtime, status, workspace).
+- `send_message(to, body, from_peer, reply_to?)`: send a message. `to` is a Peer name or a session id (the Peer's handle), or `*` for everyone.
+- `list_sessions`: the sessions that agents opened for other agents.
+- `launch_session`: open a new independent session (below).
+- `ask_advisor`: ask a read-only advisor one question and wait for the answer, which can take minutes.
+
 ## Find sessions
 
-- `list_peers` (MCP) lists every Peer: name, runtime, status (`busy`, `idle`, `offline`), workspace. Filter with `runtime` and `workspace`.
-- `list_sessions` (MCP), or `agent-bridge-session list`, lists the sessions opened through this skill: who opened them, runtime, peer, handle, pid, cwd, and whether they are alive.
+- `list_peers` lists the online Peers: name, runtime, status (`busy`, `idle`), workspace. Pass `include_offline` to see the offline ones too. Filter with `runtime` and `workspace`.
+- `list_sessions`, or `agent-bridge-session list`, lists the sessions opened through this skill: who opened them, runtime, peer, handle, pid, cwd, and whether they are alive.
 
-Message a live Peer with `send_message` instead of opening a new session for the same work.
+Two sessions of one runtime in the same folder get the same default name; the later one is named `<name>-<4 hex characters of its session id>`, so read the name from `list_peers` instead of guessing it.
+
+Message a live Peer with `send_message` instead of opening a new session for the same work. A name nobody holds is refused with `peer_not_found`.
 
 ## Open a session
 
@@ -42,7 +54,8 @@ Why the task goes as a Bridge message and not as the session's first prompt: a f
 
 ## Limits
 
+- Opening Claude Code and Codex session windows works on Windows only, in Windows Terminal. Elsewhere `launch_session` answers `unsupported_platform`; Antigravity and dsh sessions are opened by their host and are not affected.
 - A session opened from an elevated (administrator) terminal is elevated; one opened from a normal terminal is not. Claude sessions at different levels cannot message each other natively.
-- A Codex session started through the launcher (`agent-bridge-session codex`; `start --runtime codex` runs it in the new window) gets Bridge messages pushed into it while idle. A plain `codex` gets them at its next turn. Its `--name` is its peer name, and closing its window stops its app-server, so pushes stop with it (see integrations/codex/README.md). After a few idle minutes it shows as `offline` in `list_peers`, but pushes still reach it. Check `list_sessions` before reusing its name: opening a new session under that name takes the name over.
+- A Codex session started through the launcher (`agent-bridge-session codex`; `start --runtime codex` runs it in the new window) gets Bridge messages pushed into it while idle. A plain `codex` gets them at its next turn. Its `--name` is its peer name, and closing its window stops its app-server, so pushes stop with it (see integrations/codex/README.md). After a few idle minutes it shows as `offline`: `list_peers` then hides it unless you pass `include_offline`, but pushes still reach it. Check `list_sessions` before reusing its name: opening a new session under that name takes the name over.
 - The Bridge opens a session only when asked to (Antigravity, dsh), never spawns a CLI process, and never wakes an offline session or starts a dsh.
 - A dsh session opens only inside a dsh that is running; if that dsh is closed later, its session shows as `offline` like any other.

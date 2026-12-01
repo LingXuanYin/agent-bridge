@@ -143,6 +143,9 @@ svg{display:block}
 .unread{flex:0 0 auto;min-width:18px;height:18px;padding:0 5px;border-radius:9px;font-size:11px;font-weight:500;line-height:18px;text-align:center;background:var(--hover);color:var(--text-2)}
 .empty-note{padding:18px 12px;font-size:12.5px;line-height:1.6;color:var(--text-3)}
 .empty-note b{display:block;font-weight:500;color:var(--text-2)}
+.ext-link{color:var(--text-2);text-decoration:underline;text-decoration-color:var(--text-3);text-underline-offset:3px}
+.ext-link:hover{color:var(--text)}
+.flag.adv{color:var(--text-2);background:color-mix(in srgb,var(--text-3) 14%,transparent)}
 
 /* main */
 .main{position:relative;min-width:0;min-height:0;display:flex;flex-direction:column;background:var(--bg);overflow:hidden}
@@ -591,6 +594,11 @@ svg{display:block}
   return /^agy[-_]/i.test(name) ? 'antigravity' : '';
  }
  function displayName(name) { return name === '*' ? '所有会话（广播）' : name; }
+ var README_URL = 'https://github.com/LingXuanYin/agent-bridge#readme';
+ var ADVISOR_NOTE = '只读顾问（单次调用，不常驻）';
+ // A name that is not a session in the list but is an advisor-<profile> record of one read-only ask_advisor call.
+ function advisorOnly(name) { return String(name || '').indexOf('advisor-') === 0 && !peerByName(name); }
+ function readmeLink(text) { return h('a', { class: 'ext-link', href: README_URL, target: '_blank', rel: 'noopener', text: text }); }
  function resolvedTheme() {
   if (state.theme === 'dark' || state.theme === 'light') return state.theme;
   return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
@@ -729,7 +737,7 @@ function attentionCount() { return state.pauses.size + state.messages.filter(isS
   var sel = state.drawer && state.drawer.kind === 'peer' ? state.drawer.name : null;
   els.sideCount.textContent = on.length ? String(on.length) : '';
   var nodes = [];
-  if (!state.peers.length) nodes.push(h('div', { class: 'empty-note', text: '还没有会话' }));
+  if (!state.peers.length) { if (noSessionsYet()) nodes.push(h('div', { class: 'empty-note' }, [h('b', { text: '还没有会话' }), '打开一个已装好集成的会话，它就会出现在这里。', h('div', {}, [readmeLink('查看安装说明')])])); }
   else if (!rows.length) {
    if (state.query || state.rt !== 'all') nodes.push(h('div', { class: 'empty-note' }, [h('b', { text: '没有符合条件的会话' }), '换个运行时或清空搜索试试']));
    else nodes.push(h('div', { class: 'empty-note' }, [h('b', { text: '现在没有在线的会话' }), '已关闭会话的消息仍在消息列表里']));
@@ -785,11 +793,17 @@ function attentionCount() { return state.pauses.size + state.messages.filter(isS
   if (r) els.replyText.textContent = '回复 ' + displayName(r.target || r.from);
  }
  function emptyBlock() {
-  var msg = '还没有消息', sub = '在下方输入框直接发给会话，或发送给所有会话';
+  var msg = '还没有消息', sub = '在下方输入框直接发给会话，或发送给所有会话', more = null;
   if (state.filter) { msg = '没有符合当前筛选条件的消息'; sub = '点击上方筛选条件的 × 恢复全部消息'; }
   else if (state.mq) { msg = '没有匹配搜索的消息'; sub = '换个关键词试试'; }
   else if (state.scope === 'unacked') { msg = '所有消息都已收到'; sub = ''; }
-  return h('div', { class: 'empty-block' }, [h('p', { text: msg }), sub ? h('small', { text: sub }) : null]);
+  else if (!snapshotSeen) { msg = '正在连接 Bridge…'; sub = ''; }
+  else if (noSessionsYet()) {
+   msg = '还没有会话连上来。';
+   sub = '装好任一集成（Claude Code、Codex、Antigravity、DeepSeek）后打开一个会话，它会自动出现在这里。';
+   more = h('small', {}, [readmeLink('查看安装说明')]);
+  }
+  return h('div', { class: 'empty-block' }, [h('p', { text: msg }), sub ? h('small', { text: sub }) : null, more]);
  }
  function pauseBanner(p) {
   return h('div', { class: 'pause-banner', role: 'status' }, [
@@ -831,6 +845,7 @@ function attentionCount() { return state.pauses.size + state.messages.filter(isS
   var head = h('div', { class: 'card-head' }, [
    h('span', { class: 'from-dot', style: rtStyle(fromRt) }),
    h('span', { class: 'route' }, [h('span', { text: m.from }), h('span', { class: 'arr', text: '→' }), h('span', { class: 'to', text: displayName(m.to) })]),
+   [m.from, m.to].some(advisorOnly) ? h('span', { class: 'flag adv', text: ADVISOR_NOTE }) : null,
    m.priority === 'urgent' ? h('span', { class: 'flag', text: '紧急' }) : null,
    paused ? h('span', { class: 'flag', text: '已暂停' }) : null,
    h('time', { class: 'time', datetime: m.created_at, title: stampTitle(m.created_at), text: msgTime(m.created_at) })
@@ -949,7 +964,7 @@ function attentionCount() { return state.pauses.size + state.messages.filter(isS
   var p = peerByName(name), node = state.model && state.model.byName.get(name);
   var recent = state.messages.filter(function (m) { return involves(m, name); }).slice(-8).reverse();
   var sec = h('div', { class: 'dr-sec' }, [h('h4', { text: '最近消息' }), msgList(recent, '最近没有与它相关的消息')]);
-  if (!p) return [h('div', { class: 'dr-empty', text: '这个会话已不在列表中' }), sec];
+  if (!p) return [h('div', { class: 'dr-empty', text: advisorOnly(name) ? ADVISOR_NOTE : '这个会话已不在列表中' }), sec];
   var seen = seenBasis(p), L = launchFor(name);
   var rows = [
    ['状态', STATUS_WORD[p.status] || p.status],
@@ -991,7 +1006,7 @@ function attentionCount() { return state.pauses.size + state.messages.filter(isS
   setHidden(els.drawer, !d);
   if (!d) { state.drawerKey = ''; return; }
   var kind, title, body;
-  if (d.kind === 'peer') { kind = '会话'; title = d.name; body = peerDrawer(d.name); }
+  if (d.kind === 'peer') { kind = advisorOnly(d.name) ? '只读顾问' : '会话'; title = d.name; body = peerDrawer(d.name); }
   else if (d.kind === 'edge') { kind = '连线'; title = d.from + ' → ' + d.to; body = edgeDrawer(d); }
   else {
    var m = state.byId.get(d.id);
@@ -1017,7 +1032,8 @@ function attentionCount() { return state.pauses.size + state.messages.filter(isS
   if (target) els.to.value = target;
   state.reply = { id: m.id, from: m.from, target: target };
   renderComposerReply();
-  setSendStatus(target ? '' : '该对象不在会话列表里，请手动选择收件人', !target);
+  var notInList = [m.from, m.to].some(advisorOnly) ? ADVISOR_NOTE + '，请手动选择收件人' : '该对象不在会话列表里，请手动选择收件人';
+  setSendStatus(target ? '' : notInList, !target);
   els.body.focus();
  }
  function targetPeerInComposer(name) {
@@ -1045,7 +1061,7 @@ function attentionCount() { return state.pauses.size + state.messages.filter(isS
    var res = await fetch('/api/pauses/resume', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ a: a, b: b }) });
    var data = await readJson(res);
    if (!res.ok) err = errorText(res, data); else applyPause({ a: a, b: b }, false);
-  } catch (e) { err = '无法连接 Bridge'; }
+  } catch (e) { err = networkErrorText(); }
   if (err) flashNotice('恢复失败：' + err);
   scheduleRender();
  }
@@ -1280,7 +1296,7 @@ function attentionCount() { return state.pauses.size + state.messages.filter(isS
  function tooltipFor(node) {
   var rw = '发出 ' + node.sent + ' · 收到 ' + node.recv, p = node.peer;
   if (node.kind === 'human') return '操作者\n' + rw;
-  if (node.kind === 'unreg') return node.name + '\n尚未上线：消息已保存，等它上线后送达\n' + rw;
+  if (node.kind === 'unreg') return node.name + '\n' + (advisorOnly(node.name) ? ADVISOR_NOTE : '尚未上线：消息已保存，等它上线后送达') + '\n' + rw;
   return [p.peer, STATUS_WORD[p.status] || p.status, rw, '未收到 ' + p.unread_count].join('\n');
  }
  function edgeLabelLines(e, compact) {
@@ -1656,7 +1672,17 @@ function init() {
  }
  function appendAll(node, children) { children.forEach(function (c) { if (c) node.appendChild(c); }); return node; }
  function readJson(res) { return res.json().catch(function () { return null; }); }
- function errorText(res, data) { return data && data.error ? data.error + '：' + (data.detail || '') : '请求失败（HTTP ' + res.status + '）'; }
+ // Bridge errors arrive as {"error": "<code>", "detail": "<message>"} (api.py bridge_error).
+ var SEND_ERRORS = { peer_not_found: '找不到这个会话，它可能已关闭', ambiguous_handle: '有多个会话对应这个地址，请从列表里选一个', body_too_large: '内容太长了' };
+ function errorText(res, data) {
+  var code = data && typeof data.error === 'string' ? data.error : '';
+  if (code && Object.prototype.hasOwnProperty.call(SEND_ERRORS, code)) return SEND_ERRORS[code];
+  var detail = data && data.detail ? String(data.detail) : '';
+  if (detail) return detail;
+  if (code) return code;
+  return '请求失败（HTTP ' + res.status + '）';
+ }
+ function networkErrorText() { return '连不上 Bridge，确认它还在运行'; }
  function setHidden(node, flag) { if (flag) node.setAttribute('hidden', ''); else node.removeAttribute('hidden'); }
  function clamp(v, lo, hi) { return Math.min(hi, Math.max(lo, v)); }
  function round1(v) { return Math.round(v * 10) / 10; }
@@ -1991,8 +2017,12 @@ function init() {
   return '';
  }
  function prunePulse(now) { state.pulse.forEach(function (until, key) { if (until <= now) state.pulse.delete(key); }); }
+ // False until the first snapshot arrives: the first-run empty states must not flash on page load.
+ var snapshotSeen = false;
+ // Nothing has ever been connected: no sessions, no messages, and the snapshot is in hand.
+ function noSessionsYet() { return snapshotSeen && state.conn === 'connected' && !state.peers.length && !state.messages.length; }
  function applySnapshot(snap) {
-  peerEpoch += 1;
+  snapshotSeen = true; peerEpoch += 1;
   state.peers = snap.peers || []; state.sessions = snap.claude_sessions || [];
   state.pauses = pauseMap(snap.pauses);
   state.byId = new Map(); state.messages = [];
@@ -2085,13 +2115,13 @@ function init() {
   try {
    var res = await fetch('/api/messages', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
    var data = await readJson(res);
-   if (!res.ok) { setSendStatus(errorText(res, data), true); return; }
+   if (!res.ok) { setSendStatus('发送失败：' + errorText(res, data), true); return; }
    if (applyCreated(data)) { state.follow = true; state.newSinceFollow = 0; }
    els.body.value = '';
    state.reply = null; renderComposerReply();
    setSendStatus('已发送给 ' + (payload.to === '*' ? '全体（广播）' : payload.to), false);
    scheduleRender(); schedulePeers();
-  } catch (err) { setSendStatus('发送失败：无法连接 Bridge', true); }
+  } catch (err) { setSendStatus('发送失败：' + networkErrorText(), true); }
   finally { els.sendBtn.disabled = false; }
  }
  init();

@@ -1,0 +1,8 @@
+{
+  "bridge_url": "http://127.0.0.1:7788",
+  "peers": {
+    "claude": "my-claude",
+    "codex": "my-codex",
+    "antigravity": "my-agy"
+  }
+}

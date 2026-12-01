@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import os
 import subprocess
+import urllib.parse
+from collections.abc import Mapping
 
 TOKEN_ENV = "AGENT_BRIDGE_CODEX_TOKEN"
 PUSH_TIMEOUT = 30.0  # seconds for one `codex queue` call
@@ -56,3 +58,51 @@ def run_queue(push: dict, handle: str, text: str) -> tuple[bool, str]:
     if proc.returncode == 0 and "Queued message" in proc.stdout:
         return True, ""
     return False, (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[-500:]
+
+
+STATE_ENV = "AGENT_BRIDGE_CODEX_STATE_DIR"  # the same variable session_cli.codex_state_dir reads
+PUSH_HOSTS = ("127.0.0.1", "localhost", "::1")
+
+
+def state_dir(env: Mapping[str, str] = os.environ) -> str:
+    return env.get(STATE_ENV) or os.path.join(os.path.expanduser("~"), ".agent-bridge", "codex")
+
+
+def _is_unc(path: str) -> bool:
+    """A UNC path: two backslashes or two slashes at the start, on any platform."""
+    return path.startswith(("\\\\", "//"))
+
+
+def refusal(push: object, env: Mapping[str, str] = os.environ) -> str | None:
+    """Why a meta.push target is unusable, or None when it may be used. A bad target would make the Bridge run a
+    chosen program and read a chosen file as the token, so every field is checked: `codex` is an absolute path to
+    codex or codex.exe; `token_file` resolves (symlinks and `..` included) inside the Codex state dir; `remote` is
+    ws://127.0.0.1:<port>, ws://localhost:<port> or ws://[::1]:<port>, with a port and no credentials."""
+    if not isinstance(push, dict):
+        return "meta.push is not an object"
+    codex, token_file, remote = push.get("codex"), push.get("token_file"), push.get("remote")
+    if not all(isinstance(v, str) and v for v in (codex, token_file, remote)):
+        return "codex, token_file and remote must be non-empty strings"
+    if _is_unc(codex):  # a network share is never the local program or a local state file
+        return "codex must not be a UNC path"
+    if _is_unc(token_file):
+        return "token_file must not be a UNC path"
+    if not os.path.isabs(codex) or os.path.basename(codex).lower() not in ("codex", "codex.exe"):
+        return "codex must be an absolute path to codex or codex.exe"
+    root = os.path.normcase(os.path.realpath(state_dir(env)))
+    target = os.path.normcase(os.path.realpath(token_file))
+    try:
+        inside = target != root and os.path.commonpath([root, target]) == root
+    except ValueError:  # another drive on Windows
+        inside = False
+    if not inside:
+        return "token_file is not inside the Codex state dir"
+    parts = urllib.parse.urlsplit(remote)
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    if (parts.scheme != "ws" or parts.hostname not in PUSH_HOSTS or port is None
+            or parts.username is not None or parts.password is not None):
+        return "remote must be ws://127.0.0.1:<port> or ws://localhost:<port>"
+    return None

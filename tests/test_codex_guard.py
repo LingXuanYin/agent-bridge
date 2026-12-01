@@ -81,7 +81,9 @@ def test_the_guard_exits_with_the_childs_exit_code_when_the_child_finishes_first
 
 def test_kill_tree_takes_a_process_and_its_children(tmp_path):
     child_pid_file, grand_pid_file = tmp_path / "child.pid", tmp_path / "grand.pid"
-    proc = subprocess.Popen([PYTHON, str(child_script(tmp_path)), str(child_pid_file), str(grand_pid_file)])
+    # POSIX: kill_tree signals the process group, so the process must lead its own session (as the guard does).
+    proc = subprocess.Popen([PYTHON, str(child_script(tmp_path)), str(child_pid_file), str(grand_pid_file)],
+                            start_new_session=os.name != "nt")
     try:
         child, grand = int(wait_for_file(child_pid_file)), int(wait_for_file(grand_pid_file))
         codex_guard.kill_tree(proc.pid)

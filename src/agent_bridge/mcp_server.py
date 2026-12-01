@@ -1,4 +1,4 @@
-"""Thin MCP facade over the Bridge service (spec §5.2), mounted at /mcp by api.py.
+"""Thin MCP facade over the Bridge service, mounted at /mcp by api.py.
 
 Peers use these tools over MCP: list_peers, send_message, list_sessions, launch_session and ask_advisor.
 Everything else stays on the REST surface (`/api/*`).
@@ -7,6 +7,7 @@ Everything else stays on the REST surface (`/api/*`).
 import contextlib
 import hashlib
 import shlex
+import sys
 from collections.abc import Iterator
 
 from mcp.server.mcpserver import Context, MCPServer
@@ -18,6 +19,12 @@ from .service import Bridge, BridgeError, _invalid, _peer_name, _text
 COMMAND_RUNTIMES = ("claude", "codex")  # the caller runs agent-bridge-session in its own shell
 APP_RUNTIMES = ("antigravity", "agy")  # the Bridge opens an Antigravity App conversation itself
 HOST_RUNTIMES = ("dsh",)  # the Bridge asks a running DeepSeek Harness (with the agent-bridge-dsh plugin) to open it
+
+
+def _windows() -> bool:
+    """claude and codex launches are returned as agent-bridge-session commands, which open Windows Terminal windows
+    only. A separate function so tests can pin the platform."""
+    return sys.platform == "win32"
 
 
 @contextlib.contextmanager
@@ -45,7 +52,9 @@ def build_mcp(bridge: Bridge) -> MCPServer:
 
     @mcp.tool()
     async def send_message(to: str, body: str, from_peer: str, reply_to: str | None = None) -> dict:
-        """Send a message to one peer, or "*" for everyone else. reply_to is the id of the message you answer.
+        """Send a message to one peer, or "*" for everyone else. `to` accepts a peer name or a session id (the
+        peer's handle). A name nobody holds is refused (peer_not_found): list_peers shows the valid names.
+        reply_to is the id of the message you answer.
         Returns a compact receipt: ids, routing, recipient count, and the body's MD5 and UTF-8 size
         (the body itself is not echoed back)."""
         with _tool_errors():
@@ -72,6 +81,7 @@ def build_mcp(bridge: Bridge) -> MCPServer:
         """Open a new independent session under the peer name `name`, and return what happened.
         runtime claude or codex: this returns a command for the caller to run in its own shell
         (agent-bridge-session start ...); it runs nothing and records nothing, because the script records the launch.
+        Windows only: on other systems it fails with unsupported_platform.
         The task is not put in the command: send it with send_message once the session has registered ("then").
         runtime antigravity (alias agy): the Bridge opens an Antigravity App conversation itself, which works only when
         the Bridge runs as the App sidecar; this returns {"status": "launched", ...} with the Launch.
@@ -93,6 +103,11 @@ def build_mcp(bridge: Bridge) -> MCPServer:
             if runtime not in COMMAND_RUNTIMES:
                 raise _invalid(f"runtime must be one of: "
                                f"{', '.join(COMMAND_RUNTIMES + APP_RUNTIMES + HOST_RUNTIMES)}")
+            if not _windows():
+                raise BridgeError("unsupported_platform", 501,
+                                  f"runtime {runtime} is opened by agent-bridge-session in Windows Terminal, and this "
+                                  f"Bridge runs on {sys.platform}; run the session by hand in a terminal here, or use "
+                                  "runtime antigravity or dsh, which the Bridge opens itself")
             online = {p["peer"] for p in bridge.list_peers()["peers"] if p["status"] != "offline"}
             if peer in online:
                 raise BridgeError("peer_online", 409,

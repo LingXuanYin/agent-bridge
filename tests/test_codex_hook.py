@@ -71,6 +71,10 @@ def injected(data: dict, event: str) -> str:
 
 
 def send(client, to, body="hello", summary=None) -> str:
+    """A message to `to`. The Bridge refuses a name nobody holds, so an unknown name first gets an idle peer
+    (a different handle: the hook's own session is not this one)."""
+    if not any(p["peer"] == to for p in client.get("/api/peers").json()["peers"]):
+        register_peer(client, "thread-earlier", "idle", peer=to)
     fields = {"from": "human", "to": to, "body": body}
     if summary is not None:
         fields["summary"] = summary
@@ -284,30 +288,38 @@ def test_installer_quotes_a_path_with_a_space_for_cmd(tmp_path):
     assert "C:/Program Files/Python/python.exe" in line and line.startswith('"')
 
 
-LAUNCHER_ENV = {
-    "AGENT_BRIDGE_CODEX_REMOTE": "ws://127.0.0.1:17799",
-    "AGENT_BRIDGE_CODEX_TOKEN_FILE": "K:/state/token-elevated.txt",
-    "AGENT_BRIDGE_CODEX_BIN": "C:/tools/codex.exe",
-}
+@pytest.fixture
+def launcher_env(tmp_path, monkeypatch):
+    """The launcher's push variables. The token file sits in the Codex state dir the Bridge checks against
+    (the live server runs in this process, so the monkeypatched variable is the one it reads)."""
+    state = tmp_path / "codex-state"
+    state.mkdir()
+    monkeypatch.setenv("AGENT_BRIDGE_CODEX_STATE_DIR", str(state))
+    return {
+        "AGENT_BRIDGE_CODEX_REMOTE": "ws://127.0.0.1:17799",
+        "AGENT_BRIDGE_CODEX_TOKEN_FILE": str(state / "token-elevated.txt"),
+        "AGENT_BRIDGE_CODEX_BIN": str(tmp_path / "tools" / "codex.exe"),
+    }
 
 
-def test_launcher_variables_reach_the_register_meta_and_never_the_token(live, workspace):
+def test_launcher_variables_reach_the_register_meta_and_never_the_token(live, workspace, launcher_env, tmp_path):
     token = "s3cret-token-value"
     with live.client() as client:
         proc = run_hook("SessionStart", workspace, live.base_url,
-                        env_extra=LAUNCHER_ENV | {"AGENT_BRIDGE_CODEX_TOKEN": token})
+                        env_extra=launcher_env | {"AGENT_BRIDGE_CODEX_TOKEN": token})
         hook_json(proc)
         row = peer_row(client)
         assert row["meta"] == {"push": {"remote": "ws://127.0.0.1:17799",
-                                        "token_file": "K:/state/token-elevated.txt",
-                                        "codex": "C:/tools/codex.exe"}}
+                                        "token_file": launcher_env["AGENT_BRIDGE_CODEX_TOKEN_FILE"],
+                                        "codex": str(tmp_path / "tools" / "codex.exe")}}
         assert token not in client.get("/api/peers").text and token not in proc.stdout.decode("utf-8")
 
 
-def test_a_plain_session_clears_a_push_target_an_earlier_launcher_session_left(live, workspace):
+def test_a_plain_session_clears_a_push_target_an_earlier_launcher_session_left(live, workspace, launcher_env,
+                                                                              tmp_path):
     with live.client() as client:
-        hook_json(run_hook("SessionStart", workspace, live.base_url, env_extra=LAUNCHER_ENV))
-        assert peer_row(client)["meta"]["push"]["codex"] == "C:/tools/codex.exe"
+        hook_json(run_hook("SessionStart", workspace, live.base_url, env_extra=launcher_env))
+        assert peer_row(client)["meta"]["push"]["codex"] == str(tmp_path / "tools" / "codex.exe")
         hook_json(run_hook("UserPromptSubmit", workspace, live.base_url))  # no launcher variables
         assert peer_row(client)["meta"] == {}
 
@@ -325,3 +337,78 @@ def test_several_messages_keep_the_generic_reply_line(live, workspace):
         text = injected(hook_json(run_hook("UserPromptSubmit", workspace, live.base_url)), "UserPromptSubmit")
     assert first in text and second in text
     assert "to=<from>" in text and "reply_to=<id>" in text
+
+
+# ---------------------------------------------------------------- derived names (W1 item 4)
+
+SESSION_B = "thread-second"
+
+
+def folder_peer(tmp_path) -> Path:
+    """A folder with no peer config: the peer name is the default codex-<folder>."""
+    ws = tmp_path / "shared"
+    ws.mkdir()
+    return ws
+
+
+def peers_with_handle(client, handle) -> list[str]:
+    return [p["peer"] for p in client.get("/api/peers").json()["peers"] if p["handle"] == handle]
+
+
+def test_two_sessions_in_one_folder_get_two_names_and_each_gets_its_own_messages(live, tmp_path):
+    ws = folder_peer(tmp_path)
+    with live.client() as client:
+        hook_json(run_hook("SessionStart", ws, live.base_url, session=SESSION))
+        hook_json(run_hook("Stop", ws, live.base_url, session=SESSION))  # idle: a busy holder is left alone
+        hook_json(run_hook("SessionStart", ws, live.base_url, session=SESSION_B))
+        (first,) = peers_with_handle(client, SESSION)
+        (second,) = peers_with_handle(client, SESSION_B)
+        assert first == "codex-shared"
+        assert second.startswith("codex-shared-") and len(second) == len("codex-shared-") + 4
+        msg_id = send(client, second, "for the second session")
+        text = injected(hook_json(run_hook("UserPromptSubmit", ws, live.base_url, session=SESSION_B)),
+                        "UserPromptSubmit")
+        assert msg_id in text and f"from_peer='{second}'" in text
+        assert delivery_state(client, msg_id, second) == "acked"
+
+
+def test_the_same_session_keeps_its_derived_name_across_turns(live, tmp_path):
+    ws = folder_peer(tmp_path)
+    with live.client() as client:
+        hook_json(run_hook("SessionStart", ws, live.base_url, session=SESSION))
+        hook_json(run_hook("Stop", ws, live.base_url, session=SESSION))  # idle: a busy holder is left alone
+        hook_json(run_hook("SessionStart", ws, live.base_url, session=SESSION_B))
+        second = peers_with_handle(client, SESSION_B)[0]
+        for event in ("UserPromptSubmit", "Stop", "UserPromptSubmit"):
+            hook_json(run_hook(event, ws, live.base_url, session=SESSION_B))
+        assert peers_with_handle(client, SESSION_B) == [second]
+        assert peers_with_handle(client, SESSION) == ["codex-shared"]
+
+
+def test_an_explicit_name_still_rebinds_to_the_newer_session(live, tmp_path):
+    """An explicit name is not suffixed: a newer session takes it once the earlier one has stopped (idle). While
+    the earlier session is busy the hook leaves the name alone, as before."""
+    ws = folder_peer(tmp_path)
+    env = {"AGENT_BRIDGE_PEER": "codex-fixed"}
+    with live.client() as client:
+        hook_json(run_hook("SessionStart", ws, live.base_url, session=SESSION, env_extra=env))
+        assert hook_json(run_hook("SessionStart", ws, live.base_url, session=SESSION_B, env_extra=env)) == {}
+        hook_json(run_hook("Stop", ws, live.base_url, session=SESSION, env_extra=env))
+        hook_json(run_hook("SessionStart", ws, live.base_url, session=SESSION_B, env_extra=env))
+        assert peer_row(client, "codex-fixed")["handle"] == SESSION_B
+        assert peers_with_handle(client, SESSION) == []
+
+
+def test_a_subagent_cannot_take_over_a_busy_default_name(live, tmp_path):
+    """A parent mid-turn holds the folder's default name (busy). A subagent thread in the same folder, with no
+    explicit peer, is left alone: its hook answers {} and registers nothing. Once the parent stops, it gets a suffix."""
+    ws = folder_peer(tmp_path)
+    with live.client() as client:
+        hook_json(run_hook("SessionStart", ws, live.base_url, session=SESSION))  # the parent: busy
+        assert hook_json(run_hook("SessionStart", ws, live.base_url, session=SESSION_B)) == {}
+        assert peers_with_handle(client, SESSION_B) == []
+        assert peer_row(client, "codex-shared")["handle"] == SESSION
+        hook_json(run_hook("Stop", ws, live.base_url, session=SESSION))  # the parent is idle now
+        hook_json(run_hook("SessionStart", ws, live.base_url, session=SESSION_B))
+        (suffixed,) = peers_with_handle(client, SESSION_B)
+        assert suffixed.startswith("codex-shared-")

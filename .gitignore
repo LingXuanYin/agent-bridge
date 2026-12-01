@@ -20,3 +20,8 @@ data/
 .scratch/
 .claude-plugin/types/
 integrations/claude-mod/.claude-plugin/types/
+
+# Build output and dependencies
+build/
+dist/
+node_modules/

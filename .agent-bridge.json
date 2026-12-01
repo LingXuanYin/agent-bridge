@@ -1,7 +1,0 @@
-{
-  "bridge_url": "http://127.0.0.1:7788",
-  "peers": {
-    "antigravity": "agy-lead",
-    "claude": "claude-assistant"
-  }
-}

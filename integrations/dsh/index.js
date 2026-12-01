@@ -144,6 +144,7 @@ export function apply(ctx, config) {
   const lifetime = new AbortController()
   const links = new Map() // session id -> live peer link (one wait loop each)
   const launched = new Map() // session id -> peer name the Bridge asked for
+  const derivedNames = new Map() // session id -> final name the Bridge gave a default (folder-free) peer name
   const identified = new WeakSet() // agents that already carry the identity section
   const superseded = new Set() // session ids whose peer name another session took over: never relinked
   const hostId = `dsh-host-${randomBytes(4).toString('hex')}`
@@ -159,21 +160,33 @@ export function apply(ctx, config) {
     logger.warn(`MCP server not registered: ${errorText(error)}`)
   }
 
-  const peerOf = (agent) => launched.get(agent.id) ?? defaultPeerName(agent.id, options.peerPrefix)
+  const peerOf = (agent) => launched.get(agent.id) ?? derivedNames.get(agent.id) ?? defaultPeerName(agent.id, options.peerPrefix)
   const isSubagent = (agent) => {
     const header = agent.session?.header
     return header?.origin === 'subagent' // parentSession alone is fork lineage: a fork is a top-level session
   }
   const isLive = (agent) => ctx.agents.get(agent.id) === agent
 
-  function addIdentity(agent, peer) {
-    if (identified.has(agent)) return
-    identified.add(agent)
+  function setIdentity(agent, peer) {
     try {
       agent.ctx.systemPrompt.section({ name: IDENTITY_SECTION, order: 900, interpolate: false, text: identityText(peer) })
     } catch (error) {
       logger.warn(`identity section not added for ${agent.id}: ${errorText(error)}`)
     }
+  }
+
+  function addIdentity(agent, peer) {
+    if (identified.has(agent)) return
+    identified.add(agent)
+    setIdentity(agent, peer)
+  }
+
+  /** The Bridge gave a derived name another name (a suffix): the link, the identity text and later calls use it. */
+  function adoptName(link, name) {
+    if (typeof name !== 'string' || name === '' || name === link.peer) return
+    link.peer = name
+    if (!launched.has(link.agent.id)) derivedNames.set(link.agent.id, name)
+    setIdentity(link.agent, name)
   }
 
   /** A top-level agent appeared (or existed at startup): give it its identity, and link it once it runs. */
@@ -202,8 +215,8 @@ export function apply(ctx, config) {
       pushStatus(status) {
         if (!link.registered) return
         link.statusChain = link.statusChain
-          .then(() => request('POST', `/api/peers/${enc(peer)}/status`, { body: { status: bridgeStatus(status) }, signal: controller.signal }))
-          .catch((error) => { if (!controller.signal.aborted) logger.warn(`status update for ${peer} failed: ${errorText(error)}`) })
+          .then(() => request('POST', `/api/peers/${enc(link.peer)}/status`, { body: { status: bridgeStatus(status) }, signal: controller.signal }))
+          .catch((error) => { if (!controller.signal.aborted) logger.warn(`status update for ${link.peer} failed: ${errorText(error)}`) })
       },
       stop() {
         controller.abort()
@@ -232,7 +245,10 @@ export function apply(ctx, config) {
       meta: { surface: 'web' },
       workspace: header?.cwd ?? '',
     }
-    await request('POST', '/api/peers/register', { body, signal: link.signal })
+    // A name the user did not ask for (not one the Bridge launched): the Bridge may give it a suffix.
+    if (!launched.has(link.agent.id)) body.derived = true
+    const view = await request('POST', '/api/peers/register', { body, signal: link.signal })
+    adoptName(link, view?.peer)
     link.registered = true
     // A status flip while the register call was in flight was dropped by pushStatus: send the current one.
     if (bridgeStatus(link.agent.status) !== body.status) link.pushStatus(link.agent.status)

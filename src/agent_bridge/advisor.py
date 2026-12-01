@@ -62,7 +62,7 @@ def load_config(path: str) -> dict[str, Any]:
         with open(path, encoding="utf-8") as fh:
             data = json.load(fh)
     except FileNotFoundError:
-        raise _not_configured(path, "advisors config not found; create it from docs/advisors.example.json") from None
+        raise _not_configured(path, "advisors config not found; create it from https://github.com/LingXuanYin/agent-bridge/blob/main/docs/advisors.example.json") from None
     except (OSError, ValueError) as exc:
         raise _not_configured(path, f"advisors config is not readable JSON ({exc})") from None
     if not isinstance(data, dict) or not isinstance(data.get("profiles"), dict):
@@ -329,7 +329,7 @@ async def _run_advisor(chosen: Profile, base: list[str], folder: str, env: dict[
 
 async def ask(bridge: Bridge, question: Any, from_peer: Any, cwd: Any, profile: Any = None,
               context: Any = None, *, abandoned: Callable[[], Awaitable[bool]] | None = None) -> dict[str, Any]:
-    """Run one advisor and return {"answer", "profile", "runtime", "model", "seconds"} (spec: ask_advisor).
+    """Run one advisor and return {"answer", "profile", "runtime", "model", "seconds"}.
     `abandoned` (async, returns True once the caller has disconnected) stops the advisor early; the MCP tool
     passes the HTTP request's is_disconnected. Without it only timeout_sec ends a call."""
     started = time.monotonic()

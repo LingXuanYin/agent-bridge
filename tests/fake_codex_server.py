@@ -11,7 +11,7 @@ if sys.argv[4:] == ["exit"]:
     sys.exit(1)
 with open(pid_file, "w", encoding="utf-8") as fh:
     fh.write(str(os.getpid()))
-seen = {k: v for k, v in os.environ.items() if k.startswith(("AGENT_BRIDGE", "CODEX_", "CLAUDE"))}
+seen = {k: v for k, v in os.environ.items() if k.startswith(("AGENT_BRIDGE", "CODEX_", "CLAUDE", "PYTHONPATH"))}
 with open(env_file, "w", encoding="utf-8") as fh:
     json.dump(seen, fh)
 
