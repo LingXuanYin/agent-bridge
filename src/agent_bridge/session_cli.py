@@ -2,6 +2,8 @@
 
 Claude Code and Codex sessions are started in a Windows Terminal window by this script; Antigravity App and
 DeepSeek Harness sessions are opened by the Bridge itself (`start` only asks it and prints the answer).
+`codex` runs Codex in the current terminal attached to a launcher-owned app-server, so the Bridge can push
+messages into it while it is idle (see integrations/codex/README.md).
 
 Run by an agent (or a person) in its own shell. `start` refuses a name that is online, sends the task
 as a Bridge message from the opener (it waits as pending until the new session registers), records the
@@ -16,10 +18,14 @@ Exit codes: 0 registered, 2 bad input / Bridge unreachable / launch failed, 3 na
 from __future__ import annotations
 
 import argparse
+import contextlib
 import http.client
 import json
 import os
+import secrets
 import shlex
+import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -28,9 +34,18 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from agent_bridge.codex_guard import kill_tree, pid_alive
+
 DEFAULT_URL = "http://127.0.0.1:7788"
 URL_ENV = "AGENT_BRIDGE_URL"
 CODEX_BIN_ENV = "AGENT_BRIDGE_CODEX_BIN"
+# Codex launcher (`codex` subcommand): the app-server it starts and the variables it hands to Codex and its hooks.
+# codex_push.py reads the same names on the Bridge side (TOKEN_ENV there, the same string).
+CODEX_STATE_ENV = "AGENT_BRIDGE_CODEX_STATE_DIR"  # overrides ~/.agent-bridge/codex (tests, a second Bridge)
+CODEX_REMOTE_ENV = "AGENT_BRIDGE_CODEX_REMOTE"
+CODEX_TOKEN_FILE_ENV = "AGENT_BRIDGE_CODEX_TOKEN_FILE"
+CODEX_TOKEN_ENV = "AGENT_BRIDGE_CODEX_TOKEN"
+CODEX_READY_SEC = 15
 PEER_ENV = "AGENT_BRIDGE_PEER"
 RUNTIMES = ("claude", "codex", "antigravity", "dsh")
 RUNTIME_ALIASES = {"agy": "antigravity"}
@@ -206,7 +221,9 @@ def build_session_command(runtime: str, name: str, cwd: str, *, opener: str, mod
         if permission_mode is not None:
             command += ["--permission-mode", permission_mode]
         return command
-    command = [codex_bin, "-C", cwd]
+    # The launcher runs Codex attached to its app-server; the window runs the same launcher as this script.
+    command = [sys.executable, "-m", "agent_bridge.session_cli", "codex", "--codex", codex_bin, "--name", name,
+               "--", "-C", cwd]
     if model is not None:
         command += ["-m", model]
     if effort is not None:
@@ -392,6 +409,161 @@ def list_launches(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+# ------------------------------------------------------------------ codex launcher
+# Each run starts its own app-server for the TUI it runs: a free port, a fresh token, and the peer name when it is
+# known. A codex_guard process starts the server and kills it if this launcher dies first (window closed). When the
+# TUI exits, the server is stopped and the peer is set offline. A server serves one terminal only, so its commands
+# keep that terminal's elevation level.
+
+DETACHED_PROCESS = 0x00000008
+CREATE_NEW_PROCESS_GROUP = 0x00000200
+
+
+def codex_state_dir(env: Mapping[str, str] = os.environ) -> str:
+    return env.get(CODEX_STATE_ENV) or os.path.join(os.path.expanduser("~"), ".agent-bridge", "codex")
+
+
+def resolve_codex(path: str | None) -> str:
+    """The Codex executable to run. An npm `.cmd` shim is swapped for the native codex.exe in its package, because a
+    batch file would pass the message text through cmd.exe. Refused when no native exe is found next to it."""
+    found = shutil.which(path) if path else shutil.which("codex")
+    if found is None:
+        raise CliError(EXIT_USAGE, f"Codex was not found ({path or 'codex on PATH'}); pass --codex PATH")
+    if found.lower().endswith((".cmd", ".bat")):
+        package = Path(os.path.dirname(os.path.abspath(found)), "node_modules", "@openai", "codex")
+        exes = sorted(package.rglob("codex.exe")) if package.is_dir() else []
+        if not exes:
+            raise CliError(EXIT_USAGE, f"{found} is a batch shim and no native codex.exe was found under its npm "
+                                       "package; pass --codex with the codex.exe path")
+        found = str(exes[0])
+    return found
+
+
+def free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+def readyz_ok(ws_url: str, timeout: float = 2.0) -> bool:
+    """GET /readyz on the server's HTTP side (same host and port as its ws:// URL)."""
+    parts = urllib.parse.urlsplit("http://" + ws_url.split("://", 1)[-1])
+    try:
+        conn = http.client.HTTPConnection(parts.hostname, parts.port, timeout=timeout)
+        conn.request("GET", "/readyz")
+        status = conn.getresponse().status
+        conn.close()
+    except (OSError, http.client.HTTPException, ValueError):
+        return False
+    return status == 200
+
+
+def server_argv(codex: str, port: int, token_file: str) -> list[str]:
+    return [codex, "app-server", "--listen", f"ws://127.0.0.1:{port}", "--ws-auth", "capability-token",
+            "--ws-token-file", token_file]
+
+
+def server_env(base: Mapping[str, str], url: str, token_file: str, codex: str,
+               peer: str | None = None) -> dict[str, str]:
+    """The server's environment. Hooks run inside the server, so the peer name goes here, and the opener's session
+    variables stay out. The caller's other variables are kept (CODEX_HOME in particular)."""
+    dropped = {name.upper() for name in DROPPED_ENV}
+    env = {key: value for key, value in base.items() if key.upper() not in dropped and key.upper() != PEER_ENV}
+    env.update({CODEX_REMOTE_ENV: url, CODEX_TOKEN_FILE_ENV: token_file, CODEX_BIN_ENV: codex})
+    if peer:
+        env[PEER_ENV] = peer
+    return env
+
+
+def write_token(path: str) -> str:
+    """A new random token, written where only the current user can read it (POSIX 0600; on Windows the file
+    inherits the user-profile ACL)."""
+    token = secrets.token_hex(32)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(token)
+    return token
+
+
+def guard_argv(parent: int, server: list[str]) -> list[str]:
+    return [sys.executable, "-m", "agent_bridge.codex_guard", "--parent", str(parent), "--", *server]
+
+
+def spawn_guard(argv: list[str], env: Mapping[str, str], log_path: str) -> int:
+    """Start codex_guard detached from this terminal and return its pid. Its output, and the server's, go to the log.
+    Tests replace this."""
+    guard_env = dict(env)
+    package_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # the folder holding agent_bridge
+    guard_env["PYTHONPATH"] = os.pathsep.join(p for p in (package_root, guard_env.get("PYTHONPATH", "")) if p)
+    try:
+        with open(log_path, "ab") as log:
+            if os.name == "nt":
+                flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+                proc = subprocess.Popen(argv, env=guard_env, stdin=subprocess.DEVNULL, stdout=log,
+                                        stderr=subprocess.STDOUT, creationflags=flags, close_fds=True)
+            else:
+                proc = subprocess.Popen(argv, env=guard_env, stdin=subprocess.DEVNULL, stdout=log,
+                                        stderr=subprocess.STDOUT, start_new_session=True)
+    except OSError as exc:
+        raise CliError(EXIT_USAGE, "could not start the Codex app-server guard "
+                                   f"({exc.strerror or exc.__class__.__name__})") from None
+    return proc.pid
+
+
+def run_tui(argv: list[str], env: Mapping[str, str]) -> int:
+    """Run Codex in this terminal, inheriting it, and return its exit code. Tests replace this."""
+    return subprocess.call(argv, env=dict(env))
+
+
+def wait_ready(url: str, guard: int, log_path: str) -> None:
+    deadline = time.monotonic() + CODEX_READY_SEC
+    while not readyz_ok(url):
+        if not pid_alive(guard) or time.monotonic() >= deadline:
+            raise CliError(EXIT_USAGE, f"the Codex app-server did not answer /readyz; see {log_path}")
+        time.sleep(0.2)
+
+
+def set_offline(peer: str) -> None:
+    """Best effort: tell the Bridge the peer is offline. No Bridge, or no such peer, changes nothing."""
+    try:
+        BridgeClient(resolve_url(None)).call(
+            "POST", f"/api/peers/{urllib.parse.quote(peer, safe='')}/status", {"status": "offline"}, timeout=3)
+    except CliError:
+        pass
+
+
+def codex_session(args: argparse.Namespace) -> int:
+    """Run Codex in this terminal, attached to an app-server that lives as long as this run."""
+    peer = check_peer_name(args.name) if args.name else (os.environ.get(PEER_ENV) or None)
+    codex = resolve_codex(args.codex)
+    state = codex_state_dir()
+    os.makedirs(state, exist_ok=True)
+    run_id = os.getpid()
+    port = free_port()
+    url = f"ws://127.0.0.1:{port}"
+    token_file = os.path.join(state, f"token-{run_id}.txt")
+    log_path = os.path.join(state, f"server-{run_id}.log")
+    token = write_token(token_file)
+    guard: int | None = None
+    try:
+        guard = spawn_guard(guard_argv(run_id, server_argv(codex, port, token_file)),
+                            server_env(os.environ, url, token_file, codex, peer), log_path)
+        wait_ready(url, guard, log_path)
+        extra = list(args.codex_args)
+        if extra[:1] == ["--"]:  # argparse keeps the separator in REMAINDER
+            extra = extra[1:]
+        env = {**os.environ, CODEX_REMOTE_ENV: url, CODEX_TOKEN_FILE_ENV: token_file, CODEX_BIN_ENV: codex,
+               CODEX_TOKEN_ENV: token}
+        return run_tui([codex, "--remote", url, "--remote-auth-token-env", CODEX_TOKEN_ENV, *extra], env)
+    finally:
+        if guard is not None:
+            kill_tree(guard)  # the guard's server goes with it
+        with contextlib.suppress(OSError):
+            os.remove(token_file)
+        if peer is not None:
+            set_offline(peer)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="agent-bridge-session",
                                      description="Open and list Agent Bridge sessions opened by agents or people.")
@@ -413,6 +585,14 @@ def build_parser() -> argparse.ArgumentParser:
     start_cmd.add_argument("--wait", type=float, default=90.0, help="seconds to wait for registration")
     start_cmd.add_argument("--url", help=f"Bridge URL (default: ${URL_ENV}, else {DEFAULT_URL})")
     start_cmd.set_defaults(handler=start)
+
+    codex_cmd = commands.add_parser(
+        "codex", help="run Codex here, attached to a launcher-owned app-server (idle sessions can receive pushes)")
+    codex_cmd.add_argument("--codex", help="Codex executable (default: codex on PATH)")
+    codex_cmd.add_argument("--name", help="peer name of this session (default: AGENT_BRIDGE_PEER, else the workspace)")
+    codex_cmd.add_argument("codex_args", nargs=argparse.REMAINDER, metavar="-- ARG...",
+                           help="arguments for Codex, after --")
+    codex_cmd.set_defaults(handler=codex_session)
 
     list_cmd = commands.add_parser("list", help="print the launch ledger as JSON")
     list_cmd.add_argument("--from", dest="sender", metavar="PEER", help="only sessions this peer opened")

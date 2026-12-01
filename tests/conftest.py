@@ -51,6 +51,7 @@ def make_bridge(tmp_path, clock):
             "db_path": str(tmp_path / "data" / "bridge.db"),
             "wake_dir": str(tmp_path / "data" / "wake"),
             "claude_dirs": [str(tmp_path / "no-claude-dir")],
+            "advisors_path": str(tmp_path / "advisors.json"),  # never the user's real config
         }
         values.update(overrides)
         bridge = Bridge(Settings(**values), clock=clock)

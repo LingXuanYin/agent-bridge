@@ -86,11 +86,13 @@ describe('pure helpers', () => {
 })
 
 describe('plugin', () => {
-  it('registers the Bridge MCP server once, at the configured URL', async () => {
+  it('registers the Bridge MCP server once, at the configured URL, with a 30 min tool-call timeout', async () => {
     await setup()
     assert.equal(ctx.mcpRegistered.length, 1)
     assert.equal(ctx.mcpRegistered[0].name, 'agent-bridge')
-    assert.deepEqual(ctx.mcpRegistered[0].entry, { transport: 'streamable-http', url: `${bridge.url}/mcp` })
+    assert.deepEqual(ctx.mcpRegistered[0].entry, {
+      transport: 'streamable-http', url: `${bridge.url}/mcp`, toolCallTimeoutMs: 30 * 60 * 1000,
+    })
   })
 
   it('skips subagents (origin subagent), but treats a fork (parentSession only) as a top-level session', async () => {

@@ -292,7 +292,9 @@ def test_codex_command_line_and_opening_line(live, tmp_path, fake_start, capsys)
     argv, _env = fake_start.calls[0]
     expected_opening = "[agent-bridge] 本会话由 alpha 经 Agent Bridge 开启；任务见随附的 Bridge 消息。"
     assert argv[:6] == ["wt", "-w", "new", "--title", NEW_PEER, "-d"]
-    assert argv[7:] == ["C:/tools/codex.exe", "-C", os.path.abspath(tmp_path), "-m", "gpt-test",
+    # The window runs the launcher (session_cli codex), which runs Codex attached to its app-server.
+    assert argv[7:] == [sys.executable, "-m", "agent_bridge.session_cli", "codex", "--codex", "C:/tools/codex.exe",
+                        "--name", NEW_PEER, "--", "-C", os.path.abspath(tmp_path), "-m", "gpt-test",
                         "--sandbox", "workspace-write", expected_opening]
 
 
@@ -301,7 +303,7 @@ def test_codex_bin_comes_from_environment(live, tmp_path, fake_start, monkeypatc
     fake_start.on_start = register_as_session(live, tmp_path, runtime="codex", handle="codex-thread-2")
     assert run(live, *start_args(tmp_path, runtime="codex")) == 0
     argv, _env = fake_start.calls[0]
-    assert argv[7] == "D:/codex/codex.exe"
+    assert argv[7:13] == [sys.executable, "-m", "agent_bridge.session_cli", "codex", "--codex", "D:/codex/codex.exe"]
     assert argv[-1].startswith("[agent-bridge] 本会话由 alpha 经 Agent Bridge 开启")
 
 
@@ -321,8 +323,8 @@ def test_build_session_command_pure():
         "codex", NEW_PEER, "K:/x", opener="human", model=None, effort="high", permission_mode="plan",
         codex_bin="codex", codex_args=["--x"])
     # Effort goes in as a config override; Codex has no permission mode flag; the opening line comes last.
-    assert cmd == ["codex", "-C", "K:/x", "-c", 'model_reasoning_effort="high"', "--x",
-                   session_cli.opening_line("human")]
+    assert cmd == [sys.executable, "-m", "agent_bridge.session_cli", "codex", "--codex", "codex", "--name", NEW_PEER,
+                   "--", "-C", "K:/x", "-c", 'model_reasoning_effort="high"', "--x", session_cli.opening_line("human")]
 
 
 def test_wt_separators_are_escaped_and_bad_names_refused():

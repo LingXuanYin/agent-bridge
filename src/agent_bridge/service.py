@@ -32,7 +32,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Literal, get_args
 from urllib.parse import urlsplit
 
-from . import claude_sessions, db
+from . import claude_sessions, codex_push, db
 
 Runtime = Literal["antigravity", "claude", "codex", "dsh", "human", "other"]
 Status = Literal["busy", "idle", "offline"]
@@ -110,6 +110,7 @@ class Settings:
     thread_max_msgs: int = 12         # AGENT_BRIDGE_THREAD_MAX_MSGS: per peer pair (see send_message)
     thread_window_sec: int = 120      # AGENT_BRIDGE_THREAD_WINDOW_SEC: the per-pair window in seconds
     wait_max_sec: int = 600           # cap for wait(timeout)
+    advisors_path: str | None = None  # AGENT_BRIDGE_ADVISORS, default ~/.agent-bridge/advisors.json (ask_advisor)
 
 
 # ------------------------------------------------------------------ helpers
@@ -256,7 +257,7 @@ def _pair_view(key: str, row: Any | None) -> dict:
 
 
 def _peer_dict(row: Any, unread: int, status: str, pid: int | None,
-               waiter_active: bool, wake_seq: int) -> dict:
+               waiter_active: bool, wake_seq: int, direct_unread: int = 0) -> dict:
     return {
         "peer": row["peer"],
         "runtime": row["runtime"],
@@ -266,6 +267,7 @@ def _peer_dict(row: Any, unread: int, status: str, pid: int | None,
         "pid": pid,
         "last_seen_at": row["last_seen_at"],
         "unread_count": unread,
+        "direct_unread_count": direct_unread,  # broadcasts left out: what a closed session would really miss
         "meta": json.loads(row["meta"]),
         "waiter_active": waiter_active,
         "wake_seq": wake_seq,
@@ -406,9 +408,19 @@ class Bridge:
         self._subscriptions: list[Subscription] = []
         self._dsh_hosts: dict[str, _DshHost] = {}  # host id -> launcher state, in memory only
         self._dsh_requests: dict[str, tuple[str, asyncio.Future]] = {}  # request id -> (host id, answer future)
+        self._push_tasks: dict[str, asyncio.Task] = {}  # peer -> its Codex push drain (at most one per peer)
+        self._push_claims: dict[str, str] = {}  # peer -> message id claimed by a push still in flight
+        self._push_blocked: dict[str, tuple[str, str]] = {}  # peer -> (handle, meta) of its last failed push
 
     def close(self) -> None:
-        """Close the DB connection; resolve every open waiter with status "superseded"."""
+        """Close the DB connection; resolve every open waiter with status "superseded". Codex pushes in flight
+        give their claimed messages back to pending first, so the hooks still deliver them."""
+        for peer, message_id in self._push_claims.items():
+            self._db.unmark_delivered(message_id, peer)
+        self._push_claims.clear()
+        for task in self._push_tasks.values():
+            task.cancel()
+        self._push_tasks.clear()
         for waiter in self._waiters.values():
             waiter.supersede()
         self._waiters.clear()
@@ -491,6 +503,7 @@ class Bridge:
         self._announce_rebind(peer, old, handle)
         view = self._compute_peer(self._db.get_peer(peer), now)
         self._emit("peer_updated", view)
+        self._schedule_push(peer)  # a Codex peer that registers again may take its pending messages now
         return view
 
     def update_status(self, peer: str, status: Status, handle: str | None = None,
@@ -564,7 +577,8 @@ class Bridge:
             # A Claude peer without a registry row that went silent mid-turn (spec §3.1).
             status = "offline"
         return _peer_dict(row, self._db.unread_count(row["peer"]), status, pid,
-                          row["peer"] in self._waiters, self._db.current_wake_seq(row["peer"]))
+                          row["peer"] in self._waiters, self._db.current_wake_seq(row["peer"]),
+                          self._db.direct_unread_count(row["peer"]))
 
     def _announce_rebind(self, peer: str, old: Any, new_handle: str) -> None:
         if old is None or old["handle"] == new_handle:
@@ -1249,6 +1263,7 @@ class Bridge:
                 relays = [w for other, w in self._waiters.items() if other != peer and w.relay]
                 for w in [w for w in relays if w.only] or relays:
                     w.wake()
+        self._schedule_push(peer)
 
     def _notify_pending(self, key: str, now: str) -> None:
         """Notify every peer with a pending delivery on pair `key`, once each, naming its newest pending message."""
@@ -1257,6 +1272,75 @@ class Bridge:
             latest[row["peer"]] = row["message_id"]
         for peer, message_id in latest.items():
             self._notify(peer, message_id, now)
+
+    # ------------------------------------------------------------ codex push
+    # A Codex peer registered with meta.push (its launcher-owned app-server, see codex_push.py) gets its pending
+    # messages pushed with `codex queue`, one at a time per peer and in order. Each push claims its message first,
+    # so the hook's pull does not take it too; success acks it, failure gives it back to pending. After a failure
+    # the peer is left alone until its handle or meta changes (a new registration), because the hooks deliver it.
+    def _push_target(self, peer: str) -> dict | None:
+        """meta.push of a peer that is not stored as offline, else None. Stored status, not the computed one: an
+        idle Codex session stops refreshing last_seen_at, and the computed status would call it offline."""
+        row = self._db.get_peer(peer)
+        if row is None or row["status"] == "offline":
+            return None
+        push = json.loads(row["meta"]).get("push")
+        if not isinstance(push, dict) or not all(isinstance(push.get(k), str) and push[k]
+                                                 for k in ("remote", "token_file", "codex")):
+            return None
+        return push
+
+    def _schedule_push(self, peer: str) -> None:
+        """Start the push drain for `peer` if it has a push target and pending messages, no drain runs for it, and
+        its last failed push was for another handle or meta. No running event loop (synchronous callers): nothing."""
+        if peer in self._push_tasks:
+            return
+        row = self._db.get_peer(peer)
+        if row is None:
+            return
+        if self._push_blocked.get(peer) == (row["handle"], row["meta"]):
+            return
+        self._push_blocked.pop(peer, None)
+        if self._push_target(peer) is None or not self._db.pending_message_ids(peer):
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._push_tasks[peer] = loop.create_task(self._push_drain(peer))
+
+    async def _push_drain(self, peer: str) -> None:
+        try:
+            while True:
+                target = self._push_target(peer)
+                pending = self._db.pending_message_ids(peer) if target is not None else []
+                if not pending:
+                    return
+                message_id = pending[0]  # oldest first; paused pairs are already excluded
+                message = self._db.get_message(message_id)
+                row = self._db.get_peer(peer)
+                handle, meta = row["handle"], row["meta"]
+                with self._db.tx():
+                    if not self._db.mark_delivered(message_id, peer, _stamp(self._clock())):
+                        return
+                text = codex_push.envelope(message_id, message["from_peer"], message["body"], peer)
+                self._push_claims[peer] = message_id
+                try:
+                    queued, detail = await asyncio.to_thread(codex_push.run_queue, target, handle, text)
+                finally:
+                    self._push_claims.pop(peer, None)
+                if queued:
+                    self._emit("message_delivered", {"id": message_id, "peer": peer,
+                                                     "delivered_at": _stamp(self._clock())})
+                    self.ack_message(message_id, peer)
+                    continue
+                with self._db.tx():
+                    self._db.unmark_delivered(message_id, peer)
+                self._push_blocked[peer] = (handle, meta)
+                _log.warning("codex push to %s failed; the message stays pending for the hooks: %s", peer, detail)
+                return
+        finally:
+            self._push_tasks.pop(peer, None)
 
 
 class Subscription:

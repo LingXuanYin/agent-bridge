@@ -149,7 +149,12 @@ export function apply(ctx, config) {
   const hostId = `dsh-host-${randomBytes(4).toString('hex')}`
 
   try {
-    ctx.mcpManager.register('agent-bridge', { transport: 'streamable-http', url: `${options.bridgeUrl}/mcp` })
+    // ask_advisor waits for a read-only advisor, up to 30 min; dsh's default per-call MCP timeout is 60 s.
+    ctx.mcpManager.register('agent-bridge', {
+      transport: 'streamable-http',
+      url: `${options.bridgeUrl}/mcp`,
+      toolCallTimeoutMs: 30 * 60 * 1000,
+    })
   } catch (error) {
     logger.warn(`MCP server not registered: ${errorText(error)}`)
   }

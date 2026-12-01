@@ -9,7 +9,9 @@ import os
 import socket
 import subprocess
 import sys
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -73,6 +75,14 @@ def delivery_state(client, msg_id) -> str:
 
 def peer_row(client) -> dict:
     return next(p for p in client.get("/api/peers").json()["peers"] if p["peer"] == PEER)
+
+
+def register_app_peer(client, status) -> None:
+    """An Antigravity App peer as the agy hook registers it (meta.surface app), bound to CONV."""
+    response = client.post("/api/peers/register", json={
+        "peer": PEER, "runtime": "antigravity", "handle": CONV, "workspace": "elsewhere",
+        "status": status, "meta": {"surface": "app"}})
+    assert response.status_code == 200, response.text
 
 
 def register_peer(client, handle, status) -> None:
@@ -182,6 +192,121 @@ def test_relay_calls_the_exe_behind_agentapi_bat_not_cmd(tmp_path, monkeypatch):
     monkeypatch.setattr(relay.os, "name", "nt")
     monkeypatch.setattr(relay.shutil, "which", lambda name: str(bat) if name == "agentapi.bat" else None)
     assert relay.agentapi_argv() == [str(exe), "agentapi"]
+
+
+LS = ("127.0.0.1:1", "csrf-test")
+
+
+def fake_get_conversation(relay, monkeypatch, answer):
+    """Stand in for GetConversation: `answer` is a (status, body) pair, or an exception to raise."""
+    def get(addr, token, conv_id, timeout=2.0):
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+    monkeypatch.setattr(relay, "get_conversation", get)
+
+
+@pytest.mark.parametrize(("answer", "expected"), [
+    ((404, None), "deleted"),
+    ((200, {"id": CONV, "annotations": {"archived": True}}), "archived"),
+    ((200, {"id": CONV, "annotations": {"archived": False}}), None),
+    ((200, {"id": CONV, "annotations": {}}), None),
+    ((200, None), None),
+    ((500, None), None),
+    (OSError("refused"), None),
+])
+def test_gone_reason_is_deleted_or_archived_and_nothing_else(monkeypatch, answer, expected):
+    relay = load_relay()
+    fake_get_conversation(relay, monkeypatch, answer)
+    assert relay.gone_reason(LS, CONV) == expected
+
+
+class FakeWorker:
+    """Stands in for relay.Worker: records the start, never waits on a Bridge."""
+    def __init__(self, peer, handle, argv):
+        self.peer, self.handle, self.stopped, self.started = peer, handle, threading.Event(), False
+
+    def start(self):
+        self.started = True
+
+    def is_alive(self):
+        return self.started and not self.stopped.is_set()
+
+
+@pytest.mark.parametrize(("answer", "gone"), [
+    ((404, None), True),
+    ((200, {"id": CONV, "annotations": {"archived": True}}), True),
+    ((200, {"id": CONV, "annotations": {"archived": False}}), False),
+    ((500, None), False),
+    (OSError("refused"), False),
+])
+def test_relay_round_retires_a_deleted_or_archived_conversation_and_keeps_the_rest(live, monkeypatch, answer, gone):
+    relay = load_relay()
+    monkeypatch.setattr(relay, "BRIDGE", live.base_url)
+    monkeypatch.setattr(relay, "Worker", FakeWorker)
+    fake_get_conversation(relay, monkeypatch, answer)
+    with live.client() as client:
+        register_app_peer(client, "idle")
+        board = client.get("/api/peers").json()
+    workers, gone_pairs = {}, set()
+    relay.sync_round(board, LS, ["agentapi-exe", "agentapi"], workers, gone_pairs)
+    with live.client() as client:
+        status = peer_row(client)["status"]
+    if gone:
+        assert workers == {} and gone_pairs == {(PEER, CONV)} and status == "offline"
+    else:
+        assert list(workers) == [PEER] and workers[PEER].started and gone_pairs == set() and status == "idle"
+
+
+def test_relay_checks_a_gone_conversation_again_once_the_bridge_shows_it_back(live, monkeypatch):
+    relay = load_relay()
+    monkeypatch.setattr(relay, "BRIDGE", live.base_url)
+    monkeypatch.setattr(relay, "Worker", FakeWorker)
+    answers = {"now": (404, None)}
+    monkeypatch.setattr(relay, "get_conversation", lambda addr, token, conv_id, timeout=2.0: answers["now"])
+    with live.client() as client:
+        register_app_peer(client, "idle")
+        board = client.get("/api/peers").json()
+    workers, gone_pairs = {}, set()
+    argv = ["agentapi-exe", "agentapi"]
+    relay.sync_round(board, LS, argv, workers, gone_pairs)
+    assert workers == {} and gone_pairs == {(PEER, CONV)}
+    # The conversation came back and a hook re-registered the peer: the pair is checked again and relayed.
+    answers["now"] = (200, {"id": CONV, "annotations": {"archived": False}})
+    with live.client() as client:
+        register_app_peer(client, "busy")
+        board = client.get("/api/peers").json()
+    relay.sync_round(board, LS, argv, workers, gone_pairs)
+    assert list(workers) == [PEER] and workers[PEER].started and gone_pairs == set()
+
+
+def test_get_conversation_makes_the_connect_call_agy_hook_makes(monkeypatch):
+    seen = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            seen.update(path=self.path, csrf=self.headers.get("x-antigravity-csrf-token"),
+                        proto=self.headers.get("Connect-Protocol-Version"),
+                        body=self.rfile.read(int(self.headers["Content-Length"])))
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"id": "conv-x", "annotations": {"archived": true}}')
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        status, data = load_relay().get_conversation(f"127.0.0.1:{server.server_port}", "csrf-test", "conv-x")
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert status == 200 and data["annotations"]["archived"] is True
+    assert seen["path"] == "/product.v1.ConversationService/GetConversation"
+    assert seen["csrf"] == "csrf-test" and seen["proto"] == "1"
+    assert json.loads(seen["body"]) == {"conversationId": "conv-x"}
 
 
 @pytest.mark.parametrize("event", EVENTS)

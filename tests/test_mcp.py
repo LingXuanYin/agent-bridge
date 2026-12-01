@@ -1,6 +1,6 @@
 """The /mcp facade driven by the real mcp Client over Streamable HTTP (spec §5.2, decision D11).
 
-/mcp exposes exactly list_peers, send_message, list_sessions and launch_session.
+/mcp exposes exactly list_peers, send_message, list_sessions, launch_session and ask_advisor.
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ from mcp.client.streamable_http import streamable_http_client
 from agent_bridge import service
 from conftest_http import LiveServer, live, play_dsh_host, start_server, wait_until  # noqa: F401 (fixtures)
 
-EXPECTED_TOOLS = ["launch_session", "list_peers", "list_sessions", "send_message"]
+EXPECTED_TOOLS = ["ask_advisor", "launch_session", "list_peers", "list_sessions", "send_message"]
 
 
 def run_mcp(live_server: LiveServer, scenario: Callable[[Client], Awaitable[Any]]) -> Any:
@@ -43,7 +43,7 @@ def payload(result: Any) -> Any:
     return json.loads(result.content[0].text)
 
 
-def test_lists_exactly_the_four_tools_with_their_parameters(live):
+def test_lists_exactly_the_five_tools_with_their_parameters(live):
     async def scenario(client: Client):
         return await client.list_tools()
 
@@ -121,6 +121,24 @@ def test_list_peers_takes_runtime_and_workspace_filters(live):
         return await client.call_tool("list_peers", {"runtime": "codex", "workspace": "C:/work/app"})
 
     assert [p["peer"] for p in payload(run_mcp(live, scenario))["peers"]] == ["cx-1"]
+
+
+def test_list_peers_hides_offline_peers_unless_include_offline(live):
+    register_peer(live, "cx-live", "codex", "t-live")
+    register_peer(live, "cx-gone", "codex", "t-gone")
+    with live.client() as client:
+        assert client.post("/api/peers/cx-gone/status", json={"status": "offline"}).status_code == 200
+
+    async def scenario(client: Client):
+        default = payload(await client.call_tool("list_peers", {}))
+        everyone = payload(await client.call_tool("list_peers", {"include_offline": True}))
+        return default, everyone
+
+    default, everyone = run_mcp(live, scenario)
+    assert "cx-gone" not in [p["peer"] for p in default["peers"]]
+    assert "cx-live" in [p["peer"] for p in default["peers"]]
+    gone = next(p for p in everyone["peers"] if p["peer"] == "cx-gone")
+    assert gone["status"] == "offline"
 
 
 def test_list_sessions_shows_the_recorded_launches(live):

@@ -1,0 +1,25 @@
+{
+  "default": "claude-strong",
+  "by_runtime": {
+    "claude": "codex-strong",
+    "codex": "claude-strong"
+  },
+  "profiles": {
+    "claude-strong": {
+      "runtime": "claude",
+      "model": "<claude-model-id>",
+      "effort": "high",
+      "env": {
+        "CLAUDE_CONFIG_DIR": "<claude-config-dir>"
+      },
+      "timeout_sec": 240
+    },
+    "codex-strong": {
+      "runtime": "codex",
+      "model": "<codex-model-id>",
+      "command": "<path-to-codex-executable>",
+      "env": {},
+      "timeout_sec": 240
+    }
+  }
+}

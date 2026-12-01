@@ -71,7 +71,7 @@ def test_register_new_peer_defaults(bridge):
     assert peer == {
         "peer": "agy-lead", "runtime": "antigravity", "handle": "conv-1",
         "workspace": "/workspace/app", "status": "busy", "pid": None,
-        "last_seen_at": "2026-11-29T08:00:00Z", "unread_count": 0, "meta": {},
+        "last_seen_at": "2026-11-29T08:00:00Z", "unread_count": 0, "direct_unread_count": 0, "meta": {},
         "waiter_active": False, "wake_seq": 0,
     }
 
@@ -1709,3 +1709,12 @@ async def test_a_long_poll_whose_client_is_gone_does_not_take_the_request(bridge
     assert (await dead) == {"request": None}
     assert await live_poll == {"accepted": True}
     assert seen[0]["peer"] == "dsh-helper" and launch["handle"] == "session-new-1"
+
+
+def test_direct_unread_count_leaves_broadcasts_out(bridge):
+    # A closed session shows in 需要处理 only for messages sent to it by name, not for broadcasts.
+    pair(bridge, "a", "b")
+    bridge.send_message("a", "*", "to everyone")
+    bridge.send_message("a", "b", "to b by name")
+    view = next(p for p in bridge.list_peers()["peers"] if p["peer"] == "b")
+    assert view["unread_count"] == 2 and view["direct_unread_count"] == 1

@@ -154,6 +154,14 @@ class Store:
         ).fetchone()
         return int(row[0])
 
+    def direct_unread_count(self, peer: str) -> int:
+        """Unread messages sent to this peer by name, broadcasts left out."""
+        row = self.conn.execute(
+            "SELECT COUNT(*) FROM deliveries d JOIN messages m ON m.id = d.message_id "
+            "WHERE d.peer = ? AND d.acked_at IS NULL AND m.to_peer = ?", (peer, peer)
+        ).fetchone()
+        return int(row[0])
+
     # -------------------------------------------------------------- messages
     def insert_message(self, row: dict[str, Any]) -> None:
         self.conn.execute(
@@ -233,6 +241,15 @@ class Store:
         cur = self.conn.execute(
             "UPDATE deliveries SET delivered_at = ? WHERE message_id = ? AND peer = ? AND delivered_at IS NULL",
             (at, message_id, peer),
+        )
+        return cur.rowcount == 1
+
+    def unmark_delivered(self, message_id: str, peer: str) -> bool:
+        """Undo a claim made by mark_delivered for a delivery that was not handed over: pending again."""
+        cur = self.conn.execute(
+            "UPDATE deliveries SET delivered_at = NULL WHERE message_id = ? AND peer = ? "
+            "AND delivered_at IS NOT NULL AND acked_at IS NULL",
+            (message_id, peer),
         )
         return cur.rowcount == 1
 

@@ -282,3 +282,46 @@ def test_default_codex_home_follows_the_environment(tmp_path, monkeypatch):
 def test_installer_quotes_a_path_with_a_space_for_cmd(tmp_path):
     line = install.command_for("C:/Program Files/Python/python.exe", "Stop")
     assert "C:/Program Files/Python/python.exe" in line and line.startswith('"')
+
+
+LAUNCHER_ENV = {
+    "AGENT_BRIDGE_CODEX_REMOTE": "ws://127.0.0.1:17799",
+    "AGENT_BRIDGE_CODEX_TOKEN_FILE": "K:/state/token-elevated.txt",
+    "AGENT_BRIDGE_CODEX_BIN": "C:/tools/codex.exe",
+}
+
+
+def test_launcher_variables_reach_the_register_meta_and_never_the_token(live, workspace):
+    token = "s3cret-token-value"
+    with live.client() as client:
+        proc = run_hook("SessionStart", workspace, live.base_url,
+                        env_extra=LAUNCHER_ENV | {"AGENT_BRIDGE_CODEX_TOKEN": token})
+        hook_json(proc)
+        row = peer_row(client)
+        assert row["meta"] == {"push": {"remote": "ws://127.0.0.1:17799",
+                                        "token_file": "K:/state/token-elevated.txt",
+                                        "codex": "C:/tools/codex.exe"}}
+        assert token not in client.get("/api/peers").text and token not in proc.stdout.decode("utf-8")
+
+
+def test_a_plain_session_clears_a_push_target_an_earlier_launcher_session_left(live, workspace):
+    with live.client() as client:
+        hook_json(run_hook("SessionStart", workspace, live.base_url, env_extra=LAUNCHER_ENV))
+        assert peer_row(client)["meta"]["push"]["codex"] == "C:/tools/codex.exe"
+        hook_json(run_hook("UserPromptSubmit", workspace, live.base_url))  # no launcher variables
+        assert peer_row(client)["meta"] == {}
+
+
+def test_one_message_in_the_batch_gets_a_reply_line_that_names_it(live, workspace):
+    with live.client() as client:
+        msg_id = send(client, PEER, "one message")
+        text = injected(hook_json(run_hook("UserPromptSubmit", workspace, live.base_url)), "UserPromptSubmit")
+    assert "to='human'" in text and f"reply_to='{msg_id}'" in text
+
+
+def test_several_messages_keep_the_generic_reply_line(live, workspace):
+    with live.client() as client:
+        first, second = send(client, PEER, "one"), send(client, PEER, "two")
+        text = injected(hook_json(run_hook("UserPromptSubmit", workspace, live.base_url)), "UserPromptSubmit")
+    assert first in text and second in text
+    assert "to=<from>" in text and "reply_to=<id>" in text

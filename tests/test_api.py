@@ -92,7 +92,7 @@ def test_register_status_and_list_peers_return_service_dicts(live):
     assert listing["claude_sessions"] == []  # the fixture account folder is empty
     [peer] = listing["peers"]
     assert set(peer) == {"peer", "runtime", "handle", "workspace", "status", "pid",
-                         "last_seen_at", "unread_count", "meta", "waiter_active", "wake_seq"}
+                         "last_seen_at", "unread_count", "direct_unread_count", "meta", "waiter_active", "wake_seq"}
     assert peer["status"] == "idle" and peer["meta"] == {"lane": "review"}
 
 

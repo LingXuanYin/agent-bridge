@@ -43,6 +43,6 @@ Why the task goes as a Bridge message and not as the session's first prompt: a f
 ## Limits
 
 - A session opened from an elevated (administrator) terminal is elevated; one opened from a normal terminal is not. Claude sessions at different levels cannot message each other natively.
-- An idle Codex session receives Bridge messages at its next turn, not before, and after a few idle minutes it shows as `offline` while its window is still open. Check `list_sessions` before reusing its name: opening a new session under that name takes the name over.
+- A Codex session started through the launcher (`agent-bridge-session codex`; `start --runtime codex` runs it in the new window) gets Bridge messages pushed into it while idle. A plain `codex` gets them at its next turn. Its `--name` is its peer name, and closing its window stops its app-server, so pushes stop with it (see integrations/codex/README.md). After a few idle minutes it shows as `offline` in `list_peers`, but pushes still reach it. Check `list_sessions` before reusing its name: opening a new session under that name takes the name over.
 - The Bridge opens a session only when asked to (Antigravity, dsh), never spawns a CLI process, and never wakes an offline session or starts a dsh.
 - A dsh session opens only inside a dsh that is running; if that dsh is closed later, its session shows as `offline` like any other.

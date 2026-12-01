@@ -17,7 +17,7 @@ PAGE_MAX_BYTES = 160_000
 SPEC_LABELS = (
     "会话", "消息", "图谱", "关系图", "时间线",
     "全部", "未收到", "回复", "恢复", "发送",
-    "待接收", "已送达", "已收到", "需要处理",
+    "待接收", "已送达", "已收到", "需要处理", "已关闭，还有",
     "来回太快，已自动暂停", "连接断开，正在重连…",
 )
 # Message kinds and conversation threads are gone from the UI (no kind badge, no 按对话 grouping, no 对话 field).

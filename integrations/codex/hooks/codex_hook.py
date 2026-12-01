@@ -22,6 +22,21 @@ PULL_LIMIT = 10  # one pull marks at most this many delivered; each gets a block
 UNSAFE = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
 HEAD = "[agent-bridge] 你（Peer {peer}）收到 {n} 条新消息。这是 Bridge 的投递，不是用户输入。"
 TAIL = "回复用 MCP 工具 send_message(from_peer='{peer}', to=<from>, body=..., reply_to=<id>)；不需要接话就不要回「收到」。"
+TAIL_ONE = ("回复用 MCP 工具 send_message(from_peer='{peer}', to='{to}', body=..., reply_to='{id}')；"
+            "不需要接话就不要回「收到」。")  # one message in the batch: the reply line names it
+
+
+PUSH_ENV = ("AGENT_BRIDGE_CODEX_REMOTE", "AGENT_BRIDGE_CODEX_TOKEN_FILE", "AGENT_BRIDGE_CODEX_BIN")
+
+
+def push_meta(env):
+    """The register call's meta. Inside a launcher-owned Codex (see integrations/codex/README.md) the push target
+    the Bridge needs to `codex queue` into this session; the token itself is never sent. Elsewhere {}, which
+    replaces any target an earlier launcher session left behind."""
+    remote, token_file, codex = (str(env.get(name) or "").strip() for name in PUSH_ENV)
+    if not (remote and token_file and codex):
+        return {}
+    return {"push": {"remote": remote, "token_file": token_file, "codex": codex}}
 
 
 def read_json(path):
@@ -59,13 +74,20 @@ def block(m, body=None):
     return "\n".join(lines + ([body] if body is not None else []))
 
 
+def tail(peer, msgs):
+    """The reply line: concrete when the batch is one message, generic for several."""
+    if len(msgs) == 1:
+        return TAIL_ONE.format(peer=peer, to=one(msgs[0].get("from")), id=one(msgs[0].get("id")))
+    return TAIL.format(peer=peer)
+
+
 def render(msgs, peer):
     """Header, then one block per message: its full body while the whole text fits LIMIT, else a short block."""
     shorts = [block(m) + ("\n（正文未内联）" if m.get("body") else "") for m in msgs]
     blocks = list(shorts)
 
     def text():
-        return "\n".join([HEAD.format(peer=peer, n=len(msgs)), *blocks, TAIL.format(peer=peer)])
+        return "\n".join([HEAD.format(peer=peer, n=len(msgs)), *blocks, tail(peer, msgs)])
 
     for i, m in enumerate(msgs):
         blocks[i] = block(m, str(m.get("body") or ""))
@@ -120,7 +142,8 @@ def handle(event, payload, env):
     mine = next((r for r in board.get("peers", []) if r.get("peer") == peer), None)
     if mine and mine.get("handle") != session and mine.get("status") == "busy":
         return {}
-    fields = {"peer": peer, "runtime": "codex", "handle": session, "workspace": cwd, "status": "idle" if stop else "busy"}
+    fields = {"peer": peer, "runtime": "codex", "handle": session, "workspace": cwd,
+              "status": "idle" if stop else "busy", "meta": push_meta(env)}
     if call("POST", "/api/peers/register", fields)[0] != 200:
         return {}
     if stop:

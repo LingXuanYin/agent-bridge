@@ -67,6 +67,68 @@ def agentapi_argv():
     return [match.group(1), "agentapi"] if match and os.path.isfile(match.group(1)) else None
 
 
+def ls_endpoint():
+    """(address, CSRF token) of the Language Server from the sidecar environment, or None."""
+    addr, token = os.environ.get("ANTIGRAVITY_LS_ADDRESS"), os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
+    return (addr, token) if addr and token else None
+
+
+def get_conversation(addr, token, conv_id, timeout=2.0):
+    """(HTTP status, parsed JSON or None) of ConversationService/GetConversation, the call agy_hook.py makes.
+    Raises OSError or http.client.HTTPException when the Language Server cannot be reached."""
+    base = addr if addr.startswith(("http://", "https://")) else "http://" + addr
+    parts = urllib.parse.urlsplit(base)
+    conn_cls = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
+    conn = conn_cls(parts.hostname, parts.port, timeout=timeout)
+    try:
+        conn.request("POST", "/product.v1.ConversationService/GetConversation",
+                     body=json.dumps({"conversationId": conv_id}).encode("utf-8"),
+                     headers={"Content-Type": "application/json", "Connect-Protocol-Version": "1",
+                              "x-antigravity-csrf-token": token})
+        resp = conn.getresponse()
+        raw = resp.read()
+    finally:
+        conn.close()
+    try:
+        return resp.status, json.loads(raw)
+    except ValueError:
+        return resp.status, None
+
+
+def gone_reason(ls, conv_id):
+    """"deleted" (404), "archived" (annotations.archived is true), or None. Fail open: any other answer,
+    an unreachable Language Server or a timeout counts as None, so the peer stays as it is."""
+    try:
+        status, data = get_conversation(*ls, conv_id)
+    except (OSError, ValueError, http.client.HTTPException):  # ValueError: a malformed address or port
+        return None
+    if status == 404:
+        return "deleted"
+    if status != 200 or not isinstance(data, dict):
+        return None
+    annotations = data.get("annotations")
+    return "archived" if isinstance(annotations, dict) and annotations.get("archived") is True else None
+
+
+def retire_gone(wanted, ls, workers, gone):
+    """Drop the AGY peers whose conversation was deleted or archived from `wanted`: stop their Worker, mark the
+    peer offline on the Bridge, and remember the (peer, handle) pair in `gone` so no new Worker starts for it."""
+    for peer, handle in list(wanted.items()):
+        reason = gone_reason(ls, handle)
+        if reason is None:
+            continue
+        del wanted[peer]
+        gone.add((peer, handle))
+        worker = workers.pop(peer, None)
+        if worker is not None:
+            worker.stopped.set()
+        try:
+            code, _ = call("POST", f"/api/peers/{urllib.parse.quote(peer, safe='')}/status", {"status": "offline"})
+        except OSError as exc:
+            code = f"unreachable ({exc})"
+        log(f"{peer}: conversation {handle[:8]} is {reason}; relay stops, peer offline (status {code})")
+
+
 def one(value):
     return " ".join(str(value or "").split())
 
@@ -153,25 +215,45 @@ def main():
     argv = agentapi_argv()
     if not argv:
         log("agentapi not found; relay idle")
+    ls = ls_endpoint()
+    if ls is None:
+        log("no ANTIGRAVITY_LS_ADDRESS / ANTIGRAVITY_CSRF_TOKEN in the environment; deleted or archived "
+            "conversations are not checked")
     workers = {}
+    gone = set()  # (peer, handle) pairs whose conversation was deleted or archived
     log(f"relay started against {BRIDGE}")
     while True:
         try:
             code, board = call("GET", "/api/peers")
         except OSError:
             code, board = 0, None
-        if code == 200 and argv:
-            wanted = app_peers(board)
-            for peer, worker in list(workers.items()):
-                if not worker.is_alive() or wanted.get(peer) != worker.handle:
-                    worker.stopped.set()
-                    del workers[peer]
-            for peer, handle in wanted.items():
-                if peer not in workers:
-                    workers[peer] = Worker(peer, handle, argv)
-                    workers[peer].start()
-                    log(f"{peer}: relaying for handle {handle[:8]}")
+        if code == 200:
+            sync_round(board, ls, argv, workers, gone)
         time.sleep(DISCOVER_SEC)
+
+
+def sync_round(board, ls, argv, workers, gone):
+    """One discovery pass over the Bridge board: retire the AGY peers whose conversation is gone, then keep one
+    Worker per wanted App peer. A pair in `gone` is checked again once the Bridge shows its peer not offline
+    (a hook re-registered it, or the mark-offline call failed), so a stale answer does not stick."""
+    status = {p.get("peer"): p.get("status") for p in board.get("peers", [])}
+    for pair in list(gone):
+        if status.get(pair[0]) != "offline":
+            gone.discard(pair)
+    wanted = {p: h for p, h in app_peers(board).items() if (p, h) not in gone}
+    if ls is not None:
+        retire_gone(wanted, ls, workers, gone)
+    if not argv:
+        return
+    for peer, worker in list(workers.items()):
+        if not worker.is_alive() or wanted.get(peer) != worker.handle:
+            worker.stopped.set()
+            del workers[peer]
+    for peer, handle in wanted.items():
+        if peer not in workers:
+            workers[peer] = Worker(peer, handle, argv)
+            workers[peer].start()
+            log(f"{peer}: relaying for handle {handle[:8]}")
 
 
 if __name__ == "__main__":

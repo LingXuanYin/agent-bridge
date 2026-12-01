@@ -108,7 +108,6 @@ svg{display:block}
 .side-pane{flex:1 1 auto;min-height:0;display:flex;flex-direction:column}
 .side-tools{display:flex;flex-direction:column;gap:8px;padding:12px 12px 8px}
 .chips{display:flex;flex-wrap:wrap;align-items:center;gap:4px 3px;min-width:0}
-.chips .chip-b:last-child{margin-left:auto}
 .peers{flex:1 1 auto;min-height:0;overflow-y:auto;padding:0 8px 12px}
 .grp-head{display:flex;align-items:center;gap:6px;width:100%;height:30px;padding:0 8px;margin-top:4px;font-size:12px;font-weight:500;color:var(--text-3);text-align:left;white-space:nowrap}
 .grp-head:hover{color:var(--text-2)}
@@ -367,6 +366,10 @@ svg{display:block}
 .pause-banner .btn{flex:0 0 auto}
 .pause-stack{position:sticky;top:-20px;z-index:3;margin:-20px -24px 12px;padding:20px 24px 10px;background:var(--bg);border-bottom:1px solid var(--line)}
 .pause-stack .pause-banner + .pause-banner{margin-top:8px}
+.closed-banner{padding:6px 12px;border-color:color-mix(in srgb,var(--warn) 40%,transparent);background:color-mix(in srgb,var(--warn) 7%,transparent)}
+.pause-stack .closed-banner + .closed-banner{margin-top:4px}
+.closed-item{flex:1 1 auto;min-width:0;text-align:left;font-size:13px;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.closed-item:hover{text-decoration:underline}
 .dlv.stale{color:var(--warn)}
 .dlv.stale i{background:var(--warn)}
 .copy-id{font-family:var(--mono);font-size:11.5px;max-width:100%;overflow-wrap:anywhere;text-align:left}
@@ -388,7 +391,7 @@ svg{display:block}
     </div>
     <div class="tb-right">
       <span class="tb-stats" id="tb-stats"></span>
-      <button type="button" class="attn" id="attn" hidden title="暂停的来回和等待过久的消息，点击只看这些">需要处理 <span id="attn-n">0</span></button>
+      <button type="button" class="attn" id="attn" hidden title="暂停的来回、等待过久的消息，以及已关闭会话还没收到的消息，点击只看这些">需要处理 <span id="attn-n">0</span></button>
       <button type="button" class="icon-btn" id="theme-toggle" aria-label="切换主题" title="切换主题"><svg id="theme-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true"></svg></button>
     </div>
   </header>
@@ -411,7 +414,6 @@ svg{display:block}
             <button type="button" class="chip-b" data-rt="claude" aria-pressed="false">Claude</button>
             <button type="button" class="chip-b" data-rt="codex" aria-pressed="false">Codex</button>
             <button type="button" class="chip-b" data-rt="dsh" aria-pressed="false">DeepSeek</button>
-            <button type="button" class="chip-b" id="online-only" aria-pressed="false" title="只看在线会话">仅在线</button>
           </div>
         </div>
         <div class="peers" id="peers"></div>
@@ -461,7 +463,6 @@ svg{display:block}
           <span class="g-legend" aria-hidden="true"><i style="--rt:var(--rt-claude)"></i>Claude<i style="--rt:var(--rt-antigravity)"></i>AGY<i style="--rt:var(--rt-codex)"></i>Codex<i style="--rt:var(--rt-dsh)"></i>DeepSeek<i style="--rt:var(--rt-human)"></i>人</span>
           <div class="g-right">
             <label class="check" id="g-win-opt"><input type="checkbox" id="graph-win"> 仅最近 24 小时</label>
-            <label class="check" id="g-off-opt"><input type="checkbox" id="graph-offline"> 显示离线</label>
             <div class="zoom" id="g-zoom">
               <button type="button" id="zoom-out" aria-label="缩小" title="缩小">−</button>
               <button type="button" id="zoom-in" aria-label="放大" title="放大">+</button>
@@ -529,9 +530,9 @@ svg{display:block}
  var STREAM_LIMIT = 200, SWIM_LATEST = 24, SWIM_FILTER_MAX = 60, TICK_MS = 30000;
  var PEER_DEBOUNCE_MS = 200, RECONNECT_MS = 3000, PULSE_MS = 1400, FLASH_MS = 1800;
  var STALE_MS = 5 * 60 * 1000, DAY_MS = 24 * 60 * 60 * 1000;
- var KEY_VIEW = 'agentBridge.view', KEY_ONLINE = 'agentBridge.peers.onlineOnly';
+ var KEY_VIEW = 'agentBridge.view';
  var KEY_THEME = 'agentBridge.theme', KEY_GVIEW = 'agentBridge.graph.view';
- var KEY_WIN = 'agentBridge.graph.window24h', KEY_OFF = 'agentBridge.graph.offline';
+ var KEY_WIN = 'agentBridge.graph.window24h';
  var G = { R_MIN: 15, R_MAX: 26 };
  var SUN_ICON = '<circle cx="8" cy="8" r="3" stroke="currentColor" stroke-width="1.4"/><path d="M8 1.6v1.5M8 12.9v1.5M1.6 8h1.5M12.9 8h1.5M3.5 3.5l1 1M11.5 11.5l1 1M12.5 3.5l-1 1M4.5 11.5l-1 1" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>';
  var MOON_ICON = '<path d="M12.8 10.2A5.5 5.5 0 0 1 5.8 3.2a5.5 5.5 0 1 0 7 7z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>';
@@ -539,13 +540,13 @@ svg{display:block}
   peers: [], sessions: [], launches: [], pauses: new Map(), messages: [], byId: new Map(),
   stats: null, statsOff: false, model: null, gmodel: null, layout: null, xf: null,
   view: storedText(KEY_VIEW) === 'graph' ? 'graph' : 'messages',
-  rt: 'all', query: '', mq: '', onlineOnly: storedFlag(KEY_ONLINE, false),
-  groupOpen: { on: true, off: false }, scope: 'all',
+  rt: 'all', query: '', mq: '',
+  groupOpen: { on: true }, scope: 'all',
   filter: null, drawer: null, drawerKey: '', reply: null, expanded: new Set(), dlvOpen: new Set(), gwinCount: 0,
   follow: true, newSinceFollow: 0, notice: '', noticeTimer: null,
   flashId: null, flashUntil: 0, flashTimer: null,
   gview: storedText(KEY_GVIEW) === 'swimlane' ? 'swimlane' : 'peers',
-  win24: storedFlag(KEY_WIN, true), showOffline: storedFlag(KEY_OFF, false),
+  win24: storedFlag(KEY_WIN, true),
   zoom: 1, pan: { x: 0, y: 0 }, manual: new Map(), pulse: new Map(),
   drag: null, panDrag: null, suppressClick: false,
   theme: Q.get('theme') || storedText(KEY_THEME) || 'auto', conn: 'connecting'
@@ -556,7 +557,7 @@ svg{display:block}
   attn: document.getElementById('attn'), attnN: document.getElementById('attn-n'),
   themeToggle: document.getElementById('theme-toggle'), themeIcon: document.getElementById('theme-icon'),
   viewMsg: document.getElementById('view-msg'), viewGraph: document.getElementById('view-graph'),
-  peerQ: document.getElementById('peer-q'), onlineOnly: document.getElementById('online-only'),
+  peerQ: document.getElementById('peer-q'),
   peers: document.getElementById('peers'), sideCount: document.getElementById('side-count'),
   viewMessages: document.getElementById('view-messages'), viewGraphBody: document.getElementById('view-graph-section'),
   scopeBtns: document.querySelectorAll('[data-scope]'),
@@ -568,8 +569,8 @@ svg{display:block}
   sendStatus: document.getElementById('send-status'), replyChip: document.getElementById('reply-chip'),
   replyText: document.getElementById('reply-text'),
   graphTabs: document.getElementById('graph-tabs'), graphSummary: document.getElementById('graph-summary'),
-  graphWin: document.getElementById('graph-win'), graphOffline: document.getElementById('graph-offline'),
-  gWinOpt: document.getElementById('g-win-opt'), gOffOpt: document.getElementById('g-off-opt'),
+  graphWin: document.getElementById('graph-win'),
+  gWinOpt: document.getElementById('g-win-opt'),
   gZoom: document.getElementById('g-zoom'), graphBody: document.getElementById('graph-body'),
   peerSvg: document.getElementById('peer-svg'), peerLayer: document.getElementById('peer-layer'),
   swimView: document.getElementById('swim-view'), swimWrap: document.getElementById('swim-wrap'),
@@ -643,13 +644,24 @@ function isPairPaused(m) {
   return state.pauses.has(pairOf(m)) && (m.deliveries || []).some(function (d) { return d.state === 'pending'; });
  }
 function pairLabel(p) { return displayName(p.a) + ' ↔ ' + displayName(p.b); }
-function attentionCount() { return state.pauses.size + state.messages.filter(isStale).length; }
+// A closed (offline) session with unread messages sent to it by name; it stays in 需要处理 until they are read.
+// Broadcasts are left out: one broadcast would otherwise list every closed session.
+function isClosedPeer(name) { var p = peerByName(name); return !!p && p.status === 'offline'; }
+function closedUnread() {
+  return state.peers.filter(function (p) { return p.status === 'offline' && p.direct_unread_count > 0; })
+   .sort(function (a, b) { return a.peer.localeCompare(b.peer); });
+ }
+function hasUnreadToClosed(m) {
+  if (m.to === '*') return false; // broadcasts never put a closed session in 需要处理
+  return (m.deliveries || []).some(function (d) { return d.state !== 'acked' && isClosedPeer(d.peer); });
+}
+function attentionCount() { return state.pauses.size + state.messages.filter(isStale).length + closedUnread().length; }
  function matchesFilter(m) {
   var f = state.filter;
   if (!f) return true;
   if (f.type === 'node') return involves(m, f.name);
   if (f.type === 'edge') return m.from === f.from && recipientsOf(m).indexOf(f.to) !== -1;
-  if (f.type === 'attention') return isPairPaused(m) || isStale(m);
+  if (f.type === 'attention') return isPairPaused(m) || isStale(m) || hasUnreadToClosed(m);
   return true;
  }
  function visibleMessages() {
@@ -699,13 +711,13 @@ function attentionCount() { return state.pauses.size + state.messages.filter(isS
   ]);
  }
  function renderPeers() {
-  els.onlineOnly.setAttribute('aria-pressed', String(state.onlineOnly));
   els.peerQ.value = state.query;
   document.querySelectorAll('[data-rt]').forEach(function (b) { b.setAttribute('aria-pressed', String(b.getAttribute('data-rt') === state.rt)); });
   var q = state.query.trim().toLowerCase();
+  // The sidebar lists online sessions only; closed ones stay in the stream and in 需要处理.
   var rows = state.peers.filter(function (p) {
+   if (p.status === 'offline') return false;
    if (state.rt !== 'all' && p.runtime !== state.rt) return false;
-   if (state.onlineOnly && p.status === 'offline') return false;
    if (q && [p.peer, p.workspace, p.handle].join(' ').toLowerCase().indexOf(q) === -1) return false;
    return true;
   });
@@ -713,20 +725,17 @@ function attentionCount() { return state.pauses.size + state.messages.filter(isS
    var ra = a.meta && a.meta.role === 'relay' ? 1 : 0, rb = b.meta && b.meta.role === 'relay' ? 1 : 0;
    return ra !== rb ? ra - rb : a.peer.localeCompare(b.peer);
   };
-  var on = rows.filter(function (p) { return p.status !== 'offline'; }).sort(cmp);
-  var off = rows.filter(function (p) { return p.status === 'offline'; }).sort(cmp);
+  var on = rows.sort(cmp);
   var sel = state.drawer && state.drawer.kind === 'peer' ? state.drawer.name : null;
-  els.sideCount.textContent = state.peers.length ? on.length + ' / ' + state.peers.length : '';
+  els.sideCount.textContent = on.length ? String(on.length) : '';
   var nodes = [];
   if (!state.peers.length) nodes.push(h('div', { class: 'empty-note', text: '还没有会话' }));
-  else if (!rows.length) nodes.push(h('div', { class: 'empty-note' }, [h('b', { text: '没有符合条件的会话' }), '换个运行时或清空搜索试试']));
-  else {
+  else if (!rows.length) {
+   if (state.query || state.rt !== 'all') nodes.push(h('div', { class: 'empty-note' }, [h('b', { text: '没有符合条件的会话' }), '换个运行时或清空搜索试试']));
+   else nodes.push(h('div', { class: 'empty-note' }, [h('b', { text: '现在没有在线的会话' }), '已关闭会话的消息仍在消息列表里']));
+  } else {
    nodes.push(groupHead('on', '在线', on.length, state.groupOpen.on));
    if (state.groupOpen.on) on.forEach(function (p) { nodes.push(peerRow(p, p.peer === sel)); });
-   if (off.length) {
-    nodes.push(groupHead('off', '离线', off.length, state.groupOpen.off));
-    if (state.groupOpen.off) off.forEach(function (p) { nodes.push(peerRow(p, p.peer === sel)); });
-   }
   }
   els.peers.replaceChildren.apply(els.peers, nodes);
  }
@@ -734,7 +743,7 @@ function attentionCount() { return state.pauses.size + state.messages.filter(isS
   return h('button', { type: 'button', class: 'grp-head', 'data-grp': key, 'aria-expanded': String(open) }, [chevron(), label + ' · ' + count]);
  }
  function renderSendTargets() {
-  var names = state.peers.map(function (p) { return p.peer; }).sort();
+  var names = state.peers.filter(function (p) { return p.status !== 'offline'; }).map(function (p) { return p.peer; }).sort();
   var key = names.join('\u0001');
   if (els.to.getAttribute('data-key') === key) return;
   var current = els.to.value;
@@ -786,6 +795,11 @@ function attentionCount() { return state.pauses.size + state.messages.filter(isS
   return h('div', { class: 'pause-banner', role: 'status' }, [
    h('span', { class: 'pause-text', text: pairLabel(p) + ' 来回太快，已自动暂停' }),
    h('button', { type: 'button', class: 'btn', 'data-action': 'resume', 'data-a': p.a, 'data-b': p.b, text: '恢复' })
+  ]);
+ }
+ function closedBanner(p) {
+  return h('div', { class: 'pause-banner closed-banner', role: 'status' }, [
+   h('button', { type: 'button', class: 'closed-item', 'data-action': 'closed-filter', 'data-name': p.peer, title: '只看这个会话的消息', text: p.peer + ' 已关闭，还有 ' + p.direct_unread_count + ' 条未读' })
   ]);
  }
  function deliveryNode(m, d) {
@@ -864,6 +878,8 @@ function attentionCount() { return state.pauses.size + state.messages.filter(isS
   var col = h('div', { class: 'stream-col' });
   var banners = []; // every paused pair, even one whose messages left the loaded window: its 恢复 must stay reachable
   state.pauses.forEach(function (p) { banners.push(pauseBanner(p)); });
+  // 需要处理 also lists closed sessions that still have unread messages; a click shows that session's messages.
+  if (state.filter && state.filter.type === 'attention') closedUnread().forEach(function (p) { banners.push(closedBanner(p)); });
   if (!msgs.length) col.appendChild(emptyBlock());
   else msgs.forEach(function (m) { col.appendChild(messageCard(m)); });
   s.replaceChildren.apply(s, banners.length ? [h('div', { class: 'pause-stack' }, banners), col] : [col]);
@@ -947,7 +963,7 @@ function attentionCount() { return state.pauses.size + state.messages.filter(isS
   if (L) rows.splice(5, 0, ['由 ' + L.opened_by + ' 开启', msgTime(L.opened_at) + ' · ' + (LAUNCH_WORD[L.status] || L.status)]);
   return [
    h('dl', { class: 'kv' }, kvRows(rows)),
-   h('div', { class: 'dr-actions' }, [h('button', { type: 'button', class: 'btn-ink', 'data-action': 'dm', 'data-peer': name, text: '发消息' })]),
+   p.status === 'offline' ? null : h('div', { class: 'dr-actions' }, [h('button', { type: 'button', class: 'btn-ink', 'data-action': 'dm', 'data-peer': name, text: '发消息' })]),
    sec
   ];
  }
@@ -993,9 +1009,11 @@ function attentionCount() { return state.pauses.size + state.messages.filter(isS
  function replyTo(id) {
   var m = state.byId.get(id);
   if (!m) return;
-  var names = state.peers.map(function (p) { return p.peer; }), target = null;
-  if (m.from !== 'human' && names.indexOf(m.from) !== -1) target = m.from;
-  else if (m.to !== '*' && names.indexOf(m.to) !== -1) target = m.to;
+  var online = function (name) { var p = peerByName(name); return !!p && p.status !== 'offline'; }, target = null;
+  if (m.from !== 'human' && online(m.from)) target = m.from;
+  else if (m.to !== '*' && online(m.to)) target = m.to;
+  // The 发给 select has no option for a closed session, so a reply to one cannot be sent: say so instead.
+  if (!target && (isClosedPeer(m.from) || isClosedPeer(m.to))) { flashNotice('这个会话已关闭，不能直接回复'); return; }
   if (target) els.to.value = target;
   state.reply = { id: m.id, from: m.from, target: target };
   renderComposerReply();
@@ -1037,6 +1055,8 @@ function attentionCount() { return state.pauses.size + state.messages.filter(isS
   var same = state.filter && next && JSON.stringify(state.filter) === JSON.stringify(next);
   state.filter = same ? null : next;
   state.follow = true; state.newSinceFollow = 0;
+  // 需要处理 opens at its top: the closed-session list comes first, not the end of the stream.
+  if (state.filter && state.filter.type === 'attention') { state.follow = false; els.stream.scrollTop = 0; }
   renderAll();
  }
  function clearFilter() { state.filter = null; state.follow = true; state.newSinceFollow = 0; renderAll(); }
@@ -1065,16 +1085,12 @@ function attentionCount() { return state.pauses.size + state.messages.filter(isS
   els.graphTabs.querySelectorAll('button[data-gview]').forEach(function (b) { b.setAttribute('aria-pressed', String(b.getAttribute('data-gview') === state.gview)); });
   setHidden(els.gZoom, swim);
   setHidden(els.gWinOpt, swim);
-  setHidden(els.gOffOpt, swim);
   els.graphWin.checked = state.win24;
-  els.graphOffline.checked = state.showOffline;
   setHidden(els.peerSvg, swim);
   setHidden(els.swimView, !swim);
   var m = state.gmodel;
   var label = state.win24 ? '最近 24 小时' : '全部已加载消息';
-  var sessions = m.nodes.filter(function (n) {
-   return n.kind === 'peer' && (n.sent > 0 || n.recv > 0 || (state.showOffline && n.peer && n.peer.status === 'offline'));
-  }).length;
+  var sessions = m.nodes.filter(function (n) { return n.kind === 'peer' && graphShown(n); }).length;
   els.graphSummary.textContent = !state.messages.length ? '还没有消息'
    : (swim ? '最近 ' + Math.min(SWIM_LATEST, state.messages.length) + ' 条消息的时间线'
     : sessions + ' 个会话 · ' + state.gwinCount + ' 条往来');
@@ -1145,14 +1161,14 @@ function attentionCount() { return state.pauses.size + state.messages.filter(isS
   else if (act === 'open-msg') openDrawer({ kind: 'message', id: t.getAttribute('data-id') });
   else if (act === 'dm') targetPeerInComposer(t.getAttribute('data-peer'));
   else if (act === 'clear-filter') clearFilter();
+  else if (act === 'closed-filter') setFilter({ type: 'node', name: t.getAttribute('data-name') });
   else if (act === 'dlv-toggle') { var id = t.getAttribute('data-id'); if (state.dlvOpen.has(id)) state.dlvOpen.delete(id); else state.dlvOpen.add(id); renderStream(); }
   else if (act === 'show-all') { state.win24 = false; storeText(KEY_WIN, '0'); renderAll(); }
  }
  function onSideClick(e) {
   var grp = e.target.closest ? e.target.closest('[data-grp]') : null;
   if (grp) {
-   var key = grp.getAttribute('data-grp') === 'on' ? 'on' : 'off';
-   state.groupOpen[key] = !state.groupOpen[key];
+   state.groupOpen.on = !state.groupOpen.on;
    renderPeers();
    return;
   }
@@ -1178,7 +1194,7 @@ function attentionCount() { return state.pauses.size + state.messages.filter(isS
   if (winEmpty) { els.peerLayer.replaceChildren(); return; }
   var active = model.nodes.filter(function (n) {
    if (n.kind !== 'peer' && n.kind !== 'human') return false;
-   return n.sent > 0 || n.recv > 0 || (state.showOffline && n.peer && n.peer.status === 'offline') || (filter && filter.type === 'node' && filter.name === n.name);
+   return graphShown(n) || (filter && filter.type === 'node' && filter.name === n.name);
   });
   var names = new Set(active.map(function (n) { return n.name; }));
   var visEdges = model.edges.filter(function (e) { return names.has(e.from) && names.has(e.to); });
@@ -1294,7 +1310,7 @@ function attentionCount() { return state.pauses.size + state.messages.filter(isS
   else msgs = base.slice(-SWIM_LATEST);
   var present = new Set();
   msgs.forEach(function (m) { present.add(m.from); recipientsOf(m).forEach(function (r) { present.add(r); }); });
-  var lanes = model.nodes.filter(function (n) { return present.has(n.name); }), laneAt = new Map();
+  var lanes = model.nodes.filter(function (n) { return present.has(n.name) || isOnlineSession(n); }), laneAt = new Map();
   lanes.forEach(function (n, i) { laneAt.set(n.name, i); });
   var wrap = els.swimWrap, avail = wrap.clientWidth || 960, availH = wrap.clientHeight || 420;
   var longest = 0;
@@ -1551,11 +1567,6 @@ function init() {
   document.querySelectorAll('[data-rt]').forEach(function (b) {
    b.addEventListener('click', function () { state.rt = b.getAttribute('data-rt'); renderPeers(); });
   });
-  els.onlineOnly.addEventListener('click', function () {
-   state.onlineOnly = !state.onlineOnly;
-   storeText(KEY_ONLINE, state.onlineOnly ? '1' : '0');
-   renderPeers();
-  });
   els.peers.addEventListener('click', onSideClick);
   els.scopeBtns.forEach(function (b) {
    b.addEventListener('click', function () { state.scope = b.getAttribute('data-scope'); renderViewSwitch(); showLatest(); });
@@ -1586,7 +1597,6 @@ function init() {
    renderAll();
   });
   els.graphWin.addEventListener('change', function () { state.win24 = els.graphWin.checked; storeText(KEY_WIN, state.win24 ? '1' : '0'); renderAll(); });
-  els.graphOffline.addEventListener('change', function () { state.showOffline = els.graphOffline.checked; storeText(KEY_OFF, state.showOffline ? '1' : '0'); renderAll(); });
   document.getElementById('zoom-in').addEventListener('click', function () { state.zoom = clamp(state.zoom * 1.2, 0.5, 3); renderPanels(); });
   document.getElementById('zoom-out').addEventListener('click', function () { state.zoom = clamp(state.zoom / 1.2, 0.5, 3); renderPanels(); });
   document.getElementById('graph-fit').addEventListener('click', function () {
@@ -1762,6 +1772,11 @@ function init() {
   var sats = state.sessions.filter(function (r) { return r.alive && !bound.has(r.sessionId); });
   sats.sort(function (a, b) { return String(a.name || a.sessionId).localeCompare(String(b.name || b.sessionId)); });
   return { nodes: nodes, byName: byName, edges: Array.from(edges.values()), sats: sats, unacked: unacked };
+ }
+ // The graphs draw the online sessions, plus any other registered node a shown message needs as an endpoint.
+ function isOnlineSession(n) { return n.kind === 'peer' && n.peer.status !== 'offline'; }
+ function graphShown(n) {
+  return isOnlineSession(n) || ((n.kind === 'peer' || n.kind === 'human') && (n.sent > 0 || n.recv > 0));
  }
  function edgeTint(e) { return e.pending > 0 ? 't-danger' : (e.unacked > 0 ? 't-warn' : 't-clear'); }
  function edgeWidth(e) { return (1.4 + Math.min(3.6, Math.sqrt(e.count) * 1.15)).toFixed(2); }

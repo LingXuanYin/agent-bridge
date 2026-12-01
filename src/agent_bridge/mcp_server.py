@@ -1,6 +1,6 @@
 """Thin MCP facade over the Bridge service (spec §5.2), mounted at /mcp by api.py.
 
-Peers use these tools over MCP: list_peers, send_message, list_sessions and launch_session.
+Peers use these tools over MCP: list_peers, send_message, list_sessions, launch_session and ask_advisor.
 Everything else stays on the REST surface (`/api/*`).
 """
 
@@ -9,9 +9,10 @@ import hashlib
 import shlex
 from collections.abc import Iterator
 
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
+from . import advisor
 from .service import Bridge, BridgeError, _invalid, _peer_name, _text
 
 COMMAND_RUNTIMES = ("claude", "codex")  # the caller runs agent-bridge-session in its own shell
@@ -32,13 +33,15 @@ def build_mcp(bridge: Bridge) -> MCPServer:
 
     @mcp.tool()
     async def list_peers(include_sessions: bool = False, runtime: str | None = None,
-                         workspace: str | None = None) -> dict:
-        """List the registered peers with their status and unread counts; include_sessions adds the Claude sessions.
+                         workspace: str | None = None, include_offline: bool = False) -> dict:
+        """List the online peers with their status and unread counts; include_offline adds the offline ones,
+        include_sessions adds the Claude sessions.
         runtime (claude, codex, antigravity, dsh, human, other) and workspace filter the peers; a workspace matches
         ignoring case, slash direction and a trailing slash."""
         with _tool_errors():
             data = bridge.list_peers(runtime=runtime, workspace=workspace)
-        return data if include_sessions else {"peers": data["peers"]}
+        peers = data["peers"] if include_offline else [p for p in data["peers"] if p["status"] != "offline"]
+        return {**data, "peers": peers} if include_sessions else {"peers": peers}
 
     @mcp.tool()
     async def send_message(to: str, body: str, from_peer: str, reply_to: str | None = None) -> dict:
@@ -105,5 +108,22 @@ def build_mcp(bridge: Bridge) -> MCPServer:
             result["then"] = (f"once the command prints \"registered\": true, send the task to {peer!r} "
                               "with send_message")
         return result
+
+    @mcp.tool()
+    async def ask_advisor(question: str, from_peer: str, cwd: str, ctx: Context, profile: str | None = None,
+                          context: str | None = None) -> dict:
+        """Ask a read-only advisor and wait for its answer (this call can take minutes). The Bridge starts a one-shot
+        claude or codex process in cwd (an absolute path), which changes nothing; it sees only question and context,
+        not your conversation, and keeps no session. profile names an advisor from advisors.json; without it, the
+        advisor for from_peer's runtime, else the default. Returns {answer, profile, runtime, model, seconds}.
+        If the caller disconnects, the advisor is stopped within about a second. Errors: advisor_not_configured,
+        advisor_busy (two already running), advisor_timeout, advisor_failed, advisor_cancelled."""
+        # The stateless HTTP transport gives a tool the caller's Starlette request; its is_disconnected() reports
+        # the closed connection. A notifications/cancelled POST cannot reach this call (each POST has its own
+        # dispatcher), so the disconnect is the only signal.
+        request = ctx.request_context.request
+        with _tool_errors():
+            return await advisor.ask(bridge, question, from_peer, cwd, profile=profile, context=context,
+                                     abandoned=request.is_disconnected if request is not None else None)
 
     return mcp
