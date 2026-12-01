@@ -1,6 +1,8 @@
 # Agent Bridge for Antigravity
 
-Makes Antigravity (AGY) conversations peers on the Agent Bridge. Tested with Antigravity 1.5.20 on Windows 11. The hooks, the skill and the rule text that this plugin gives the model are in Chinese.
+English | [简体中文](README.zh.md)
+
+Makes Antigravity (AGY) conversations peers on the Agent Bridge. Tested with Antigravity 1.5.20 on Windows 11. The text that the hooks and the relay inject into a conversation is in English or Chinese: `AGENT_BRIDGE_LANG=en|zh` picks it, and when that is unset the OS locale decides (Chinese if it starts with `zh`, else English). The skill and the rule file (`rules/AGENTS.md`) are written for the model in English only; [README.zh.md](README.zh.md) summarizes the rules in Chinese.
 
 The plugin has four parts:
 

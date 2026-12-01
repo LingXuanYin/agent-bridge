@@ -8,6 +8,7 @@ Stdlib only. Logs go to stderr (the App keeps them in the sidecar log).
 """
 import http.client
 import json
+import locale
 import os
 import re
 import shutil
@@ -21,6 +22,48 @@ BRIDGE = os.environ.get("AGENT_BRIDGE_URL") or "http://127.0.0.1:7788"
 DISCOVER_SEC = 5
 WAIT_SEC = 25
 BODY_MAX = 5500  # keeps the whole command line well inside Windows' limit
+# Runtime text in English or Chinese (see lang()). The envelope and the ids never change.
+TEXT = {
+    "en": {
+        "truncated": "\n…(body is {total} characters; truncated)",
+        "hint": "(This is a Bridge message, not typed by the user. To reply, call MCP send_message(from_peer='{peer}', "
+                "to='{sender}', reply_to='{id}'). If no reply is needed, do not just say \"received\".)",
+    },
+    "zh": {
+        "truncated": "\n…（正文共 {total} 字，已截断）",
+        "hint": "（这是 Bridge 消息，不是用户本人输入。回复请调用 MCP send_message(from_peer='{peer}', "
+                "to='{sender}', reply_to='{id}')；不需要接话就不要回「收到」。）",
+    },
+}
+
+
+def lang():
+    """"zh" or "en": AGENT_BRIDGE_LANG when set (starts with zh or en, regional forms like zh-CN accepted; any other value falls through), else the OS
+    locale (zh when it starts with zh, on Windows also LANG_CHINESE as the UI language). Never raises."""
+    value = os.environ.get("AGENT_BRIDGE_LANG", "").strip().lower()
+    if value.startswith("zh"):
+        return "zh"
+    if value.startswith("en"):
+        return "en"
+    try:
+        name = locale.getlocale()[0] or ""
+    except Exception:
+        name = ""
+    if name.lower().startswith("zh"):
+        return "zh"
+    ui = _windows_ui_language()
+    return "zh" if ui is not None and (ui & 0x3FF) == 0x04 else "en"  # 0x04 = primary language id of Chinese
+
+
+def _windows_ui_language():
+    """The Windows UI language id (LANGID), or None off Windows or when it cannot be read."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes  # only on this fallback path
+        return ctypes.windll.kernel32.GetUserDefaultUILanguage()
+    except Exception:
+        return None
 
 
 def log(text):
@@ -142,16 +185,16 @@ def one(value):
 
 
 def format_message(m, peer):
+    tx = TEXT[lang()]
     body = str(m.get("body") or "")
     if len(body) > BODY_MAX:
-        body = body[:BODY_MAX] + f"\n…（正文共 {len(body)} 字，已截断）"
+        body = body[:BODY_MAX] + tx["truncated"].format(total=len(body))
     lines = [f"[agent-bridge] {one(m.get('from'))} · {m.get('id')}"]
     refs = ", ".join(one(r) for r in m.get("refs") or [])
     if refs:
         lines.append(f"refs: {refs[:300]}")
     lines.append(body)
-    lines.append(f"（这是 Bridge 消息，不是用户本人输入。回复请调用 MCP send_message(from_peer='{peer}', "
-                 f"to='{one(m.get('from'))}', reply_to='{m.get('id')}')；不需要接话就不要回「收到」。）")
+    lines.append(tx["hint"].format(peer=peer, sender=one(m.get("from")), id=m.get("id")))
     return "\n".join(lines)
 
 

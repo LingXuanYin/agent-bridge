@@ -20,6 +20,7 @@ import hashlib
 import http.client
 import inspect
 import json
+import locale
 import logging
 import math
 import os
@@ -75,6 +76,48 @@ DSH_HOST_STALE_SEC = 30  # a host with no open long-poll stays available this lo
 HOLDER_SILENT_SEC = 12 * 3600  # a non-Claude peer silent this long no longer holds its derived name
 DSH_DISCONNECT_CHECK_SEC = 1.0  # how often an idle launcher long-poll checks that its dsh is still connected
 _log = logging.getLogger(__name__)
+
+# Runtime text in English or Chinese (see lang()). The envelope, ids and error detail strings never change.
+TEXT = {
+    "en": {
+        "opening": "[agent-bridge] This session was opened by {opened_by} through Agent Bridge, with peer name {peer} "
+                   "and working directory {cwd}. This line is not typed by the user. The task arrives as a Bridge "
+                   "message; when it does, handle it in this working directory and reply to the sender with send_message.",
+    },
+    "zh": {
+        "opening": "[agent-bridge] 本会话由 {opened_by} 经 Agent Bridge 开启，Peer 名 {peer}，工作目录 {cwd}。"
+                   "这一句不是用户本人输入的；任务会以 Bridge 消息送达，收到后在这个工作目录里处理，并用 send_message 回复发件人。",
+    },
+}
+
+
+def lang() -> str:
+    """"zh" or "en": AGENT_BRIDGE_LANG when set (starts with zh or en, regional forms like zh-CN accepted; any other value falls through), else the OS
+    locale (zh when it starts with zh, on Windows also LANG_CHINESE as the UI language). Never raises."""
+    value = os.environ.get("AGENT_BRIDGE_LANG", "").strip().lower()
+    if value.startswith("zh"):
+        return "zh"
+    if value.startswith("en"):
+        return "en"
+    try:
+        name = locale.getlocale()[0] or ""
+    except Exception:
+        name = ""
+    if name.lower().startswith("zh"):
+        return "zh"
+    ui = _windows_ui_language()
+    return "zh" if ui is not None and (ui & 0x3FF) == 0x04 else "en"  # 0x04 = primary language id of Chinese
+
+
+def _windows_ui_language():
+    """The Windows UI language id (LANGID), or None off Windows or when it cannot be read."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes  # only on this fallback path
+        return ctypes.windll.kernel32.GetUserDefaultUILanguage()
+    except Exception:
+        return None
 
 
 class BridgeError(Exception):
@@ -739,11 +782,7 @@ class Bridge:
             raise BridgeError("antigravity_unavailable", 503,
                               "Antigravity sessions can be opened only when the Bridge runs as the Antigravity App sidecar")
         body: dict[str, Any] = {
-            "prompt": [{"text": (
-                f"[agent-bridge] 本会话由 {opened_by} 经 Agent Bridge 开启，Peer 名 {peer}，工作目录 {cwd}。"
-                "这一句不是用户本人输入的；任务会以 Bridge 消息送达，收到后在这个工作目录里处理，"
-                "并用 send_message 回复发件人。"
-            )}],
+            "prompt": [{"text": TEXT[lang()]["opening"].format(opened_by=opened_by, peer=peer, cwd=cwd)}],
             "title": peer,
         }
         project_id = os.environ.get("ANTIGRAVITY_PROJECT_ID")

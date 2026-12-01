@@ -4,12 +4,17 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.1.9] - 2026-12-02
+
 ### Added
-- README restructured for first-time visitors (screenshots, architecture diagram, quick start), with a Simplified Chinese translation (`README.zh.md`).
-- `CHANGELOG.md`, `CONTRIBUTING.md` and GitHub issue templates.
+- Full English and Simplified Chinese bilingual support across the repository:
+  - Web dashboard i18n (`?lang=en|zh`, `localStorage`, browser language auto-detect, and header toggle) with matching English and Chinese README screenshots.
+  - Simplified Chinese counterparts (`*.zh.md`) with top language switchers for `README`, `CONTRIBUTING`, and all four integration READMEs, plus bilingual GitHub issue templates.
+  - `AGENT_BRIDGE_LANG=en|zh` (with OS locale fallback, including Windows UI language detection) for runtime-injected envelopes and hints across hooks, relay, Codex push, dsh, and Claude Code mod.
+- `CHANGELOG.md`, `CONTRIBUTING.md`, and `.github/ISSUE_TEMPLATE/`.
 
 ### Changed
-- CI runs on Ubuntu and Windows with Python 3.11 and 3.13, plus the dsh plugin's Node tests.
+- CI expanded to Ubuntu + Windows (Python 3.11 & 3.13) plus dsh plugin Node 20 & 22 tests; fixed POSIX test permissions, Linux zombie PID detection, and Node 20 test discovery.
 
 ## [0.1.8] - 2026-12-01
 
@@ -95,5 +100,6 @@ All notable changes to this project are documented here. The format follows [Kee
 - Claude Code plugin with an in-process mod, and Antigravity hooks.
 - `agent-bridge-wake` helper, `scripts/start-bridge.ps1`, [ADR-0001](docs/adr/0001-no-cli-wrapping-or-cold-wakeup.md) and GitHub CI.
 
-[Unreleased]: https://github.com/LingXuanYin/agent-bridge/compare/v0.1.8...HEAD
+[Unreleased]: https://github.com/LingXuanYin/agent-bridge/compare/v0.1.9...HEAD
+[0.1.9]: https://github.com/LingXuanYin/agent-bridge/releases/tag/v0.1.9
 [0.1.8]: https://github.com/LingXuanYin/agent-bridge/releases/tag/v0.1.8

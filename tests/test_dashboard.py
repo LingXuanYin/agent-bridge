@@ -32,6 +32,15 @@ PAUSE_WIRING = ("/api/pauses", "/api/pauses/resume", "pair_paused", "pair_resume
 # An attribute or CSS url() that loads from another origin, including protocol-relative "//host".
 EXTERNAL_LOAD = re.compile(r"""(?:src|href|action|poster|data)\s*=\s*["']?\s*(?:https?:)?//""", re.IGNORECASE)
 CSS_URL_LOAD = re.compile(r"""url\(\s*["']?\s*(?:https?:)?//""", re.IGNORECASE)
+# Chinese in either table: CJK ideographs, CJK punctuation and fullwidth forms.
+CJK = re.compile(r"[　-〿㐀-鿿＀-￯]")
+CJK_ANY = CJK
+# The spec's Chinese UI words and their English labels (plain product English, no internal jargon).
+EN_EQUIVALENTS = {
+    "全部": "All", "未收到": "Not received", "恢复": "Resume", "发送": "Send", "待接收": "Pending",
+    "已送达": "Delivered", "已收到": "Received", "需要处理": "Needs attention", "图谱": "Graph",
+    "关系图": "Network", "时间线": "Timeline",
+}
 # The one outbound reference: the README link (an <a> the user clicks, not a load). It is defined once in the script.
 README_URL = "https://github.com/LingXuanYin/agent-bridge#readme"
 # Plain-Chinese first-run, advisor and send-error wording (empty states, 只读顾问 note, Bridge error mapping).
@@ -132,24 +141,91 @@ def _run_node(program: str) -> dict:
     return json.loads(result.stdout)
 
 
+def _i18n_block(served: str) -> str:
+    # The dictionary, t() and lookup(): one block between two markers, so it runs alone under node.
+    return _js_span(served, "var I18N", "// ---- end i18n")
+
+
+def _tables(live: LiveServer) -> dict:
+    _, _, served = _served_root(live)
+    return _run_node(_i18n_block(served) + "\nconsole.log(JSON.stringify(I18N));")
+
+
 @pytest.mark.skipif(NODE is None, reason="node is not on PATH")
-def test_error_text_maps_codes_then_detail_then_code(live: LiveServer) -> None:
-    # Run the page's own errorText (the send and resume paths) under node, not just check that it is spelled in the file.
+@pytest.mark.parametrize(("lang", "expected"), [
+    ("zh", {"mapped": "找不到这个会话，它可能已关闭", "detail": "bad field", "code": "invalid_argument", "nonJson": "请求失败（HTTP 502）"}),
+    ("en", {"mapped": "Session not found; it may have closed", "detail": "bad field", "code": "invalid_argument", "nonJson": "Request failed (HTTP 502)"}),
+])
+def test_error_text_maps_codes_then_detail_then_code(live: LiveServer, lang: str, expected: dict) -> None:
+    # Run the page's own errorText (the send and resume paths) under node, in each language.
     _, _, served = _served_root(live)
     snippet = _js_span(served, "var SEND_ERRORS", "function networkErrorText")
-    program = snippet + "\nconsole.log(JSON.stringify({" + ", ".join([
+    program = _i18n_block(served) + f"\nLANG = '{lang}';\n" + snippet + "\nconsole.log(JSON.stringify({" + ", ".join([
         "mapped: errorText({status: 409}, {error: 'peer_not_found', detail: 'x'})",
         "detail: errorText({status: 400}, {error: 'invalid_argument', detail: 'bad field'})",
         "code: errorText({status: 400}, {error: 'invalid_argument', detail: ''})",
         "nonJson: errorText({status: 502}, null)",
     ]) + "}));"
-    got = _run_node(program)
-    assert got == {
-        "mapped": "找不到这个会话，它可能已关闭",
-        "detail": "bad field",
-        "code": "invalid_argument",
-        "nonJson": "请求失败（HTTP 502）",
-    }
+    assert _run_node(program) == expected
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not on PATH")
+def test_i18n_tables_have_the_same_keys_and_match_their_language(live: LiveServer) -> None:
+    table = _tables(live)
+    en, zh = table["en"], table["zh"]
+    assert sorted(key for key in en if not key.endswith(".one")) == sorted(zh)  # ".one" is English-only singular
+    assert [key for key in en if CJK.search(en[key])] == []  # English values carry no Chinese
+    # A Chinese value that differs from its English one must contain Chinese; shared values are product names.
+    assert [key for key in zh if zh[key] != en[key] and not CJK.search(zh[key])] == []
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not on PATH")
+def test_spec_chinese_labels_have_their_plain_english_equivalents(live: LiveServer) -> None:
+    table = _tables(live)
+    for zh_word, en_word in EN_EQUIVALENTS.items():
+        keys = [key for key, value in table["zh"].items() if value == zh_word]
+        assert keys, zh_word
+        assert [table["en"][key] for key in keys] == [en_word] * len(keys), zh_word
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not on PATH")
+def test_every_key_the_page_references_exists_in_both_tables(live: LiveServer) -> None:
+    _, _, served = _served_root(live)
+    table = _tables(live)
+    code = served.replace(_i18n_block(served), "")
+    refs = {key for key in re.findall(r"""'([a-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+)'""", code) if not key.startswith("agentBridge.")}
+    refs |= set(re.findall(r'data-i18n(?:-aria|-title|-ph)?="([^"]+)"', code))
+    refs |= {"status.busy", "status.idle", "status.offline", "dlv.pending", "dlv.delivered", "dlv.acked",
+             "launch.launched", "launch.registered", "launch.timeout", "launch.failed"}  # looked up by a computed key
+    assert sorted(refs - set(table["en"])) == []
+    assert sorted(refs - set(table["zh"])) == []
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not on PATH")
+def test_t_fills_placeholders_and_falls_back_to_english(live: LiveServer) -> None:
+    _, _, served = _served_root(live)
+    program = (_i18n_block(served) + "\nLANG = 'zh'; var zh = [t('time.min', {n: 3}), t('pause.text', {pair: 'A ↔ B'})];"
+               "\nLANG = 'en'; var en = [t('time.min', {n: 3}), t('no.such.key')];"
+               "\nconsole.log(JSON.stringify({zh: zh, en: en}));")
+    assert _run_node(program) == {"zh": ["3 分钟前", "A ↔ B 来回太快，已自动暂停"], "en": ["3 min ago", "no.such.key"]}
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not on PATH")
+def test_en_singular_counts_use_the_one_forms(live: LiveServer) -> None:
+    _, _, served = _served_root(live)
+    program = (_i18n_block(served) + "\nLANG = 'en'; var out = [t('jump.new', {n: 1}), t('unread.title', {n: 1}), t('jump.new', {n: 2})];"
+               "\nconsole.log(JSON.stringify(out));")
+    one, unread, plural = _run_node(program)
+    assert one == "1 new message ↓" and "messages" not in one
+    assert unread == "1 message not yet received"
+    assert plural == "2 new messages ↓"
+
+
+def test_page_outside_the_dictionary_has_no_chinese_except_the_toggle(live: LiveServer) -> None:
+    _, _, served = _served_root(live)
+    code = served.replace(_i18n_block(served), "")
+    assert set(CJK_ANY.findall(code)) <= {"中"}  # the 中 / EN toggle label is the only Chinese outside the tables
+    assert 'id="lang-toggle"' in served and "agentBridge.lang" in served and "navigator.language" in served
 
 
 @pytest.mark.skipif(NODE is None, reason="node is not on PATH")

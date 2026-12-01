@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -15,6 +16,7 @@ import pytest
 from agent_bridge import codex_push
 from agent_bridge.service import _pair_key
 
+CJK = r"[\u3000-\u303f\u4e00-\u9fff\uff00-\uffef]"  # CJK ideographs, CJK punctuation, fullwidth forms
 ROOT = Path(__file__).resolve().parents[1]
 HOOK = ROOT / "integrations" / "codex" / "hooks" / "codex_hook.py"
 PEER = "codex-a"
@@ -91,7 +93,9 @@ def delivery(bridge, message_id, peer=PEER) -> str:
     return next(d["state"] for d in bridge.get_message(message_id)["deliveries"] if d["peer"] == peer)
 
 
-def test_push_argv_is_exact_token_only_in_env_and_the_message_is_acked(make_bridge, tmp_path, push_meta, fake_codex):
+def test_push_argv_is_exact_token_only_in_env_and_the_message_is_acked(make_bridge, tmp_path, push_meta, fake_codex,
+                                                                       monkeypatch):
+    monkeypatch.setenv("AGENT_BRIDGE_LANG", "zh")
     bridge = make_bridge()
     register(bridge, tmp_path, meta=push_meta)
 
@@ -102,7 +106,7 @@ def test_push_argv_is_exact_token_only_in_env_and_the_message_is_acked(make_brid
 
     message_id = run(main())
     (call,) = fake_codex()
-    text = f"[agent-bridge] alpha · {message_id}\n请看 spec 第 6 节\n" + codex_push.TAIL_ONE.format(
+    text = f"[agent-bridge] alpha · {message_id}\n请看 spec 第 6 节\n" + codex_push.TEXT["zh"]["tail_one"].format(
         peer=PEER, to="alpha", id=message_id)
     assert call["argv"] == [push_meta["push"]["codex"], "queue", "--remote", "ws://127.0.0.1:17799", "--remote-auth-token-env",
                             "AGENT_BRIDGE_CODEX_TOKEN", "--thread", "thread-1", "--message", text, "--resume"]
@@ -244,7 +248,9 @@ def test_no_running_loop_means_no_push_and_the_message_stays_pending(make_bridge
     assert fake_codex() == [] and delivery(bridge, message["id"]) == "pending"
 
 
-def test_push_text_names_the_sender_and_the_message_in_its_reply_line(make_bridge, tmp_path, push_meta, fake_codex):
+def test_push_text_names_the_sender_and_the_message_in_its_reply_line(make_bridge, tmp_path, push_meta, fake_codex,
+                                                                     monkeypatch):
+    monkeypatch.setenv("AGENT_BRIDGE_LANG", "zh")
     bridge = make_bridge()
     register(bridge, tmp_path, meta=push_meta)
 
@@ -259,17 +265,29 @@ def test_push_text_names_the_sender_and_the_message_in_its_reply_line(make_bridg
     assert "to='alpha'" in text and f"reply_to='{message_id}'" in text and f"from_peer='{PEER}'" in text
 
 
-def test_envelope_cuts_a_long_body_and_says_so():
+def test_envelope_cuts_a_long_body_and_says_so(monkeypatch):
+    monkeypatch.setenv("AGENT_BRIDGE_LANG", "zh")
     body = "x" * 9000
     text = codex_push.envelope("msg_1", "alpha", body, PEER)
     assert "x" * 8000 in text and "x" * 8001 not in text
     assert "/api/messages/msg_1" in text
-    assert text.endswith(codex_push.TAIL_ONE.format(peer=PEER, to="alpha", id="msg_1"))
+    assert text.endswith(codex_push.TEXT["zh"]["tail_one"].format(peer=PEER, to="alpha", id="msg_1"))
 
 
-def test_tail_matches_the_hook_tail():
+def test_envelope_is_english_when_the_language_is_en(monkeypatch):
+    monkeypatch.setenv("AGENT_BRIDGE_LANG", "en")
+    text = codex_push.envelope("msg_1", "alpha", "x" * 9000, PEER)
+    assert text.startswith("[agent-bridge] alpha · msg_1\n" + "x" * 8000 + "\n(the body is over 8000 characters")
+    assert "/api/messages/msg_1" in text
+    assert text.endswith(f"To reply, use the MCP tool send_message(from_peer='{PEER}', to='alpha', body=..., "
+                         "reply_to='msg_1'). If no reply is needed, do not just say \"received\".")
+    assert not re.search(CJK, text)
+
+
+def test_tail_matches_the_hook_tail_in_both_languages():
     hook = load_hook()
-    assert codex_push.TAIL == hook.TAIL and codex_push.TAIL_ONE == hook.TAIL_ONE
+    for language in ("en", "zh"):
+        assert codex_push.TEXT[language]["tail_one"] == hook.TEXT[language]["tail_one"]
 
 
 def test_run_queue_reports_an_unreadable_token_without_running_codex(tmp_path, fake_codex):

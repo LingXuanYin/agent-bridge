@@ -1,5 +1,5 @@
-name: Feature request
-description: Suggest an improvement or a new integration.
+name: Feature request / 功能建议
+description: Suggest an improvement or a new integration. / 提出改进建议或新的集成。
 title: "[Feature]: "
 labels: ["enhancement"]
 body:
@@ -7,29 +7,33 @@ body:
     attributes:
       value: |
         The Bridge is deliberately small and local: it listens on `127.0.0.1` only and never wraps or launches the host tools (see the ADRs in `docs/adr`). Requests that stay inside those boundaries are the easiest to accept.
+
+        Bridge 刻意保持小而本地：它只监听 `127.0.0.1`，从不包装或启动宿主工具（见 `docs/adr` 里的 ADR）。在这些边界之内的请求最容易被接受。
+
+        English or 中文 are both fine. / 用英文或中文填写都可以。
   - type: textarea
     id: problem
     attributes:
-      label: Problem
-      description: What are you trying to do, and what gets in the way today?
+      label: Problem / 问题
+      description: What are you trying to do, and what gets in the way today? / 你想做什么，现在卡在哪里？
     validations:
       required: true
   - type: textarea
     id: proposal
     attributes:
-      label: Proposed solution
-      description: What would you like to happen? Sketches of commands, MCP tools or dashboard changes are welcome.
+      label: Proposed solution / 建议的方案
+      description: What would you like to happen? Sketches of commands, MCP tools or dashboard changes are welcome. / 你希望发生什么？欢迎附上命令、MCP 工具或仪表盘改动的草图。
     validations:
       required: true
   - type: textarea
     id: alternatives
     attributes:
-      label: Alternatives considered
-      description: Workarounds you use now, or other designs you thought about.
+      label: Alternatives considered / 考虑过的其他办法
+      description: Workarounds you use now, or other designs you thought about. / 你现在用的变通办法，或想过的其他设计。
   - type: dropdown
     id: area
     attributes:
-      label: Area
+      label: Area / 涉及的部分
       multiple: true
       options:
         - Bridge server or API
@@ -45,4 +49,4 @@ body:
   - type: textarea
     id: context
     attributes:
-      label: Additional context
+      label: Additional context / 补充信息

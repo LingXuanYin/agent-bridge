@@ -30,6 +30,22 @@ type Ctx = {
 const enc = encodeURIComponent
 const str = (v: unknown): string | undefined => (typeof v === 'string' && v.trim() !== '' ? v.trim() : undefined)
 
+// Runtime text in English or Chinese. AGENT_BRIDGE_LANG (starts with zh or en, regional forms like zh-CN accepted;
+// any other value falls through) is read through the engine's env; otherwise the locale Intl reports decides
+// (zh when it starts with zh).
+const TEXT = {
+  en: { expand: '  (Ctrl+O to expand)' },
+  zh: { expand: '  (Ctrl+O 展开)' },
+} as const
+async function langOf($: EngineInterface): Promise<'zh' | 'en'> {
+  const value = (str(await $.env.get('AGENT_BRIDGE_LANG')) ?? '').toLowerCase()
+  if (value.startsWith('zh')) return 'zh'
+  if (value.startsWith('en')) return 'en'
+  let locale = ''
+  try { locale = Intl.DateTimeFormat().resolvedOptions().locale || '' } catch { locale = '' }
+  return locale.toLowerCase().startsWith('zh') ? 'zh' : 'en'
+}
+
 async function readJson($: EngineInterface, path: string): Promise<any> {
   try {
     if (!(await $.fs.exists(path))) return undefined
@@ -379,7 +395,7 @@ export const register: Register = (on) => {
 
   // Render Bridge deliveries as `Message from <Bridge sender>`. A forwarded one (origin peer) is drawn whole, its
   // label included; a prompt.submit fallback (origin plugin) keeps the engine's plugin label above this row.
-  on('ui.render', { component: 'UserMessage' }, ($, e, next) => {
+  on('ui.render', { component: 'UserMessage' }, async ($, e, next) => {
     const origin = e.props.origin
     const ours = origin.kind === 'plugin'
       ? origin.name === 'agent-bridge' || origin.name.startsWith('agent-bridge@')
@@ -388,13 +404,14 @@ export const register: Register = (on) => {
     const items = parseDelivered(e.props.text)
     if (items.length === 0) return next(e)
     const { Box, Text } = $.ui.resolve(e)
+    const tx = TEXT[await langOf($)]
     if (!e.props.isExpanded) {
       return h(
         Box,
         { flexDirection: 'column' },
         ...items.map(item => {
           const p = previewLine(item.body)
-          const suffix = p.truncated ? '  (Ctrl+O 展开)' : ''
+          const suffix = p.truncated ? tx.expand : ''
           return h(
             Box,
             { flexDirection: 'row' },

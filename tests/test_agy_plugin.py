@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -26,6 +27,7 @@ PYTHON = sys.executable
 PEER = "agy-test"
 CONV = "conv-main"
 EVENTS = ("SessionStart", "PreInvocation", "Stop")
+CJK = r"[\u3000-\u303f\u4e00-\u9fff\uff00-\uffef]"  # CJK ideographs, CJK punctuation, fullwidth forms
 
 
 def run_hook(event, workspace, base_url, conv=CONV, env_extra=None, **fields):
@@ -42,7 +44,8 @@ def run_hook(event, workspace, base_url, conv=CONV, env_extra=None, **fields):
                     "fullyIdle": True, "continuationActive": False}
     payload |= fields
     # A bare environment on purpose: the hook must not depend on what the shell exports (proxies, SSL, ...).
-    env = {"PATH": os.environ.get("PATH", ""), "AGENT_BRIDGE_URL": base_url}
+    # The language is pinned, so the same assertions hold on an English runner and on a Chinese machine.
+    env = {"PATH": os.environ.get("PATH", ""), "AGENT_BRIDGE_URL": base_url, "AGENT_BRIDGE_LANG": "zh"}
     if env_extra:
         env.update(env_extra)
     return subprocess.run([PYTHON, str(HOOK), event], input=json.dumps(payload).encode("utf-8"),
@@ -122,6 +125,49 @@ def test_pre_invocation_injects_a_message_and_auto_acks(live, workspace):
         assert delivery_state(client, msg_id) == "acked" and peer_row(client)["status"] == "busy"
 
 
+def test_pre_invocation_injects_english_text_when_the_language_is_en(live, workspace):
+    with live.client() as client:
+        msg_id = send(client, PEER, "This is one message")
+        text = injected_text(hook_json(run_hook("PreInvocation", workspace, live.base_url,
+                                                env_extra={"AGENT_BRIDGE_LANG": "en"})))
+        assert msg_id in text and "from human" in text and "This is one message" in text
+        assert f"--- {msg_id} · from human" in text and "(peer agy-test)" in text
+        assert f"send_message(from_peer='{PEER}', to=<from>, body=..., reply_to=<id>)" in text
+        assert "do not just say \"received\"" in text
+        assert not re.search(CJK, text)
+        assert delivery_state(client, msg_id) == "acked"
+
+
+@pytest.mark.parametrize("env_value, locale_name, windows_ui, expected", [
+    ("zh", "en_US", None, "zh"),                     # the variable wins over the OS
+    ("en", "zh_CN", 0x0804, "en"),
+    ("fr", "zh_CN", None, "zh"),                     # any other value falls through to the OS locale
+    ("", "zh_CN.UTF-8", None, "zh"),                 # empty counts as unset: the locale decides
+    (None, "zh_CN", None, "zh"),
+    (None, "en_US", None, "en"),
+    (None, None, 0x0804, "zh"),                      # Windows: no zh locale name, but the UI language is Chinese
+    (None, "Chinese (Simplified)_China", 0x0804, "zh"),
+    (None, None, 0x0409, "en"),
+    (None, None, None, "en"),
+])
+def test_lang_follows_the_variable_then_the_os_locale(monkeypatch, env_value, locale_name, windows_ui, expected):
+    hook = load_hook_module()
+    monkeypatch.delenv("AGENT_BRIDGE_LANG", raising=False)
+    if env_value is not None:
+        monkeypatch.setenv("AGENT_BRIDGE_LANG", env_value)
+    monkeypatch.setattr(hook.locale, "getlocale", lambda *args, **kwargs: (locale_name, None))
+    monkeypatch.setattr(hook, "windows_ui_language", lambda: windows_ui)
+    assert hook.lang() == expected
+
+
+def load_hook_module():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("agy_hook_under_test", HOOK)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def test_stop_continues_for_a_pending_message_and_the_next_invocation_shows_it(live, workspace):
     with live.client() as client:
         register_peer(client, CONV, "busy")
@@ -153,8 +199,19 @@ def load_relay():
     return module
 
 
+def test_relay_hint_is_english_when_the_language_is_en(monkeypatch):
+    relay = load_relay()
+    monkeypatch.setenv("AGENT_BRIDGE_LANG", "en")
+    text = relay.format_message({"id": "msg_1", "from": "human", "body": "hi"}, "agy-test")
+    assert text == ("[agent-bridge] human · msg_1\nhi\n(This is a Bridge message, not typed by the user. To reply, call "
+                    "MCP send_message(from_peer='agy-test', to='human', reply_to='msg_1'). If no reply is needed, "
+                    "do not just say \"received\".)")
+    assert not re.search(CJK, text)
+
+
 def test_relay_delivers_app_messages_with_agentapi_and_acks_only_on_success(live, monkeypatch):
     relay = load_relay()
+    monkeypatch.setenv("AGENT_BRIDGE_LANG", "zh")
     monkeypatch.setattr(relay, "BRIDGE", live.base_url)
     monkeypatch.setattr(relay, "WAIT_SEC", 1)
     sent = []
@@ -476,7 +533,7 @@ def test_wake_wait_default_dir_is_the_home_folder_unless_overridden(monkeypatch,
 def test_plugin_files_have_the_documented_shapes():
     manifest = json.loads((PLUGIN / "plugin.json").read_text(encoding="utf-8"))
     assert {key: manifest[key] for key in ("name", "version", "license")} == {
-        "name": "agent-bridge", "version": "0.1.8", "license": "MIT"}
+        "name": "agent-bridge", "version": "0.1.9", "license": "MIT"}
     assert manifest["description"]
     mcp = json.loads((PLUGIN / "mcp_config.json").read_text(encoding="utf-8"))
     assert mcp == {"mcpServers": {"agent-bridge": {"url": "http://127.0.0.1:7788/mcp"}}}

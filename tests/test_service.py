@@ -7,6 +7,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import socket
 import threading
 import time
@@ -18,6 +19,8 @@ import pytest
 
 from agent_bridge import claude_sessions, config, service
 from agent_bridge.service import BridgeError
+
+CJK = r"[\u3000-\u303f\u4e00-\u9fff\uff00-\uffef]"  # CJK ideographs, CJK punctuation, fullwidth forms
 
 
 async def until(predicate, timeout: float = 2.0) -> None:
@@ -1426,7 +1429,9 @@ def connect_stub(status: int, answer: bytes):
 
 
 @pytest.mark.anyio
-async def test_launch_antigravity_registers_the_conversation_sends_the_task_and_records_it(bridge, app_sidecar):
+async def test_launch_antigravity_registers_the_conversation_sends_the_task_and_records_it(bridge, app_sidecar,
+                                                                                         monkeypatch):
+    monkeypatch.setenv("AGENT_BRIDGE_LANG", "zh")
     launch = await bridge.launch_antigravity("agy-lead", "agy-helper", "/workspace/app", task="review it", model="m1")
     assert launch["status"] == "registered" and launch["handle"] == "conv-new-1" and launch["alive"] is True
     assert launch["runtime"] == "antigravity" and launch["opened_by"] == "agy-lead"
@@ -1439,6 +1444,19 @@ async def test_launch_antigravity_registers_the_conversation_sends_the_task_and_
     message = bridge.get_message(launch["task_message_id"])
     assert (message["from"], message["to"], message["body"]) == ("agy-lead", "agy-helper", "review it")
     assert message["deliveries"][0]["state"] == "pending"
+
+
+@pytest.mark.anyio
+async def test_launch_antigravity_opening_is_english_when_the_language_is_en(bridge, app_sidecar, monkeypatch):
+    monkeypatch.setenv("AGENT_BRIDGE_LANG", "en")
+    await bridge.launch_antigravity("agy-lead", "agy-helper", "/workspace/app")
+    [call] = app_sidecar
+    text = call["body"]["prompt"][0]["text"]
+    assert text == ("[agent-bridge] This session was opened by agy-lead through Agent Bridge, with peer name agy-helper "
+                    "and working directory /workspace/app. This line is not typed by the user. The task arrives as a "
+                    "Bridge message; when it does, handle it in this working directory and reply to the sender with "
+                    "send_message.")
+    assert not re.search(CJK, text)
 
 
 @pytest.mark.anyio

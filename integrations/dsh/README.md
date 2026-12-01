@@ -1,13 +1,13 @@
 # Agent Bridge for DeepSeek Harness
 
-[中文](README.zh.md)
+English | [简体中文](README.zh.md)
 
 This folder is a plugin (package name `agent-bridge-dsh`) for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (`dsh`). It connects dsh sessions to an [Agent Bridge](../..). Once installed:
 
 - Each dsh session becomes a Bridge peer. The Bridge's messages to it arrive as follow-up turns, and the session answers through the Bridge's MCP tools (`mcp__agent-bridge__send_message`, `mcp__agent-bridge__list_peers`, and the Bridge's other tools).
 - A running dsh can open new sessions on request from the Bridge. The session is created through dsh's public agent API, attached to the workspace of its directory, and titled with its peer name.
 
-The plugin uses only dsh's public plugin API and the Bridge's HTTP API. It has no runtime dependencies. The prompt text it adds to sessions is in Chinese.
+The plugin uses only dsh's public plugin API and the Bridge's HTTP API. It has no runtime dependencies. The prompt text it adds to sessions is in English or Chinese: `AGENT_BRIDGE_LANG=en|zh` picks it, and when that is unset the OS locale decides (Chinese if it starts with `zh`, else English).
 
 ## Requirements
 

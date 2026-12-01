@@ -1,5 +1,7 @@
 # Contributing to Agent Bridge
 
+English | [简体中文](CONTRIBUTING.zh.md)
+
 Thanks for helping. Bug reports and feature requests go through the [issue templates](https://github.com/LingXuanYin/agent-bridge/issues/new/choose). For a code change, open an issue first if it is more than a small fix, so we can agree on the direction before you spend time on it.
 
 ## Development setup
@@ -88,5 +90,5 @@ chore: add GitHub CI and public repository metadata
 ## Pull requests
 
 - Keep a PR to one change. Add or update tests; the Python suite should stay green on both Ubuntu and Windows.
-- Update the README, the integration README and the CHANGELOG when behavior, commands or environment variables change. Keep `README.md` and `README.zh.md` in step.
+- Update the README, the integration README and the CHANGELOG when behavior, commands or environment variables change. Keep `README.md` and `README.zh.md` in step, and every other English / Chinese pair (`*.zh.md`) too.
 - The Bridge's boundaries (loopback only, no wrapping or launching host CLIs except the documented `ask_advisor` exception, no use of host IPC credentials) are deliberate. A change that moves them needs an ADR.

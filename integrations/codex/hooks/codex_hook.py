@@ -8,6 +8,7 @@ A sibling of .agents/plugins/agent-bridge/scripts/agy_hook.py; the helpers are c
 
 import http.client
 import json
+import locale
 import os
 import re
 import sys
@@ -20,10 +21,53 @@ EVENTS = ("SessionStart", "UserPromptSubmit", "Stop")
 LIMIT = 6000     # cap on the injected text
 PULL_LIMIT = 10  # one pull marks at most this many delivered; each gets a block, so each is shown and acked
 UNSAFE = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
-HEAD = "[agent-bridge] 你（Peer {peer}）收到 {n} 条新消息。这是 Bridge 的投递，不是用户输入。"
-TAIL = "回复用 MCP 工具 send_message(from_peer='{peer}', to=<from>, body=..., reply_to=<id>)；不需要接话就不要回「收到」。"
-TAIL_ONE = ("回复用 MCP 工具 send_message(from_peer='{peer}', to='{to}', body=..., reply_to='{id}')；"
-            "不需要接话就不要回「收到」。")  # one message in the batch: the reply line names it
+# Runtime text in English or Chinese (see lang()). The envelope and the ids never change.
+# tail_one: the reply line when the batch is one message (the one that names it); tail: several messages.
+TEXT = {
+    "en": {
+        "head": "[agent-bridge] You (peer {peer}) received {n} new message(s). This is delivery from the Bridge, not user input.",
+        "tail": "To reply, use the MCP tool send_message(from_peer='{peer}', to=<from>, body=..., reply_to=<id>). If no reply is needed, do not just say \"received\".",
+        "tail_one": "To reply, use the MCP tool send_message(from_peer='{peer}', to='{to}', body=..., reply_to='{id}'). If no reply is needed, do not just say \"received\".",
+        "meta": "--- {id} · from {sender} · summary: {summary}",
+        "not_inlined": "\n(body not inlined)",
+    },
+    "zh": {
+        "head": "[agent-bridge] 你（Peer {peer}）收到 {n} 条新消息。这是 Bridge 的投递，不是用户输入。",
+        "tail": "回复用 MCP 工具 send_message(from_peer='{peer}', to=<from>, body=..., reply_to=<id>)；不需要接话就不要回「收到」。",
+        "tail_one": "回复用 MCP 工具 send_message(from_peer='{peer}', to='{to}', body=..., reply_to='{id}')；不需要接话就不要回「收到」。",
+        "meta": "--- {id} · 来自 {sender} · 摘要: {summary}",
+        "not_inlined": "\n（正文未内联）",
+    },
+}
+
+
+def windows_ui_language():
+    """The Windows UI language id (LANGID), or None off Windows or when it cannot be read."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes  # only on this fallback path
+        return ctypes.windll.kernel32.GetUserDefaultUILanguage()
+    except Exception:
+        return None
+
+
+def lang():
+    """"zh" or "en": AGENT_BRIDGE_LANG when set (starts with zh or en, regional forms like zh-CN accepted; any other value falls through), else the OS
+    locale (zh when it starts with zh, on Windows also LANG_CHINESE as the UI language). Never raises."""
+    value = os.environ.get("AGENT_BRIDGE_LANG", "").strip().lower()
+    if value.startswith("zh"):
+        return "zh"
+    if value.startswith("en"):
+        return "en"
+    try:
+        name = locale.getlocale()[0] or ""
+    except Exception:
+        name = ""
+    if name.lower().startswith("zh"):
+        return "zh"
+    ui = windows_ui_language()
+    return "zh" if ui is not None and (ui & 0x3FF) == 0x04 else "en"  # 0x04 = primary language id of Chinese
 
 
 PUSH_ENV = ("AGENT_BRIDGE_CODEX_REMOTE", "AGENT_BRIDGE_CODEX_TOKEN_FILE", "AGENT_BRIDGE_CODEX_BIN")
@@ -73,32 +117,33 @@ def one(value):
     return " ".join(str(value or "").split())
 
 
-def block(m, body=None):
+def block(m, tx, body=None):
     """Meta line and refs, then the body when given (a short block has no body)."""
     refs = ", ".join(one(ref) for ref in m.get("refs") or [])[:200]
-    lines = [f"--- {m.get('id')} · 来自 {one(m.get('from'))} · 摘要: {one(m.get('summary'))}"]
+    lines = [tx["meta"].format(id=m.get("id"), sender=one(m.get("from")), summary=one(m.get("summary")))]
     if refs:
         lines.append(f"refs: {refs}")
     return "\n".join(lines + ([body] if body is not None else []))
 
 
-def tail(peer, msgs):
+def tail(peer, msgs, tx):
     """The reply line: concrete when the batch is one message, generic for several."""
     if len(msgs) == 1:
-        return TAIL_ONE.format(peer=peer, to=one(msgs[0].get("from")), id=one(msgs[0].get("id")))
-    return TAIL.format(peer=peer)
+        return tx["tail_one"].format(peer=peer, to=one(msgs[0].get("from")), id=one(msgs[0].get("id")))
+    return tx["tail"].format(peer=peer)
 
 
 def render(msgs, peer):
     """Header, then one block per message: its full body while the whole text fits LIMIT, else a short block."""
-    shorts = [block(m) + ("\n（正文未内联）" if m.get("body") else "") for m in msgs]
+    tx = TEXT[lang()]
+    shorts = [block(m, tx) + (tx["not_inlined"] if m.get("body") else "") for m in msgs]
     blocks = list(shorts)
 
     def text():
-        return "\n".join([HEAD.format(peer=peer, n=len(msgs)), *blocks, tail(peer, msgs)])
+        return "\n".join([tx["head"].format(peer=peer, n=len(msgs)), *blocks, tail(peer, msgs, tx)])
 
     for i, m in enumerate(msgs):
-        blocks[i] = block(m, str(m.get("body") or ""))
+        blocks[i] = block(m, tx, str(m.get("body") or ""))
         if len(text()) > LIMIT:
             blocks[i] = shorts[i]
     return text()[:LIMIT]

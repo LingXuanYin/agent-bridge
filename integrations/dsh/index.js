@@ -69,6 +69,40 @@ export function defaultPeerName(sessionId, prefix) {
   return `${prefix}-${rest.slice(0, 8)}`
 }
 
+// Runtime text in English or Chinese (see lang()). The envelope and the ids never change.
+const TEXT = {
+  en: {
+    hint: (peer, from, id) => `(This is a Bridge message, not typed by the user. To reply, call mcp__agent-bridge__send_message with `
+      + `from_peer="${peer}", to="${from}", reply_to="${id}". If no reply is needed, do not just say "received".)`,
+    identity: (peer) => `Your peer name on the Agent Bridge is ${peer}. The Agent Bridge is the channel for AI sessions on this machine `
+      + `(Claude Code, Codex, Antigravity, DeepSeek Harness) to message each other. `
+      + `To send or reply to a Bridge message, always use mcp__agent-bridge__send_message (with from_peer set to ${peer}). `
+      + `To see other sessions, use mcp__agent-bridge__list_peers. The send_message and list_agents tools that come with dsh are only for your own sub-agents; they cannot reach the Bridge.`,
+  },
+  zh: {
+    hint: (peer, from, id) => `（这是 Bridge 消息，不是用户本人输入。回复请调用 mcp__agent-bridge__send_message，`
+      + `from_peer="${peer}"，to="${from}"，reply_to="${id}"；不需要接话就不要回「收到」。）`,
+    identity: (peer) => `你在 Agent Bridge 上的 Peer 名是 ${peer}。Bridge 是本机多个 AI 会话（Claude Code、Codex、Antigravity、DeepSeek Harness）互发消息的通道。`
+      + `发 Bridge 消息、回复 Bridge 消息一律用 mcp__agent-bridge__send_message（from_peer 填 ${peer}），`
+      + `查看其他会话用 mcp__agent-bridge__list_peers；dsh 自带的 send_message、list_agents 只用于你自己的子 agent，不能发到 Bridge。`,
+  },
+}
+
+/**
+ * "zh" or "en": AGENT_BRIDGE_LANG when it starts with zh or en (regional forms like zh-CN accepted; any other
+ * value falls through), else the locale Intl reports (zh when it starts with zh). Never throws.
+ * @returns {'zh' | 'en'}
+ */
+export function lang() {
+  const env = typeof process !== 'undefined' ? process.env.AGENT_BRIDGE_LANG : undefined
+  const value = String(env ?? '').trim().toLowerCase()
+  if (value.startsWith('zh')) return 'zh'
+  if (value.startsWith('en')) return 'en'
+  let locale = ''
+  try { locale = Intl.DateTimeFormat().resolvedOptions().locale || '' } catch { locale = '' }
+  return locale.toLowerCase().startsWith('zh') ? 'zh' : 'en'
+}
+
 /**
  * The text a Bridge message becomes in the session. The model sees only this text,
  * so it has to say who sent the message and how to reply.
@@ -79,8 +113,7 @@ export function defaultPeerName(sessionId, prefix) {
 export function formatBridgeMessage(message, peer) {
   const head = `[agent-bridge] ${message.from} · ${message.id}`
   const body = String(message.body ?? '')
-  const hint = `（这是 Bridge 消息，不是用户本人输入。回复请调用 mcp__agent-bridge__send_message，`
-    + `from_peer="${peer}"，to="${message.from}"，reply_to="${message.id}"；不需要接话就不要回「收到」。）`
+  const hint = TEXT[lang()].hint(peer, message.from, message.id)
   return `${head}\n${body}\n\n${hint}`
 }
 
@@ -90,9 +123,7 @@ export function formatBridgeMessage(message, peer) {
  * @returns {string}
  */
 export function identityText(peer) {
-  return `你在 Agent Bridge 上的 Peer 名是 ${peer}。Bridge 是本机多个 AI 会话（Claude Code、Codex、Antigravity、DeepSeek Harness）互发消息的通道。`
-    + `发 Bridge 消息、回复 Bridge 消息一律用 mcp__agent-bridge__send_message（from_peer 填 ${peer}），`
-    + `查看其他会话用 mcp__agent-bridge__list_peers；dsh 自带的 send_message、list_agents 只用于你自己的子 agent，不能发到 Bridge。`
+  return TEXT[lang()].identity(peer)
 }
 
 const enc = (value) => encodeURIComponent(value)

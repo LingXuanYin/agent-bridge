@@ -1,3 +1,3 @@
 """Agent Bridge: machine-local messaging between coding-assistant peers."""
 
-__version__ = "0.1.8"
+__version__ = "0.1.9"

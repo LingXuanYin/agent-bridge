@@ -28,6 +28,7 @@ from conftest_http import LiveServer, live, start_server  # noqa: F401 (fixtures
 from test_mcp import payload, run_mcp
 
 FAKE = str(Path(__file__).with_name("fake_advisor.py"))
+CJK = r"[\u3000-\u303f\u4e00-\u9fff\uff00-\uffef]"  # CJK ideographs, CJK punctuation, fullwidth forms
 PY = sys.executable
 CWD = str(Path(__file__).resolve().parent)  # an existing directory
 
@@ -223,6 +224,7 @@ def test_child_env_drops_the_claude_markers_and_merges_the_profile_env(monkeypat
 @pytest.mark.anyio
 async def test_prompt_goes_on_stdin_and_the_claude_argv_is_used(make_bridge, tmp_path, monkeypatch):
     monkeypatch.setenv("CLAUDECODE", "1")
+    monkeypatch.setenv("AGENT_BRIDGE_LANG", "zh")
     bridge = make_bridge()
     write_config(bridge, {"fake": fake_profile(model="haiku", effort="low", env={"FAKE_MARK": "m"})})
     result = await advisor.ask(bridge, "which file defines ask_advisor?", "claude-assistant", CWD,
@@ -238,6 +240,17 @@ async def test_prompt_goes_on_stdin_and_the_claude_argv_is_used(make_bridge, tmp
     assert "只读顾问" in seen["stdin"]
     assert os.path.realpath(seen["cwd"]) == os.path.realpath(CWD)
     assert seen["env"]["CLAUDECODE"] is None and seen["env"]["FAKE_MARK"] == "m"
+
+
+def test_build_prompt_is_english_or_chinese_by_the_language(monkeypatch):
+    monkeypatch.setenv("AGENT_BRIDGE_LANG", "en")
+    en = advisor.build_prompt("which file?", "pasted material")
+    assert en.startswith("You are a read-only advisor. Answer the question only.")
+    assert "Context:\npasted material\n" in en and "Question:\nwhich file?\n" in en
+    assert not re.search(CJK, en)
+    monkeypatch.setenv("AGENT_BRIDGE_LANG", "zh")
+    zh = advisor.build_prompt("which file?", "pasted material")
+    assert zh.startswith("你是一个只读顾问。") and "补充材料:\npasted material\n" in zh and "问题:\nwhich file?\n" in zh
 
 
 @pytest.mark.anyio

@@ -11,9 +11,25 @@ import {
   launchAgentOptions,
   formatBridgeMessage,
   identityText,
+  lang,
   name,
   resolveOptions,
 } from '../index.js'
+
+// Most assertions in this file are Chinese, so the language is pinned for the whole file; the English cases below
+// set it themselves. The result does not depend on the machine's locale.
+process.env.AGENT_BRIDGE_LANG = 'zh'
+
+// Runs fn with AGENT_BRIDGE_LANG set to value (undefined: unset), then restores it.
+function withLang(value, fn) {
+  const saved = process.env.AGENT_BRIDGE_LANG
+  if (value === undefined) delete process.env.AGENT_BRIDGE_LANG
+  else process.env.AGENT_BRIDGE_LANG = value
+  try { return fn() } finally {
+    if (saved === undefined) delete process.env.AGENT_BRIDGE_LANG
+    else process.env.AGENT_BRIDGE_LANG = saved
+  }
+}
 
 const SESSION_A = 'session-abcdef12-3456-7890-abcd-ef1234567890'
 const SESSION_B = 'session-99887766-0000-4000-8000-000000000001'
@@ -337,5 +353,47 @@ describe('plugin', () => {
     await setup({ launcher: false })
     await new Promise((resolve) => setTimeout(resolve, 150))
     assert.equal(bridge.log.requests.filter((r) => r.path === '/api/dsh/launcher/wait').length, 0)
+  })
+})
+
+describe('language', () => {
+  it('writes the reply hint and the identity in English when AGENT_BRIDGE_LANG=en', () => {
+    withLang('en', () => {
+      const text = formatBridgeMessage({ id: 'msg_1', from: 'agy-lead', body: 'please check' }, PEER_A)
+      assert.equal(text, '[agent-bridge] agy-lead · msg_1\nplease check\n\n(This is a Bridge message, not typed by the user. '
+        + 'To reply, call mcp__agent-bridge__send_message with from_peer="dsh-abcdef12", to="agy-lead", reply_to="msg_1". '
+        + 'If no reply is needed, do not just say "received".)')
+      const identity = identityText(PEER_A)
+      assert.match(identity, /^Your peer name on the Agent Bridge is dsh-abcdef12\. /)
+      assert.match(identity, /mcp__agent-bridge__send_message \(with from_peer set to dsh-abcdef12\)/)
+      assert.doesNotMatch(text.split('\n').slice(2).join('\n') + identity, /[^\x00-\x7f]/) // the head has the · separator
+    })
+  })
+
+  it('reads AGENT_BRIDGE_LANG first by prefix: zh... is Chinese, en... is English, case-insensitive', () => {
+    withLang('zh', () => assert.equal(lang(), 'zh'))
+    withLang('en', () => assert.equal(lang(), 'en'))
+    withLang(' ZH ', () => assert.equal(lang(), 'zh'))
+    withLang('zh-CN', () => assert.equal(lang(), 'zh'))
+    withLang('zh_CN', () => assert.equal(lang(), 'zh'))
+    withLang('en_US', () => assert.equal(lang(), 'en'))
+  })
+
+  it('falls through to the locale Intl reports for any other value, when the variable is unset or empty', () => {
+    const realFormat = Intl.DateTimeFormat
+    // Stands in for the machine's locale, so the result does not depend on where the test runs.
+    const reportedAs = (locale, envValue) => {
+      Intl.DateTimeFormat = () => ({ resolvedOptions: () => ({ locale }) })
+      try { return withLang(envValue, () => lang()) } finally { Intl.DateTimeFormat = realFormat }
+    }
+    try {
+      assert.equal(reportedAs('zh-CN', undefined), 'zh')
+      assert.equal(reportedAs('en-US', undefined), 'en')
+      assert.equal(reportedAs('zh-TW', ''), 'zh')
+      assert.equal(reportedAs('zh-CN', 'fr'), 'zh')
+      assert.equal(reportedAs('en-US', 'fr'), 'en')
+    } finally {
+      Intl.DateTimeFormat = realFormat
+    }
   })
 })

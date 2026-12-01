@@ -292,7 +292,8 @@ def test_claude_command_line_has_no_optional_flags_when_not_given(live, tmp_path
     assert argv[7:] == ["claude", "-n", NEW_PEER]
 
 
-def test_codex_command_line_and_opening_line(live, tmp_path, fake_start, capsys):
+def test_codex_command_line_and_opening_line(live, tmp_path, fake_start, capsys, monkeypatch):
+    monkeypatch.setenv("AGENT_BRIDGE_LANG", "zh")
     fake_start.on_start = register_as_session(live, tmp_path, runtime="codex", handle="codex-thread-1")
     code = run(live, *start_args(tmp_path, "--codex-bin", "C:/tools/codex.exe", "--model", "gpt-test",
                                  "--codex-arg=--sandbox", "--codex-arg", "workspace-write",
@@ -308,6 +309,7 @@ def test_codex_command_line_and_opening_line(live, tmp_path, fake_start, capsys)
 
 
 def test_codex_bin_comes_from_environment(live, tmp_path, fake_start, monkeypatch):
+    monkeypatch.setenv("AGENT_BRIDGE_LANG", "zh")
     monkeypatch.setenv(session_cli.CODEX_BIN_ENV, "D:/codex/codex.exe")
     fake_start.on_start = register_as_session(live, tmp_path, runtime="codex", handle="codex-thread-2")
     assert run(live, *start_args(tmp_path, runtime="codex")) == 0
@@ -316,11 +318,19 @@ def test_codex_bin_comes_from_environment(live, tmp_path, fake_start, monkeypatc
     assert argv[-1].startswith("[agent-bridge] 本会话由 alpha 经 Agent Bridge 开启")
 
 
-def test_codex_without_opener_names_human(live, tmp_path, fake_start, capsys):
+def test_codex_without_opener_names_human(live, tmp_path, fake_start, capsys, monkeypatch):
+    monkeypatch.setenv("AGENT_BRIDGE_LANG", "zh")
     fake_start.on_start = register_as_session(live, tmp_path, runtime="codex", handle="codex-thread-3")
     assert run(live, *start_args(tmp_path, runtime="codex", sender=None)) == 0
     argv, _env = fake_start.calls[0]
     assert "本会话由 human 经" in argv[-1]
+
+
+def test_opening_line_is_english_when_the_language_is_en(monkeypatch):
+    monkeypatch.setenv("AGENT_BRIDGE_LANG", "en")
+    assert session_cli.opening_line("alpha") == ("[agent-bridge] This session was opened by alpha through Agent Bridge. "
+                                                 "The task is in the attached Bridge message.")
+    assert session_cli.opening_line("human").startswith("[agent-bridge] This session was opened by human through")
 
 
 def test_build_session_command_pure():

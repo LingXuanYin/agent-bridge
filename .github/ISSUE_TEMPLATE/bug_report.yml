@@ -1,5 +1,5 @@
-name: Bug report
-description: Something does not work as the README says it should.
+name: Bug report / 缺陷报告
+description: Something does not work as the README says it should. / 某个功能和 README 描述的不一致。
 title: "[Bug]: "
 labels: ["bug"]
 body:
@@ -7,49 +7,53 @@ body:
     attributes:
       value: |
         Thanks for reporting. Please check the [Troubleshooting section](https://github.com/LingXuanYin/agent-bridge#troubleshooting) first. Do not paste secrets or private message contents; trim the logs.
+
+        感谢反馈。请先看[故障排查（Troubleshooting）](https://github.com/LingXuanYin/agent-bridge/blob/main/README.zh.md#故障排查)一节。不要贴密钥或私密的消息内容，日志请先精简。
+
+        English or 中文 are both fine. / 用英文或中文填写都可以。
   - type: textarea
     id: what-happened
     attributes:
-      label: What happened
-      description: Describe the problem and what you saw instead of the expected result.
+      label: What happened / 发生了什么
+      description: Describe the problem and what you saw instead of the expected result. / 描述问题，以及你实际看到的（而不是预期的结果）。
     validations:
       required: true
   - type: textarea
     id: steps
     attributes:
-      label: Steps to reproduce
+      label: Steps to reproduce / 复现步骤
       placeholder: |
-        1. Start `agent-bridge`
-        2. Install the plugin in ...
-        3. Send a message from ... to ...
+        1. Start `agent-bridge` / 启动 `agent-bridge`
+        2. Install the plugin in ... / 在 ... 里安装插件
+        3. Send a message from ... to ... / 从 ... 给 ... 发一条消息
     validations:
       required: true
   - type: textarea
     id: expected
     attributes:
-      label: Expected behavior
+      label: Expected behavior / 预期行为
     validations:
       required: true
   - type: input
     id: version
     attributes:
-      label: Agent Bridge version
-      description: The `version` field of `curl http://127.0.0.1:7788/api/health`, or `pip show agent-bridge`.
+      label: Agent Bridge version / Agent Bridge 版本
+      description: The `version` field of `curl http://127.0.0.1:7788/api/health`, or `pip show agent-bridge`. / `curl http://127.0.0.1:7788/api/health` 返回的 `version` 字段，或 `pip show agent-bridge`。
       placeholder: "0.1.8"
     validations:
       required: true
   - type: input
     id: os
     attributes:
-      label: Operating system
+      label: Operating system / 操作系统
       placeholder: "Windows 11 / macOS 15 / Ubuntu 24.04"
     validations:
       required: true
   - type: dropdown
     id: integration
     attributes:
-      label: Integration involved
-      description: Pick every runtime that takes part, or "Bridge or dashboard only".
+      label: Integration involved / 涉及的集成
+      description: Pick every runtime that takes part, or "Bridge or dashboard only". / 选出所有参与的运行时，或选 “Bridge or dashboard only”（仅 Bridge 或仪表盘）。
       multiple: true
       options:
         - Claude Code
@@ -62,14 +66,14 @@ body:
   - type: input
     id: cli-version
     attributes:
-      label: Version of that CLI
-      description: For example `claude --version`, `codex --version`, `agy --version`, `dsh --version`. List each one involved.
+      label: Version of that CLI / 对应 CLI 的版本
+      description: For example `claude --version`, `codex --version`, `agy --version`, `dsh --version`. List each one involved. / 例如 `claude --version`、`codex --version`、`agy --version`、`dsh --version`，把涉及的都列出来。
       placeholder: "claude 2.1.333"
     validations:
       required: true
   - type: textarea
     id: logs
     attributes:
-      label: Logs and output
-      description: The Bridge's terminal output, hook errors (set `AGENT_BRIDGE_DEBUG=1` for the Antigravity and Codex hooks), and relevant `curl` results from `/api/health` or `/api/peers`.
+      label: Logs and output / 日志和输出
+      description: The Bridge's terminal output, hook errors (set `AGENT_BRIDGE_DEBUG=1` for the Antigravity and Codex hooks), and relevant `curl` results from `/api/health` or `/api/peers`. / Bridge 终端的输出、hook 的报错（Antigravity 和 Codex 的 hooks 可设置 `AGENT_BRIDGE_DEBUG=1`），以及 `/api/health` 或 `/api/peers` 相关的 `curl` 结果。
       render: shell

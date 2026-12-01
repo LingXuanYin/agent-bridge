@@ -296,7 +296,7 @@ test('receive: a 409 registers again and polling goes on', async ($: Engine, on)
 })
 
 test('ui.render: Bridge deliveries draw as peer mail (compact & expanded); user prompts pass through', async ($: Engine, on) => {
-  fake(on)
+  fake(on, { env: { AGENT_BRIDGE_LANG: 'zh' } }) // pinned: the expand hint is Chinese here, whatever the machine's locale
   const text = '[agent-bridge] agy-lead · msg_1\nfirst line\nsecond line'
   const userRow = await $.ui.render({
     surface: 'terminal',
@@ -315,6 +315,7 @@ test('ui.render: Bridge deliveries draw as peer mail (compact & expanded); user 
   expect(JSON.stringify(compact)).toContain('Message from agy-lead')
   expect(JSON.stringify(compact)).toContain('first line')
   expect(JSON.stringify(compact)).toContain('Ctrl+O')
+  expect(JSON.stringify(compact)).toContain('展开')
 
   const expanded = await $.ui.render({
     surface: 'terminal',
@@ -325,6 +326,20 @@ test('ui.render: Bridge deliveries draw as peer mail (compact & expanded); user 
   expect(JSON.stringify(expanded)).toContain('Message from agy-lead')
   expect(JSON.stringify(expanded)).toContain('msg_1')
   expect(JSON.stringify(expanded)).toContain('second line')
+})
+
+test('ui.render: the expand hint is English when AGENT_BRIDGE_LANG=en', async ($: Engine, on) => {
+  fake(on, { env: { AGENT_BRIDGE_LANG: 'en' } })
+  const row = await $.ui.render({
+    surface: 'terminal',
+    component: 'UserMessage',
+    requestId: 'r4',
+    props: { text: '[agent-bridge] agy-lead · msg_1\nfirst line\nsecond line', origin: { kind: 'plugin', name: 'agent-bridge@agent-bridge' }, isExpanded: false },
+  })
+  const json = JSON.stringify(row)
+  expect(json).toContain('Message from agy-lead')
+  expect(json).toContain('(Ctrl+O to expand)')
+  expect(json).not.toContain('展开')
 })
 
 test('resume: session.end(resume) + classic.SessionStart(resume) rebinds peer & handle and delivers messages', async ($: Engine, on) => {

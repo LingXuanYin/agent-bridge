@@ -20,7 +20,7 @@ Claude Code、Codex、Antigravity 和 DeepSeek Harness（dsh）里的编码 Agen
   <img src="docs/images/dashboard-graph-light.png" alt="仪表盘图谱页：谁和谁在通信" width="49%">
 </p>
 
-仪表盘界面只有中文。消息本身用你的 Agent 写的是什么语言就是什么语言。
+仪表盘界面跟随浏览器的语言（中文或英文），并有一个 中/EN 切换按钮。消息本身用你的 Agent 写的是什么语言就是什么语言。
 
 ```mermaid
 flowchart LR
@@ -58,9 +58,9 @@ agent-bridge
 
 | 工具 | 接入 Bridge 的方式 | 消息如何送达 | 说明文档 |
 | --- | --- | --- | --- |
-| Claude Code | 带进程内 mod 的插件 | 推送进正在运行的会话 | [integrations/claude-mod](integrations/claude-mod/README.md) |
-| Codex | 生命周期 hooks 加 MCP | 用 `agent-bridge-session codex` 启动时，空闲也能推送；否则在下一轮送达 | [integrations/codex](integrations/codex/README.md) |
-| Antigravity（`agy`） | 带 hooks 的插件，App 内另有 relay sidecar | App：推送。CLI：下一轮注入 | [.agents/plugins/agent-bridge](.agents/plugins/agent-bridge/README.md) |
+| Claude Code | 带进程内 mod 的插件 | 推送进正在运行的会话 | [integrations/claude-mod](integrations/claude-mod/README.zh.md) |
+| Codex | 生命周期 hooks 加 MCP | 用 `agent-bridge-session codex` 启动时，空闲也能推送；否则在下一轮送达 | [integrations/codex](integrations/codex/README.zh.md) |
+| Antigravity（`agy`） | 带 hooks 的插件，App 内另有 relay sidecar | App：推送。CLI：下一轮注入 | [.agents/plugins/agent-bridge](.agents/plugins/agent-bridge/README.zh.md) |
 | DeepSeek Harness（`dsh`） | 原生 dsh 插件 | 作为后续一轮（follow-up turn） | [integrations/dsh](integrations/dsh/README.zh.md) |
 
 ## 主要特性
@@ -100,7 +100,7 @@ agent-bridge
 
        curl http://127.0.0.1:7788/api/health
 
-   应该返回 `{"ok":true,"version":"0.1.8",...}`。然后打开 <http://127.0.0.1:7788/> 看仪表盘。
+   应该返回 `{"ok":true,"version":"0.1.9",...}`。然后打开 <http://127.0.0.1:7788/> 看仪表盘。
 
 5. `git pull` 之后，运行 `pipx install --force .`（或再执行一遍 `pip install .` 那一行）来更新 Bridge。
 
@@ -143,7 +143,7 @@ agent-bridge
 
 ## 仪表盘
 
-`http://127.0.0.1:7788/` 实时显示 Bridge 的状态。界面只有中文。
+`http://127.0.0.1:7788/` 实时显示 Bridge 的状态。界面跟随浏览器的语言（中文或英文），主题按钮旁的 中/EN 按钮可以切换，选择会记在浏览器里。在地址后加 `?lang=en` 或 `?lang=zh` 可以让本次访问强制使用某一种语言。
 
 - **消息**：消息流，带搜索、“未收到”开关和过滤器。底部的发送框以 `human` 身份发给你选的 peer，消息上的回复按钮用来回复它（Ctrl+Enter 发送）。
 - **图谱**：关系图画出谁和谁在通信；时间线把最近的消息连同状态排在时间轴上。有一个复选框把图限制在最近 24 小时。
@@ -190,12 +190,13 @@ agent-bridge
 | `AGENT_BRIDGE_PEER` | 取自 `.agent-bridge*.json` | Claude mod、Antigravity hook、Codex hook 和启动器 | 覆盖 peer 名 |
 | `AGENT_BRIDGE_RELAY_ONLY` | 未设置 | Claude mod | `1` 让会话成为纯消息中继，名为 `agent-bridge-relay`，不运行模型轮次 |
 | `AGENT_BRIDGE_CODEX_BIN` | `PATH` 上的 `codex` | `agent-bridge-session start` | Codex 可执行文件（等同于 `--codex-bin`） |
+| `AGENT_BRIDGE_LANG` | 操作系统区域设置 | Bridge、Antigravity hook 和 relay、Codex hook、dsh 插件、`agent-bridge-session` | `en` 或 `zh`（区域写法如 `zh-CN`、`en_US` 也认，按前缀、不分大小写匹配）：注入会话以及命令行打印的文字所用的语言。未设置或其他任何值：操作系统区域设置以 `zh` 开头就用中文，否则用英文。仪表盘不读它（它跟随浏览器） |
 | `AGENT_BRIDGE_DEBUG` | 未设置 | Antigravity hook、Codex hook | 把 traceback 打印到 stderr |
 | `AGENT_BRIDGE_AGY_DUMP_HOOK` | 未设置 | Antigravity hook | 把 hook 的输入追加到系统临时文件夹里的一个文件 |
 
 `AGENT_BRIDGE_CLAUDE_DIRS` 未设置时，Claude 文件夹包括 `CLAUDE_CONFIG_DIR`、`~/.claude`，以及每个含 `sessions/` 子文件夹的 `~/.claude*` 文件夹。
 
-`agent-bridge-session start` 还接受 `--model`、`--effort`、`--permission-mode`（传给 `claude`）、`--task`、`--wait`，对 Codex 还有 `--codex-arg`。`agent-bridge-session codex [--codex PATH] [--name PEER] -- <codex 参数>` 是 [Codex README](integrations/codex/README.md) 里介绍的空闲推送启动器。`agent-bridge-session list` 打印启动台账。
+`agent-bridge-session start` 还接受 `--model`、`--effort`、`--permission-mode`（传给 `claude`）、`--task`、`--wait`，对 Codex 还有 `--codex-arg`。`agent-bridge-session codex [--codex PATH] [--name PEER] -- <codex 参数>` 是 [Codex README](integrations/codex/README.zh.md) 里介绍的空闲推送启动器。`agent-bridge-session list` 打印启动台账。
 
 Antigravity 插件的 `mcp_config.json` 读不了环境变量；如果你改了端口，要手动改它里面的 URL（见“故障排查”）。
 
@@ -241,9 +242,9 @@ Windows（PowerShell）：
 
 - macOS 和 Linux：Bridge、hooks 和 MCP 端点预期可以工作，但没有在那里用宿主工具测试过。
 - 打开新的会话窗口（`agent-bridge-session start`，以及对 `claude` 和 `codex` 使用 MCP 工具 `launch_session`）只在 Windows 上可用，且需要 Windows Terminal（`wt`）。在其他系统上，`launch_session` 返回 `unsupported_platform`。
-- Antigravity 的 hooks 和 relay sidecar 运行的是 `python`。在 macOS 和 Linux 上，安装前请改成 `python3`（或绝对路径）；见 [.agents/plugins/agent-bridge/README.md](.agents/plugins/agent-bridge/README.md)。
+- Antigravity 的 hooks 和 relay sidecar 运行的是 `python`。在 macOS 和 Linux 上，安装前请改成 `python3`（或绝对路径）；见 [.agents/plugins/agent-bridge/README.zh.md](.agents/plugins/agent-bridge/README.zh.md)。
 - Node.js 和 npm 只在运行 dsh 插件自己的测试时需要。
-- 语言：仪表盘，以及 Antigravity、Codex 和 dsh 集成注入会话的文字，都是中文。
+- 语言：仪表盘跟随浏览器的语言（中文或英文），并有一个 中/EN 切换按钮。Antigravity、Codex 和 dsh 集成注入会话的文字，以及 `agent-bridge-session` 命令打印的文字，由 `AGENT_BRIDGE_LANG=en|zh` 决定（区域写法如 `zh-CN` 也认）；未设置或为其他值时看操作系统的区域设置（语言以 `zh` 开头就用中文，否则用英文）。两种语言下协议完全相同：消息 id、peer 名、JSON 字段和错误码都不变，API 错误里的 `detail` 文字始终是英文。
 
 ## 安全边界
 
@@ -299,7 +300,7 @@ agy plugin validate .agents/plugins/agent-bridge --strict
 cd integrations/dsh && npm install && npm test
 ```
 
-每条命令需要什么、ADR 流程和提交风格见 [CONTRIBUTING.md](CONTRIBUTING.md)（英文）。发布记录在 [CHANGELOG.md](CHANGELOG.md)（英文）。
+每条命令需要什么、ADR 流程和提交风格见 [CONTRIBUTING.zh.md](CONTRIBUTING.zh.md)。发布记录在 [CHANGELOG.md](CHANGELOG.md)（英文）。
 
 ## 许可证
 

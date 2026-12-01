@@ -7,6 +7,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -17,6 +18,7 @@ import pytest
 
 from conftest_http import live, start_server  # noqa: F401 (live needs start_server)
 
+CJK = r"[\u3000-\u303f\u4e00-\u9fff\uff00-\uffef]"  # CJK ideographs, CJK punctuation, fullwidth forms
 ROOT = Path(__file__).resolve().parents[1]
 CODEX = ROOT / "integrations" / "codex"
 HOOK = CODEX / "hooks" / "codex_hook.py"
@@ -50,7 +52,7 @@ def run_hook(event, workspace, base_url, session=SESSION, env_extra=None, **fiel
         payload |= {"turn_id": "turn-1", "stop_hook_active": False, "last_assistant_message": ""}
     payload |= fields
     # A bare environment on purpose: the hook must not depend on what the shell exports (proxies, SSL, ...).
-    env = {"PATH": os.environ.get("PATH", "")}
+    env = {"PATH": os.environ.get("PATH", ""), "AGENT_BRIDGE_LANG": "zh"}  # pinned: the assertions are Chinese
     if base_url is not None:
         env["AGENT_BRIDGE_URL"] = base_url
     env |= env_extra or {}
@@ -123,6 +125,19 @@ def test_user_prompt_submit_injects_a_reply_and_acks_it(live, workspace):
         assert msg_id in text and "来自 human" in text and "kind" not in text
         row = peer_row(client)
         assert (row["handle"], row["status"], row["runtime"]) == (SESSION, "busy", "codex")
+        assert delivery_state(client, msg_id) == "acked"
+
+
+def test_user_prompt_submit_injects_english_text_when_the_language_is_en(live, workspace):
+    with live.client() as client:
+        msg_id = send(client, PEER, "This is one message")
+        text = injected(hook_json(run_hook("UserPromptSubmit", workspace, live.base_url,
+                                           env_extra={"AGENT_BRIDGE_LANG": "en"})), "UserPromptSubmit")
+        assert msg_id in text and "from human" in text and "This is one message" in text
+        assert f"--- {msg_id} · from human" in text and "(peer codex-test)" in text
+        assert (f"send_message(from_peer='{PEER}', to='human', body=..., reply_to='{msg_id}'). If no reply is needed, "
+                "do not just say \"received\".") in text
+        assert not re.search(CJK, text)
         assert delivery_state(client, msg_id) == "acked"
 
 

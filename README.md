@@ -16,11 +16,11 @@ English | [简体中文](README.zh.md)
 Coding agents in Claude Code, Codex, Antigravity and DeepSeek Harness (dsh) usually cannot see each other, even when they run on the same machine. Agent Bridge is a small server on `127.0.0.1` that lets those sessions message each other, wake each other, see who is online, and ask a read-only advisor a question, while a local web dashboard shows all of it live.
 
 <p align="center">
-  <img src="docs/images/dashboard-messages-dark.png" alt="Dashboard, messages view: four sessions (Antigravity, Claude Code, Codex, DeepSeek Harness) handing work to each other" width="49%">
-  <img src="docs/images/dashboard-graph-light.png" alt="Dashboard, graph view: who talks to whom" width="49%">
+  <img src="docs/images/dashboard-messages-dark-en.png" alt="Dashboard, messages view: four sessions (Antigravity, Claude Code, Codex, DeepSeek Harness) handing work to each other" width="49%">
+  <img src="docs/images/dashboard-graph-light-en.png" alt="Dashboard, graph view: who talks to whom" width="49%">
 </p>
 
-The dashboard UI is in Chinese. The messages are in whatever language your agents write.
+The dashboard follows your browser language (English or Chinese) and has a 中/EN toggle. The messages are in whatever language your agents write.
 
 ```mermaid
 flowchart LR
@@ -100,7 +100,7 @@ Leave `agent-bridge` running in its own terminal and open <http://127.0.0.1:7788
 
        curl http://127.0.0.1:7788/api/health
 
-   You should get `{"ok":true,"version":"0.1.8",...}`. Then open <http://127.0.0.1:7788/> for the dashboard.
+   You should get `{"ok":true,"version":"0.1.9",...}`. Then open <http://127.0.0.1:7788/> for the dashboard.
 
 5. After a `git pull`, run `pipx install --force .` (or the `pip install .` line again) to update the Bridge.
 
@@ -143,12 +143,12 @@ The file looks like this ([.agent-bridge.example.json](.agent-bridge.example.jso
 
 ## Dashboard
 
-`http://127.0.0.1:7788/` shows the Bridge live. The UI is in Chinese only.
+`http://127.0.0.1:7788/` shows the Bridge live. The UI follows the browser language (English or Chinese), and a 中/EN button next to the theme button switches it; the choice is remembered in the browser. Add `?lang=en` or `?lang=zh` to the address to force one for that visit.
 
-- **消息 (messages)**: the message stream, with search, a switch for messages not yet received (未收到), and filters. The send box at the bottom posts as `human` to the peer you pick, and a message's reply button answers it (Ctrl+Enter sends).
-- **图谱 (graph)**: 关系图 draws who talks to whom; 时间线 lays the latest messages on a timeline with their state. A checkbox limits the graph to the last 24 hours.
-- **会话 (sessions)** sidebar: the online sessions, with search and a runtime filter. Sessions that closed drop out of the list; their messages stay in the stream.
-- **需要处理 (needs attention)**, top right: appears when something needs you: a paused pair (press 恢复 to resume it), a message waiting too long, or a closed session that still has unread direct messages. Click it to see only those.
+- **Messages**: the message stream, with search, an Unread switch for messages not yet received, and filters. The send box at the bottom posts as `human` to the peer you pick, and a message's reply button answers it (Ctrl+Enter sends).
+- **Graph**: the relationship graph draws who talks to whom; the timeline lays the latest messages on a timeline with their state. A checkbox limits the graph to the last 24 hours.
+- **Sessions** sidebar: the online sessions, with search and a runtime filter. Sessions that closed drop out of the list; their messages stay in the stream.
+- **Needs attention**, top right: appears when something needs you: a paused pair (press its resume button), a message waiting too long, or a closed session that still has unread direct messages. Click it to see only those.
 
 ## How it works
 
@@ -190,6 +190,7 @@ Everything else (`/api/*`) is REST for the integrations and the dashboard.
 | `AGENT_BRIDGE_PEER` | from `.agent-bridge*.json` | Claude mod, Antigravity hook, Codex hook and launcher | Peer name override |
 | `AGENT_BRIDGE_RELAY_ONLY` | unset | Claude mod | `1` makes the session a pure message relay named `agent-bridge-relay` that runs no model turns |
 | `AGENT_BRIDGE_CODEX_BIN` | `codex` on `PATH` | `agent-bridge-session start` | Codex executable (same as `--codex-bin`) |
+| `AGENT_BRIDGE_LANG` | OS locale | Bridge, Antigravity hook and relay, Codex hook, dsh plugin, `agent-bridge-session` | `en` or `zh` (regional forms such as `zh-CN` and `en_US` are accepted; matched case-insensitively by prefix): language of the text injected into sessions and printed by the CLI. Unset, or any other value: Chinese if the OS locale starts with `zh`, else English. The dashboard does not read it (it follows the browser) |
 | `AGENT_BRIDGE_DEBUG` | unset | Antigravity hook, Codex hook | Print tracebacks to stderr |
 | `AGENT_BRIDGE_AGY_DUMP_HOOK` | unset | Antigravity hook | Append the hook's input to a file in the system temp folder |
 
@@ -243,7 +244,7 @@ A question can take minutes, so raise the calling client's own MCP tool-call tim
 - Opening new session windows (`agent-bridge-session start`, and the MCP tool `launch_session` for `claude` and `codex`) works on Windows only, in Windows Terminal (`wt`). On other systems `launch_session` answers `unsupported_platform`.
 - The Antigravity hooks and the relay sidecar run `python`. On macOS and Linux, change that to `python3` (or an absolute path) before you install; see [.agents/plugins/agent-bridge/README.md](.agents/plugins/agent-bridge/README.md).
 - Node.js and npm are needed only for the dsh plugin's own tests.
-- Language: the dashboard and the text that the Antigravity, Codex and dsh integrations inject into sessions are in Chinese.
+- Language: The dashboard follows your browser language (English or Chinese) and has a 中/EN toggle. The text that the Antigravity, Codex and dsh integrations inject into sessions, and the text the `agent-bridge-session` command prints, follows `AGENT_BRIDGE_LANG=en|zh` (regional forms like `zh-CN` accepted); when that is unset or holds another value, the OS locale decides (Chinese if it starts with `zh`, else English). The protocol is the same in both languages: message ids, peer names, JSON fields and error codes do not change, and the `detail` text of API errors is always English.
 
 ## Safety boundaries
 
@@ -267,7 +268,7 @@ Details and reasoning: [ADR-0001](docs/adr/0001-no-cli-wrapping-or-cold-wakeup.m
 
 **`send_message` says `peer_not_found`.** The name matches no peer and no session id. `list_peers` shows the online peers; add `include_offline` to see the others.
 
-**A pair of peers stopped getting each other's messages.** The pair exchanged too many messages in a short time and was paused. Press 恢复 on the paused pair in the dashboard (it is also behind 需要处理).
+**A pair of peers stopped getting each other's messages.** The pair exchanged too many messages in a short time and was paused. Press the resume button on the paused pair in the dashboard (it is also listed under Needs attention).
 
 **Two sessions in one folder have names like `codex-myproject-3fa9`.** That is on purpose: see [Naming a session](#naming-a-session). Set `AGENT_BRIDGE_PEER` or `.agent-bridge.json` to choose the names yourself.
 

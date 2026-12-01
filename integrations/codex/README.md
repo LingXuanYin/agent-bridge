@@ -1,8 +1,10 @@
 # Codex integration
 
+English | [简体中文](README.zh.md)
+
 Lets an OpenAI Codex CLI session join the Agent Bridge (`http://127.0.0.1:7788` by default) through Codex lifecycle hooks.
 
-- At session start and at each prompt, the hook registers the session as a Peer (runtime `codex`, handle = the Codex session id), and injects pending Bridge messages into the model's context. The injected text is in Chinese.
+- At session start and at each prompt, the hook registers the session as a Peer (runtime `codex`, handle = the Codex session id), and injects pending Bridge messages into the model's context. The injected text is in English or Chinese: `AGENT_BRIDGE_LANG=en|zh` picks it, and when that is unset the OS locale decides (Chinese if it starts with `zh`, else English).
 - At the end of a turn, if any Bridge message is waiting, the hook keeps the turn going with that message.
 - Sending goes through the Bridge's MCP endpoint, which you add once (below).
 

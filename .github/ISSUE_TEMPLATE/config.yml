@@ -1,5 +1,5 @@
 blank_issues_enabled: false
 contact_links:
-  - name: Troubleshooting guide
+  - name: Troubleshooting guide / 故障排查指南
     url: https://github.com/LingXuanYin/agent-bridge#troubleshooting
-    about: Common problems (Bridge not reachable, port in use, plugin not loaded, paused pairs) and their fixes. Check here before opening an issue.
+    about: Common problems (Bridge not reachable, port in use, plugin not loaded, paused pairs) and their fixes. Check here before opening an issue. / 常见问题（Bridge 连不上、端口被占用、插件没加载、被暂停的 pair）及解决办法，提 issue 前请先看。

@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import locale
 import logging
 import os
 import re
@@ -39,11 +40,20 @@ T = TypeVar("T")
 PROFILE_NAME = re.compile(r"[A-Za-z0-9_-]+")  # also a peer-name fragment: the trace peer is advisor-<profile>
 EFFORT_VALUE = re.compile(r"[A-Za-z0-9_-]+")
 BARE_KEY = re.compile(r"[A-Za-z0-9_-]+")  # an MCP server name usable unquoted in a -c dotted key
-PREAMBLE = (
-    "你是一个只读顾问。只回答下面的问题，不修改任何文件，不执行有副作用的命令。\n"
-    "You are a read-only advisor. Answer the question only. Do not modify any file and do not run "
-    "any command with side effects.\n"
-)
+# Prompt text in English or Chinese (see lang()); the advisor's answer language follows it.
+TEXT = {
+    "en": {
+        "preamble": "You are a read-only advisor. Answer the question only. Do not modify any file and do not run "
+                    "any command with side effects.\n",
+        "context": "Context:\n{context}\n",
+        "question": "Question:\n{question}\n",
+    },
+    "zh": {
+        "preamble": "你是一个只读顾问。只回答下面的问题，不修改任何文件，不执行有副作用的命令。\n",
+        "context": "补充材料:\n{context}\n",
+        "question": "问题:\n{question}\n",
+    },
+}
 # Advisors running now. Only the event loop touches it, and the check-and-increment has no await between them.
 _running = 0
 
@@ -179,11 +189,41 @@ def child_env(profile: Profile) -> dict[str, str]:
     return env
 
 
+def lang() -> str:
+    """"zh" or "en": AGENT_BRIDGE_LANG when set (starts with zh or en, regional forms like zh-CN accepted; any other value falls through), else the OS
+    locale (zh when it starts with zh, on Windows also LANG_CHINESE as the UI language). Never raises."""
+    value = os.environ.get("AGENT_BRIDGE_LANG", "").strip().lower()
+    if value.startswith("zh"):
+        return "zh"
+    if value.startswith("en"):
+        return "en"
+    try:
+        name = locale.getlocale()[0] or ""
+    except Exception:
+        name = ""
+    if name.lower().startswith("zh"):
+        return "zh"
+    ui = _windows_ui_language()
+    return "zh" if ui is not None and (ui & 0x3FF) == 0x04 else "en"  # 0x04 = primary language id of Chinese
+
+
+def _windows_ui_language():
+    """The Windows UI language id (LANGID), or None off Windows or when it cannot be read."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes  # only on this fallback path
+        return ctypes.windll.kernel32.GetUserDefaultUILanguage()
+    except Exception:
+        return None
+
+
 def build_prompt(question: str, context: str | None) -> str:
-    parts = [PREAMBLE]
+    tx = TEXT[lang()]
+    parts = [tx["preamble"]]
     if context:
-        parts.append(f"补充材料 / Context:\n{context}\n")
-    parts.append(f"问题 / Question:\n{question}\n")
+        parts.append(tx["context"].format(context=context))
+    parts.append(tx["question"].format(question=question))
     return "\n".join(parts)
 
 

@@ -7,6 +7,7 @@ travels in an environment variable, never in argv, and is read from the token fi
 
 from __future__ import annotations
 
+import locale
 import os
 import subprocess
 import urllib.parse
@@ -16,19 +17,57 @@ TOKEN_ENV = "AGENT_BRIDGE_CODEX_TOKEN"
 PUSH_TIMEOUT = 30.0  # seconds for one `codex queue` call
 BODY_MAX = 8000  # characters of a message body pushed in full; the rest is cut and said so
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-# The same strings as TAIL and TAIL_ONE in integrations/codex/hooks/codex_hook.py (tests assert equality).
+# The same tail_one as the codex hook's TEXT in integrations/codex/hooks/codex_hook.py (tests assert equality).
 # A push is one message per queue call, so its reply line is concrete: the sender and the message id filled in.
-TAIL = "回复用 MCP 工具 send_message(from_peer='{peer}', to=<from>, body=..., reply_to=<id>)；不需要接话就不要回「收到」。"
-TAIL_ONE = ("回复用 MCP 工具 send_message(from_peer='{peer}', to='{to}', body=..., reply_to='{id}')；"
-            "不需要接话就不要回「收到」。")
+TEXT = {
+    "en": {
+        "tail_one": "To reply, use the MCP tool send_message(from_peer='{peer}', to='{to}', body=..., reply_to='{id}'). "
+                    "If no reply is needed, do not just say \"received\".",
+        "truncated": "\n(the body is over {limit} characters; only the first part is here. "
+                     "The full body is at the Bridge's /api/messages/{id})",
+    },
+    "zh": {
+        "tail_one": "回复用 MCP 工具 send_message(from_peer='{peer}', to='{to}', body=..., reply_to='{id}')；不需要接话就不要回「收到」。",
+        "truncated": "\n（正文超过 {limit} 字，这里只给了前面一段；完整正文见 Bridge 的 /api/messages/{id}）",
+    },
+}
+
+
+def lang() -> str:
+    """"zh" or "en": AGENT_BRIDGE_LANG when set (starts with zh or en, regional forms like zh-CN accepted; any other value falls through), else the OS
+    locale (zh when it starts with zh, on Windows also LANG_CHINESE as the UI language). Never raises."""
+    value = os.environ.get("AGENT_BRIDGE_LANG", "").strip().lower()
+    if value.startswith("zh"):
+        return "zh"
+    if value.startswith("en"):
+        return "en"
+    try:
+        name = locale.getlocale()[0] or ""
+    except Exception:
+        name = ""
+    if name.lower().startswith("zh"):
+        return "zh"
+    ui = _windows_ui_language()
+    return "zh" if ui is not None and (ui & 0x3FF) == 0x04 else "en"  # 0x04 = primary language id of Chinese
+
+
+def _windows_ui_language():
+    """The Windows UI language id (LANGID), or None off Windows or when it cannot be read."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes  # only on this fallback path
+        return ctypes.windll.kernel32.GetUserDefaultUILanguage()
+    except Exception:
+        return None
 
 
 def envelope(message_id: str, from_peer: str, body: str, peer: str) -> str:
     """The text Codex receives as a user turn: the hook's envelope, with the one-message reply line."""
+    tx = TEXT[lang()]
     if len(body) > BODY_MAX:
-        body = (body[:BODY_MAX]
-                + f"\n（正文超过 {BODY_MAX} 字，这里只给了前面一段；完整正文见 Bridge 的 /api/messages/{message_id}）")
-    tail = TAIL_ONE.format(peer=peer, to=from_peer, id=message_id)
+        body = body[:BODY_MAX] + tx["truncated"].format(limit=BODY_MAX, id=message_id)
+    tail = tx["tail_one"].format(peer=peer, to=from_peer, id=message_id)
     return f"[agent-bridge] {from_peer} · {message_id}\n{body}\n{tail}"
 
 

@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -86,6 +86,7 @@ svg{display:block}
 .icon-btn{width:28px;height:28px;border-radius:6px;display:inline-flex;align-items:center;justify-content:center;color:var(--text-2);flex:0 0 auto;transition:background-color 140ms ease-out,color 140ms ease-out}
 .icon-btn:hover{background:var(--hover);color:var(--text)}
 .icon-btn svg{width:15px;height:15px}
+.lang-toggle{min-width:36px;padding:0 8px;font-size:12px;font-weight:600;color:var(--text)}
 .chip-b{height:24px;padding:0 7px;border-radius:6px;border:1px solid transparent;font-size:12px;color:var(--text-2);white-space:nowrap;transition:background-color 140ms ease-out,color 140ms ease-out}
 .chip-b:hover{color:var(--text);background:var(--hover)}
 .chip-b[aria-pressed="true"]{background:var(--raised);border-color:var(--line-strong);color:var(--text)}
@@ -386,33 +387,34 @@ svg{display:block}
         <svg class="brand-mark" viewBox="0 0 18 18" aria-hidden="true"><circle cx="5.2" cy="9" r="3.1" fill="currentColor"/><circle cx="12.8" cy="9" r="3.1" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8.7 9h.6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
         <span>Agent Bridge</span>
       </div>
-      <div class="conn" id="conn" data-state="connecting"><span class="conn-dot"></span><span id="conn-label">连接中</span></div>
+      <div class="conn" id="conn" data-state="connecting"><span class="conn-dot"></span><span id="conn-label"></span></div>
     </div>
-    <div class="seg" role="group" aria-label="主视图">
-      <button type="button" id="view-msg" data-view="messages" aria-pressed="true">消息</button>
-      <button type="button" id="view-graph" data-view="graph" aria-pressed="false">图谱</button>
+    <div class="seg" role="group" data-i18n-aria="aria.mainView">
+      <button type="button" id="view-msg" data-view="messages" aria-pressed="true" data-i18n="nav.messages"></button>
+      <button type="button" id="view-graph" data-view="graph" aria-pressed="false" data-i18n="nav.graph"></button>
     </div>
     <div class="tb-right">
       <span class="tb-stats" id="tb-stats"></span>
-      <button type="button" class="attn" id="attn" hidden title="暂停的来回、等待过久的消息，以及已关闭会话还没收到的消息，点击只看这些">需要处理 <span id="attn-n">0</span></button>
-      <button type="button" class="icon-btn" id="theme-toggle" aria-label="切换主题" title="切换主题"><svg id="theme-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true"></svg></button>
+      <button type="button" class="attn" id="attn" hidden data-i18n-title="attn.title"><span data-i18n="attn.label"></span> <span id="attn-n">0</span></button>
+      <button type="button" class="btn lang-toggle" id="lang-toggle"></button>
+      <button type="button" class="icon-btn" id="theme-toggle" data-i18n-aria="theme.switch" data-i18n-title="theme.switch"><svg id="theme-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true"></svg></button>
     </div>
   </header>
 
-  <div class="reconnect" id="reconnect" role="status" hidden>连接断开，正在重连…</div>
+  <div class="reconnect" id="reconnect" role="status" hidden data-i18n="conn.banner"></div>
 
   <div class="body">
-    <aside class="side" aria-label="会话">
-      <div class="side-head"><span class="side-title">会话</span><span class="side-count" id="side-count"></span></div>
+    <aside class="side" data-i18n-aria="side.title">
+      <div class="side-head"><span class="side-title" data-i18n="side.title"></span><span class="side-count" id="side-count"></span></div>
       <div class="side-pane" id="pane-peers">
         <div class="side-tools">
           <label class="search">
             <svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="7" cy="7" r="4.5" stroke="currentColor" stroke-width="1.5"/><path d="M10.5 10.5L14 14" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
-            <input type="search" id="peer-q" placeholder="搜索会话" aria-label="搜索会话" autocomplete="off">
+            <input type="search" id="peer-q" data-i18n-ph="peers.search" data-i18n-aria="peers.search" autocomplete="off">
             <kbd id="peer-q-key" aria-hidden="true">/</kbd>
           </label>
-          <div class="chips" role="group" aria-label="运行时">
-            <button type="button" class="chip-b" data-rt="all" aria-pressed="true">全部</button>
+          <div class="chips" role="group" data-i18n-aria="aria.runtime">
+            <button type="button" class="chip-b" data-rt="all" aria-pressed="true" data-i18n="filter.all"></button>
             <button type="button" class="chip-b" data-rt="antigravity" aria-pressed="false">AGY</button>
             <button type="button" class="chip-b" data-rt="claude" aria-pressed="false">Claude</button>
             <button type="button" class="chip-b" data-rt="codex" aria-pressed="false">Codex</button>
@@ -426,13 +428,13 @@ svg{display:block}
     <main class="main" id="main">
       <section class="view" id="view-messages">
         <div class="toolbar">
-          <div class="seg" role="group" aria-label="消息范围">
-            <button type="button" data-scope="all" aria-pressed="true">全部</button>
-            <button type="button" data-scope="unacked" aria-pressed="false">未收到</button>
+          <div class="seg" role="group" data-i18n-aria="aria.scope">
+            <button type="button" data-scope="all" aria-pressed="true" data-i18n="filter.all"></button>
+            <button type="button" data-scope="unacked" aria-pressed="false" data-i18n="scope.unacked"></button>
           </div>
           <label class="search search-sm">
             <svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="7" cy="7" r="4.5" stroke="currentColor" stroke-width="1.5"/><path d="M10.5 10.5L14 14" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
-            <input type="search" id="msg-q" placeholder="搜索内容或会话" aria-label="搜索消息" autocomplete="off">
+            <input type="search" id="msg-q" data-i18n-ph="msg.search" data-i18n-aria="msg.searchAria" autocomplete="off">
           </label>
           <div class="filters" id="filters"></div>
           <span class="count" id="ws-count"></span>
@@ -444,37 +446,37 @@ svg{display:block}
         <div class="composer-wrap">
           <form class="composer" id="send" autocomplete="off">
             <div class="c-row">
-              <label class="c-field c-to">发给<select id="to" aria-label="发给"></select></label>
-            <div class="reply-chip" id="reply-chip" hidden><span id="reply-text"></span><button type="button" id="reply-clear" aria-label="取消回复" title="取消回复">×</button></div>
+              <label class="c-field c-to"><span data-i18n="composer.to"></span><select id="to" data-i18n-aria="composer.to"></select></label>
+            <div class="reply-chip" id="reply-chip" hidden><span id="reply-text"></span><button type="button" id="reply-clear" data-i18n-aria="reply.cancel" data-i18n-title="reply.cancel">×</button></div>
             </div>
             <div class="c-input">
-              <textarea id="body" rows="2" aria-label="内容" placeholder="输入内容"></textarea>
-              <button type="submit" class="btn-ink" id="send-btn">发送</button>
+              <textarea id="body" rows="2" data-i18n-aria="composer.body" data-i18n-ph="composer.placeholder"></textarea>
+              <button type="submit" class="btn-ink" id="send-btn" data-i18n="composer.send"></button>
             </div>
-            <div class="c-foot"><span>Ctrl+Enter 发送</span><span class="send-status" id="send-status" role="status"></span></div>
+            <div class="c-foot"><span data-i18n="composer.hint"></span><span class="send-status" id="send-status" role="status"></span></div>
           </form>
         </div>
       </section>
 
       <section class="view" id="view-graph-section" hidden>
         <div class="toolbar">
-          <div class="seg" id="graph-tabs" role="group" aria-label="图谱视图">
-            <button type="button" data-gview="peers" aria-pressed="true">关系图</button>
-            <button type="button" data-gview="swimlane" aria-pressed="false">时间线</button>
+          <div class="seg" id="graph-tabs" role="group" data-i18n-aria="aria.graphView">
+            <button type="button" data-gview="peers" aria-pressed="true" data-i18n="graph.peers"></button>
+            <button type="button" data-gview="swimlane" aria-pressed="false" data-i18n="graph.timeline"></button>
           </div>
           <span class="g-summary" id="graph-summary"></span>
-          <span class="g-legend" aria-hidden="true"><i style="--rt:var(--rt-claude)"></i>Claude<i style="--rt:var(--rt-antigravity)"></i>AGY<i style="--rt:var(--rt-codex)"></i>Codex<i style="--rt:var(--rt-dsh)"></i>DeepSeek<i style="--rt:var(--rt-human)"></i>人</span>
+          <span class="g-legend" aria-hidden="true"><i style="--rt:var(--rt-claude)"></i>Claude<i style="--rt:var(--rt-antigravity)"></i>AGY<i style="--rt:var(--rt-codex)"></i>Codex<i style="--rt:var(--rt-dsh)"></i>DeepSeek<i style="--rt:var(--rt-human)"></i><span data-i18n="runtime.human"></span></span>
           <div class="g-right">
-            <label class="check" id="g-win-opt"><input type="checkbox" id="graph-win"> 仅最近 24 小时</label>
+            <label class="check" id="g-win-opt"><input type="checkbox" id="graph-win"> <span data-i18n="graph.last24h"></span></label>
             <div class="zoom" id="g-zoom">
-              <button type="button" id="zoom-out" aria-label="缩小" title="缩小">−</button>
-              <button type="button" id="zoom-in" aria-label="放大" title="放大">+</button>
-              <button type="button" class="fit" id="graph-fit" aria-label="适应画布" title="适应画布（重置布局与缩放）">适应</button>
+              <button type="button" id="zoom-out" data-i18n-aria="zoom.out" data-i18n-title="zoom.out">−</button>
+              <button type="button" id="zoom-in" data-i18n-aria="zoom.in" data-i18n-title="zoom.in">+</button>
+              <button type="button" class="fit" id="graph-fit" data-i18n-aria="zoom.fitAria" data-i18n-title="zoom.fitTitle" data-i18n="zoom.fit"></button>
             </div>
           </div>
         </div>
         <div class="canvas" id="graph-body">
-          <svg id="peer-svg" class="graph-svg" role="img" aria-label="关系图">
+          <svg id="peer-svg" class="graph-svg" role="img" data-i18n-aria="graph.peers">
             <defs>
               <marker id="mk-clear" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="7" markerHeight="7" markerUnits="userSpaceOnUse" orient="auto"><path class="arrow-clear" d="M0,1 L9,5 L0,9 z"></path></marker>
               <marker id="mk-warn" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="7" markerHeight="7" markerUnits="userSpaceOnUse" orient="auto"><path class="arrow-warn" d="M0,1 L9,5 L0,9 z"></path></marker>
@@ -483,19 +485,19 @@ svg{display:block}
             <g id="peer-layer"></g>
           </svg>
           <div class="g-empty-state" id="g-empty" hidden>
-            <p>最近 24 小时没有往来</p>
-            <button type="button" class="btn" data-action="show-all">显示全部</button>
+            <p data-i18n="graph.emptyWin"></p>
+            <button type="button" class="btn" data-action="show-all" data-i18n="graph.showAll"></button>
           </div>
           <div class="swim-view" id="swim-view" hidden>
             <div class="swim-legend">
-              <span><i class="lg st-pending"></i>待接收</span>
-              <span><i class="lg st-delivered"></i>已送达</span>
-              <span><i class="lg st-acked"></i>已收到</span>
-              <span><i class="lg paused"></i>已暂停的来回</span>
-              <span><i class="lg reply-line"></i>回复关系</span>
+              <span><i class="lg st-pending"></i><span data-i18n="dlv.pending"></span></span>
+              <span><i class="lg st-delivered"></i><span data-i18n="dlv.delivered"></span></span>
+              <span><i class="lg st-acked"></i><span data-i18n="dlv.acked"></span></span>
+              <span><i class="lg paused"></i><span data-i18n="graph.pausedExchange"></span></span>
+              <span><i class="lg reply-line"></i><span data-i18n="graph.replyLink"></span></span>
             </div>
             <div class="swim-wrap" id="swim-wrap">
-              <svg id="swim-svg" class="swim-svg" role="img" aria-label="时间线">
+              <svg id="swim-svg" class="swim-svg" role="img" data-i18n-aria="graph.timeline">
                 <defs>
                   <marker id="sw-mk-reply" viewBox="0 0 8 8" refX="8" refY="4" markerWidth="6" markerHeight="6" markerUnits="userSpaceOnUse" orient="auto"><path class="sw-reply-arrow" d="M0,0 L8,4 L0,8 z"></path></marker>
                 </defs>
@@ -506,13 +508,13 @@ svg{display:block}
         </div>
       </section>
 
-      <aside class="drawer" id="drawer" hidden aria-label="详情">
+      <aside class="drawer" id="drawer" hidden data-i18n-aria="drawer.aria">
         <div class="dr-head">
           <div style="min-width:0;flex:1 1 auto">
             <div class="dr-kind" id="dr-kind"></div>
             <h3 class="dr-title" id="dr-title"></h3>
           </div>
-          <button type="button" class="icon-btn" id="dr-close" aria-label="关闭详情" title="关闭（Esc）"><svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></button>
+          <button type="button" class="icon-btn" id="dr-close" data-i18n-aria="drawer.close" data-i18n-title="drawer.closeTitle"><svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></button>
         </div>
         <div class="dr-body" id="dr-body"></div>
       </aside>
@@ -524,11 +526,384 @@ svg{display:block}
  'use strict';
  
  var Q = new URLSearchParams(window.location.search);
- var EVENT_NAMES = ['snapshot', 'peer_updated', 'peer_rebound', 'message_created',
+ // ---- i18n: en and zh tables, t() reads the current LANG. The tests extract this block by its markers.
+ var I18N = {
+  en: {
+   'doc.title': 'Agent Bridge',
+   'lang.switch': 'Switch language',
+   'conn.connecting': 'Connecting',
+   'conn.connected': 'Connected',
+   'conn.reconnecting': 'Reconnecting',
+   'conn.disconnected': 'Disconnected',
+   'conn.banner': 'Connection lost, reconnecting…',
+   'aria.mainView': 'Main view',
+   'nav.messages': 'Messages',
+   'nav.graph': 'Graph',
+   'stats.online': '{n} sessions online',
+   'stats.online.one': '1 session online',
+   'attn.label': 'Needs attention',
+   'attn.title': 'Paused exchanges, messages waiting too long, and messages to closed sessions not yet received. Click to show only these.',
+   'theme.switch': 'Switch theme',
+   'theme.toLight': 'Switch to light theme',
+   'theme.toDark': 'Switch to dark theme',
+   'side.title': 'Sessions',
+   'peers.search': 'Search sessions',
+   'aria.runtime': 'Runtime',
+   'filter.all': 'All',
+   'group.online': 'Online',
+   'peer.title': '{name} ({status})',
+   'status.busy': 'Active',
+   'status.idle': 'Idle',
+   'status.offline': 'Offline',
+   'relay.tag': 'Relay',
+   'relay.title': 'Dedicated relay session: forwards messages only, takes no tasks',
+   'unread.title': '{n} messages not yet received',
+   'unread.title.one': '1 message not yet received',
+   'launch.openedBy': 'Opened by {who}',
+   'launch.launched': 'Launched',
+   'launch.registered': 'Registered',
+   'launch.timeout': 'Timed out',
+   'launch.failed': 'Failed',
+   'seen.last': 'Last active',
+   'peers.none': 'No sessions yet',
+   'peers.noneHint': 'Open a session with an installed integration and it will appear here.',
+   'link.install': 'Installation guide',
+   'peers.noMatch': 'No matching sessions',
+   'peers.noMatchHint': 'Try another runtime or clear the search.',
+   'peers.noneOnline': 'No sessions online right now',
+   'peers.noneOnlineHint': 'Messages from closed sessions are still in the Messages list.',
+   'aria.scope': 'Message scope',
+   'scope.unacked': 'Not received',
+   'msg.search': 'Search content or session',
+   'msg.searchAria': 'Search messages',
+   'count.all': '{n} messages',
+   'count.all.one': '1 message',
+   'count.filtered': '{a} / {b} messages',
+   'composer.to': 'Send to',
+   'composer.pick': 'Choose session…',
+   'reply.to': 'Replying to {name}',
+   'reply.cancel': 'Cancel reply',
+   'composer.body': 'Message',
+   'composer.placeholder': 'Type a message',
+   'composer.send': 'Send',
+   'composer.hint': 'Ctrl+Enter to send',
+   'broadcast': 'Broadcast to all sessions',
+   'empty.none': 'No messages yet',
+   'empty.noneHint': 'Type below to message a session directly, or send to all sessions.',
+   'empty.filter': 'No messages match the current filter',
+   'empty.filterHint': 'Click × on the filter above to show all messages again.',
+   'empty.search': 'No messages match your search',
+   'empty.searchHint': 'Try other keywords.',
+   'empty.allRead': 'Every message has been received.',
+   'empty.connecting': 'Connecting to Bridge…',
+   'empty.firstRun': 'No session has connected yet.',
+   'empty.firstRunHint': 'Install any integration (Claude Code, Codex, Antigravity, DeepSeek), open a session, and it will appear here automatically.',
+   'pause.text': '{pair} paused: exchanging too fast',
+   'pause.resume': 'Resume',
+   'closed.text': '{name} is closed, {n} unread',
+   'closed.title': 'Show only messages for this session',
+   'dlv.pending': 'Pending',
+   'dlv.delivered': 'Delivered',
+   'dlv.acked': 'Received',
+   'dlv.stale': 'Waiting too long',
+   'dlv.title': '{label}: {time}',
+   'dlv.sessions': '{n} sessions',
+   'action.expand': 'Expand',
+   'action.collapse': 'Collapse',
+   'advisor.note': 'Read-only advisor (one-off call)',
+   'flag.urgent': 'Urgent',
+   'flag.paused': 'Paused',
+   'msg.noBody': '(no body)',
+   'ref.copyTitle': 'Click to copy path',
+   'copy.title': 'Click to copy',
+   'copy.button': 'Copy',
+   'copy.done': 'Copied',
+   'copy.failed': 'Copy failed',
+   'reply.jumpTitle': 'Jump to the message being replied to',
+   'reply.outside': 'The replied-to message is outside the loaded window',
+   'reply.jump': '↩ Replied-to message',
+   'action.reply': 'Reply',
+   'action.message': 'Send message',
+   'node.human': 'Operator',
+   'node.unreg': 'Not online yet: messages are saved and delivered once it comes online',
+   'node.sentRecv': 'Sent {sent} · Received {recv}',
+   'label.unreceivedN': 'Not received {n}',
+   'label.notReceived': 'Not received',
+   'peer.msgCounts': 'Sent {sent} · Received {recv} · Not received {unread}',
+   'kind.advisor': 'Read-only advisor',
+   'kind.session': 'Session',
+   'kind.link': 'Link',
+   'kind.message': 'Message',
+   'drawer.aria': 'Details',
+   'drawer.close': 'Close details',
+   'drawer.closeTitle': 'Close (Esc)',
+   'drawer.recent': 'Recent messages',
+   'drawer.noRecent': 'No recent messages involving this session',
+   'drawer.gone': 'This session is no longer in the list',
+   'drawer.msgOutside': 'This message is outside the loaded window',
+   'drawer.edgeEmpty': 'No messages on this link',
+   'kv.status': 'Status',
+   'kv.app': 'App',
+   'kv.workspace': 'Workspace',
+   'kv.sessionId': 'Session ID',
+   'kv.pid': 'Process',
+   'kv.messages': 'Messages',
+   'kv.sent': 'Sent',
+   'kv.id': 'ID',
+   'filter.session': 'Session: {name}',
+   'filter.edge': 'Session: {from} → {to}',
+   'filter.clear': 'Clear filter',
+   'jump.new': '{n} new messages ↓',
+   'jump.new.one': '1 new message ↓',
+   'notice.outside': 'This message is outside the loaded window (latest {n})',
+   'notice.closedReply': 'This session is closed, so you cannot reply directly',
+   'notice.resumeFailed': 'Resume failed: {err}',
+   'send.advisorPick': 'Read-only advisor (one-off call): choose the recipient manually',
+   'send.notInList': 'This target is not in the session list; choose the recipient manually',
+   'send.preparing': 'Ready to send to {name}',
+   'send.empty': 'Message is empty, not sent',
+   'send.pickFirst': 'Choose a recipient first',
+   'send.sending': 'Sending…',
+   'send.failed': 'Send failed: {err}',
+   'send.sent': 'Sent to {to}',
+   'err.peer_not_found': 'Session not found; it may have closed',
+   'err.ambiguous_handle': 'Several sessions match this address; pick one from the list',
+   'err.body_too_large': 'The content is too long',
+   'err.http': 'Request failed (HTTP {status})',
+   'err.network': 'Cannot reach Bridge; check that it is still running',
+   'runtime.human': 'Human',
+   'runtime.other': 'Other',
+   'glyph.human': 'You',
+   'graph.peers': 'Network',
+   'graph.timeline': 'Timeline',
+   'aria.graphView': 'Graph view',
+   'graph.last24h': 'Last 24 hours only',
+   'graph.summary': 'Sessions: {sessions} · Exchanges: {n}',
+   'graph.swimSummary': 'Timeline, latest messages: {n}',
+   'graph.emptyWin': 'No exchanges in the last 24 hours',
+   'graph.showAll': 'Show all',
+   'graph.noWin': 'No messages in the last 24 hours',
+   'graph.noSessions': 'No sessions to show',
+   'graph.tipAll': 'Turn off "Last 24 hours only" to see all loaded messages',
+   'zoom.out': 'Zoom out',
+   'zoom.in': 'Zoom in',
+   'zoom.fit': 'Fit',
+   'zoom.fitAria': 'Fit to canvas',
+   'zoom.fitTitle': 'Fit to canvas (resets layout and zoom)',
+   'edge.count': '{n} msgs',
+   'edge.count.one': '1 msg',
+   'count.msgs': '{n} messages',
+   'count.msgs.one': '1 message',
+   'graph.edgeClick': 'Click: show only messages on this link',
+   'graph.edgeUnacked': 'Not received {n} (pending {p})',
+   'graph.pausedExchange': 'Paused exchange',
+   'graph.replyLink': 'Reply link',
+   'graph.laneTitle': '{name}: click to open session',
+   'graph.colTitle': 'Click to open message',
+   'empty.filterGraph': 'No messages match this filter',
+   'time.unknown': 'Unknown time',
+   'time.now': 'just now',
+   'time.min': '{n} min ago',
+   'time.hour': '{n} h ago',
+   'time.day': '{n} d ago',
+   'time.local': ' (local time)'
+  },
+  zh: {
+   'doc.title': 'Agent Bridge',
+   'lang.switch': '切换语言',
+   'conn.connecting': '连接中',
+   'conn.connected': '已连接',
+   'conn.reconnecting': '重连中',
+   'conn.disconnected': '已断开',
+   'conn.banner': '连接断开，正在重连…',
+   'aria.mainView': '主视图',
+   'nav.messages': '消息',
+   'nav.graph': '图谱',
+   'stats.online': '{n} 个会话在线',
+   'attn.label': '需要处理',
+   'attn.title': '暂停的来回、等待过久的消息，以及已关闭会话还没收到的消息，点击只看这些',
+   'theme.switch': '切换主题',
+   'theme.toLight': '切换到浅色',
+   'theme.toDark': '切换到深色',
+   'side.title': '会话',
+   'peers.search': '搜索会话',
+   'aria.runtime': '运行时',
+   'filter.all': '全部',
+   'group.online': '在线',
+   'peer.title': '{name}（{status}）',
+   'status.busy': '活跃',
+   'status.idle': '空闲',
+   'status.offline': '离线',
+   'relay.tag': '邮差',
+   'relay.title': '专用转发会话：只转发消息，不接活',
+   'unread.title': '未收到的消息 {n} 条',
+   'launch.openedBy': '由 {who} 开启',
+   'launch.launched': '已启动',
+   'launch.registered': '已注册',
+   'launch.timeout': '超时',
+   'launch.failed': '失败',
+   'seen.last': '最后活动',
+   'peers.none': '还没有会话',
+   'peers.noneHint': '打开一个已装好集成的会话，它就会出现在这里。',
+   'link.install': '查看安装说明',
+   'peers.noMatch': '没有符合条件的会话',
+   'peers.noMatchHint': '换个运行时或清空搜索试试',
+   'peers.noneOnline': '现在没有在线的会话',
+   'peers.noneOnlineHint': '已关闭会话的消息仍在消息列表里',
+   'aria.scope': '消息范围',
+   'scope.unacked': '未收到',
+   'msg.search': '搜索内容或会话',
+   'msg.searchAria': '搜索消息',
+   'count.all': '{n} 条消息',
+   'count.filtered': '{a} / {b} 条',
+   'composer.to': '发给',
+   'composer.pick': '选择会话…',
+   'reply.to': '回复 {name}',
+   'reply.cancel': '取消回复',
+   'composer.body': '内容',
+   'composer.placeholder': '输入内容',
+   'composer.send': '发送',
+   'composer.hint': 'Ctrl+Enter 发送',
+   'broadcast': '所有会话（广播）',
+   'empty.none': '还没有消息',
+   'empty.noneHint': '在下方输入框直接发给会话，或发送给所有会话',
+   'empty.filter': '没有符合当前筛选条件的消息',
+   'empty.filterHint': '点击上方筛选条件的 × 恢复全部消息',
+   'empty.search': '没有匹配搜索的消息',
+   'empty.searchHint': '换个关键词试试',
+   'empty.allRead': '所有消息都已收到',
+   'empty.connecting': '正在连接 Bridge…',
+   'empty.firstRun': '还没有会话连上来。',
+   'empty.firstRunHint': '装好任一集成（Claude Code、Codex、Antigravity、DeepSeek）后打开一个会话，它会自动出现在这里。',
+   'pause.text': '{pair} 来回太快，已自动暂停',
+   'pause.resume': '恢复',
+   'closed.text': '{name} 已关闭，还有 {n} 条未读',
+   'closed.title': '只看这个会话的消息',
+   'dlv.pending': '待接收',
+   'dlv.delivered': '已送达',
+   'dlv.acked': '已收到',
+   'dlv.stale': '等待过久',
+   'dlv.title': '{label}：{time}',
+   'dlv.sessions': '{n} 个会话',
+   'action.expand': '展开',
+   'action.collapse': '收起',
+   'advisor.note': '只读顾问（单次调用，不常驻）',
+   'flag.urgent': '紧急',
+   'flag.paused': '已暂停',
+   'msg.noBody': '（无正文）',
+   'ref.copyTitle': '点击复制路径',
+   'copy.title': '点击复制',
+   'copy.button': '复制',
+   'copy.done': '已复制',
+   'copy.failed': '复制失败',
+   'reply.jumpTitle': '跳到被回复的消息',
+   'reply.outside': '被回复的消息不在当前窗口内',
+   'reply.jump': '↩ 回复的消息',
+   'action.reply': '回复',
+   'action.message': '发消息',
+   'node.human': '操作者',
+   'node.unreg': '尚未上线：消息已保存，等它上线后送达',
+   'node.sentRecv': '发出 {sent} · 收到 {recv}',
+   'label.unreceivedN': '未收到 {n}',
+   'label.notReceived': '未收到',
+   'peer.msgCounts': '发出 {sent} · 收到 {recv} · 未收到 {unread}',
+   'kind.advisor': '只读顾问',
+   'kind.session': '会话',
+   'kind.link': '连线',
+   'kind.message': '消息',
+   'drawer.aria': '详情',
+   'drawer.close': '关闭详情',
+   'drawer.closeTitle': '关闭（Esc）',
+   'drawer.recent': '最近消息',
+   'drawer.noRecent': '最近没有与它相关的消息',
+   'drawer.gone': '这个会话已不在列表中',
+   'drawer.msgOutside': '这条消息不在当前窗口内',
+   'drawer.edgeEmpty': '这条连线上没有消息',
+   'kv.status': '状态',
+   'kv.app': '应用',
+   'kv.workspace': '工作目录',
+   'kv.sessionId': '会话 ID',
+   'kv.pid': '进程',
+   'kv.messages': '消息',
+   'kv.sent': '发出',
+   'kv.id': '编号',
+   'filter.session': '会话：{name}',
+   'filter.edge': '会话：{from} → {to}',
+   'filter.clear': '清除筛选',
+   'jump.new': '{n} 条新消息 ↓',
+   'notice.outside': '这条消息不在当前窗口内（最近 {n} 条）',
+   'notice.closedReply': '这个会话已关闭，不能直接回复',
+   'notice.resumeFailed': '恢复失败：{err}',
+   'send.advisorPick': '只读顾问（单次调用，不常驻），请手动选择收件人',
+   'send.notInList': '该对象不在会话列表里，请手动选择收件人',
+   'send.preparing': '准备发给 {name}',
+   'send.empty': '内容为空，未发送',
+   'send.pickFirst': '先选择发给哪个会话',
+   'send.sending': '发送中…',
+   'send.failed': '发送失败：{err}',
+   'send.sent': '已发送给 {to}',
+   'err.peer_not_found': '找不到这个会话，它可能已关闭',
+   'err.ambiguous_handle': '有多个会话对应这个地址，请从列表里选一个',
+   'err.body_too_large': '内容太长了',
+   'err.http': '请求失败（HTTP {status}）',
+   'err.network': '连不上 Bridge，确认它还在运行',
+   'runtime.human': '人',
+   'runtime.other': '其他',
+   'glyph.human': '人',
+   'graph.peers': '关系图',
+   'graph.timeline': '时间线',
+   'aria.graphView': '图谱视图',
+   'graph.last24h': '仅最近 24 小时',
+   'graph.summary': '{sessions} 个会话 · {n} 条往来',
+   'graph.swimSummary': '最近 {n} 条消息的时间线',
+   'graph.emptyWin': '最近 24 小时没有往来',
+   'graph.showAll': '显示全部',
+   'graph.noWin': '最近 24 小时没有消息往来',
+   'graph.noSessions': '没有可显示的会话',
+   'graph.tipAll': '关闭「仅最近 24 小时」可查看全部已加载消息',
+   'zoom.out': '缩小',
+   'zoom.in': '放大',
+   'zoom.fit': '适应',
+   'zoom.fitAria': '适应画布',
+   'zoom.fitTitle': '适应画布（重置布局与缩放）',
+   'edge.count': '{n} 条',
+   'count.msgs': '{n} 条消息',
+   'graph.edgeClick': '点击：只看这条连线上的消息',
+   'graph.edgeUnacked': '未收到 {n}（待接收 {p}）',
+   'graph.pausedExchange': '已暂停的来回',
+   'graph.replyLink': '回复关系',
+   'graph.laneTitle': '{name}：点击查看会话',
+   'graph.colTitle': '点击查看消息',
+   'empty.filterGraph': '这个筛选条件下没有消息',
+   'time.unknown': '时间未知',
+   'time.now': '刚刚',
+   'time.min': '{n} 分钟前',
+   'time.hour': '{n} 小时前',
+   'time.day': '{n} 天前',
+   'time.local': '（本地时间）'
+  }
+ };
+ var KEY_LANG = 'agentBridge.lang';
+ var LANG;
+ function detectLang() {
+  var v = (Q.get('lang') || '').toLowerCase();
+  if (v !== 'en' && v !== 'zh') v = storedText(KEY_LANG);
+  if (v !== 'en' && v !== 'zh') v = /^zh/i.test(navigator.language || '') ? 'zh' : 'en';
+  return v;
+ }
+ function t(key, params) {
+  // English singular: a key with a ".one" entry is used when its count is exactly 1 (zh has no plural).
+  if (LANG !== 'zh' && params && params.n === 1 && Object.prototype.hasOwnProperty.call(I18N.en, key + '.one')) key += '.one';
+  var table = I18N[LANG] || I18N.en;
+  var s = Object.prototype.hasOwnProperty.call(table, key) ? table[key] : (Object.prototype.hasOwnProperty.call(I18N.en, key) ? I18N.en[key] : key);
+  if (params) s = s.replace(/\{(\w+)\}/g, function (m, k) { return Object.prototype.hasOwnProperty.call(params, k) ? String(params[k]) : m; });
+  return s;
+ }
+ // A label keyed by a raw value (status, launch state, delivery state); an unknown value is shown as it is.
+ function lookup(prefix, value) { return Object.prototype.hasOwnProperty.call(I18N.en, prefix + value) ? t(prefix + value) : value; }
+ // ---- end i18n
+ var EVENT_NAMES =['snapshot', 'peer_updated', 'peer_rebound', 'message_created',
   'message_delivered', 'message_acked', 'pair_paused', 'pair_resumed', 'launch_updated'];
- var STATUS_WORD = { busy: '活跃', idle: '空闲', offline: '离线' };
- var DELIVERY_LABEL = { pending: '待接收', delivered: '已送达', acked: '已收到' };
- var LAUNCH_WORD = { launched: '已启动', registered: '已注册', timeout: '超时', failed: '失败' };
  var RUNTIME_KEYS = ['antigravity', 'claude', 'codex', 'dsh', 'human'];
  var STREAM_LIMIT = 200, SWIM_LATEST = 24, SWIM_FILTER_MAX = 60, TICK_MS = 30000;
  var PEER_DEBOUNCE_MS = 200, RECONNECT_MS = 3000, PULSE_MS = 1400, FLASH_MS = 1800;
@@ -546,7 +921,8 @@ svg{display:block}
   rt: 'all', query: '', mq: '',
   groupOpen: { on: true }, scope: 'all',
   filter: null, drawer: null, drawerKey: '', reply: null, expanded: new Set(), dlvOpen: new Set(), gwinCount: 0,
-  follow: true, newSinceFollow: 0, notice: '', noticeTimer: null,
+  follow: true, newSinceFollow: 0, notice: '', noticeParams: null, noticeTimer: null,
+  sendKey: '', sendParams: null, sendErr: false,
   flashId: null, flashUntil: 0, flashTimer: null,
   gview: storedText(KEY_GVIEW) === 'swimlane' ? 'swimlane' : 'peers',
   win24: storedFlag(KEY_WIN, true),
@@ -559,6 +935,7 @@ svg{display:block}
   reconnect: document.getElementById('reconnect'), tbStats: document.getElementById('tb-stats'),
   attn: document.getElementById('attn'), attnN: document.getElementById('attn-n'),
   themeToggle: document.getElementById('theme-toggle'), themeIcon: document.getElementById('theme-icon'),
+  langToggle: document.getElementById('lang-toggle'),
   viewMsg: document.getElementById('view-msg'), viewGraph: document.getElementById('view-graph'),
   peerQ: document.getElementById('peer-q'),
   peers: document.getElementById('peers'), sideCount: document.getElementById('side-count'),
@@ -593,9 +970,8 @@ svg{display:block}
   if (p && p.peer && p.peer.runtime) return p.peer.runtime;
   return /^agy[-_]/i.test(name) ? 'antigravity' : '';
  }
- function displayName(name) { return name === '*' ? '所有会话（广播）' : name; }
+ function displayName(name) { return name === '*' ? t('broadcast') : name; }
  var README_URL = 'https://github.com/LingXuanYin/agent-bridge#readme';
- var ADVISOR_NOTE = '只读顾问（单次调用，不常驻）';
  // A name that is not a session in the list but is an advisor-<profile> record of one read-only ask_advisor call.
  function advisorOnly(name) { return String(name || '').indexOf('advisor-') === 0 && !peerByName(name); }
  function readmeLink(text) { return h('a', { class: 'ext-link', href: README_URL, target: '_blank', rel: 'noopener', text: text }); }
@@ -607,7 +983,7 @@ svg{display:block}
   state.theme = mode === 'light' || mode === 'dark' ? mode : 'auto';
   var dark = resolvedTheme() === 'dark';
   document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
-  var label = dark ? '切换到浅色' : '切换到深色';
+  var label = dark ? t('theme.toLight') : t('theme.toDark');
   els.themeToggle.title = label;
   els.themeToggle.setAttribute('aria-label', label);
   els.themeIcon.innerHTML = dark ? SUN_ICON : MOON_ICON;
@@ -616,6 +992,37 @@ svg{display:block}
   var next = resolvedTheme() === 'dark' ? 'light' : 'dark';
   storeText(KEY_THEME, next);
   applyTheme(next);
+ }
+ // Static text and attributes carry data-i18n* markers; everything rendered by JS is re-run through renderAll().
+ function applyStatic() {
+  document.documentElement.lang = LANG === 'zh' ? 'zh-CN' : 'en';
+  document.title = t('doc.title');
+  document.querySelectorAll('[data-i18n]').forEach(function (el) { el.textContent = t(el.getAttribute('data-i18n')); });
+  [['data-i18n-aria', 'aria-label'], ['data-i18n-title', 'title'], ['data-i18n-ph', 'placeholder']].forEach(function (pair) {
+   document.querySelectorAll('[' + pair[0] + ']').forEach(function (el) { el.setAttribute(pair[1], t(el.getAttribute(pair[0]))); });
+  });
+  // The toggle shows the other language's label: 中 while in English, EN while in Chinese.
+  els.langToggle.textContent = LANG === 'zh' ? 'EN' : '中';
+  els.langToggle.setAttribute('aria-label', t('lang.switch'));
+  els.langToggle.setAttribute('title', t('lang.switch'));
+ }
+ function setLang(next) {
+  LANG = next === 'zh' ? 'zh' : 'en';
+  storeText(KEY_LANG, LANG);
+  // A ?lang= in the URL would override the stored choice on reload, so drop it.
+  try {
+    var u = new URL(window.location.href);
+    if (u.searchParams.has('lang')) { u.searchParams.delete('lang'); history.replaceState(null, '', u.pathname + u.search + u.hash); }
+  } catch (e) {}
+  // Already-translated text: the send status line and a resume-failure notice.
+  state.sendKey = ''; state.sendParams = null; state.sendErr = false;
+  if (state.notice === 'notice.resumeFailed') { clearTimeout(state.noticeTimer); state.notice = ''; state.noticeParams = null; }
+  els.to.removeAttribute('data-key'); // the recipient options are cached by their key, so force a rebuild
+  applyStatic();
+  applyTheme(state.theme);
+  renderSendStatus();
+  tickSeen();
+  renderAll();
  }
  function chevron() {
   var s = sv('svg', { viewBox: '0 0 10 10', class: 'chev', 'aria-hidden': 'true' });
@@ -638,8 +1045,8 @@ svg{display:block}
   var live = null;
   if (p.runtime === 'claude') state.sessions.some(function (r) { if (r.alive && r.sessionId === p.handle) live = r; return live !== null; });
   var ms = live ? Number(live.updatedAt) : 0, at = new Date(ms);
-  if (ms > 0 && !isNaN(at.getTime())) return { iso: at.toISOString(), label: '最后活动' };
-  return { iso: p.last_seen_at, label: '最后活动' };
+  if (ms > 0 && !isNaN(at.getTime())) return { iso: at.toISOString(), label: t('seen.last') };
+  return { iso: p.last_seen_at, label: t('seen.last') };
  }
  // A delivery sent more than STALE_MS ago and still not acknowledged.
  function isStaleDelivery(m, d) {
@@ -652,7 +1059,7 @@ function isPairPaused(m) {
   return state.pauses.has(pairOf(m)) && (m.deliveries || []).some(function (d) { return d.state === 'pending'; });
  }
 function pairLabel(p) { return displayName(p.a) + ' ↔ ' + displayName(p.b); }
-// A closed (offline) session with unread messages sent to it by name; it stays in 需要处理 until they are read.
+// A closed (offline) session with unread messages sent to it by name; it stays in Needs attention until they are read.
 // Broadcasts are left out: one broadcast would otherwise list every closed session.
 function isClosedPeer(name) { var p = peerByName(name); return !!p && p.status === 'offline'; }
 function closedUnread() {
@@ -660,7 +1067,7 @@ function closedUnread() {
    .sort(function (a, b) { return a.peer.localeCompare(b.peer); });
  }
 function hasUnreadToClosed(m) {
-  if (m.to === '*') return false; // broadcasts never put a closed session in 需要处理
+  if (m.to === '*') return false; // broadcasts never put a closed session in Needs attention
   return (m.deliveries || []).some(function (d) { return d.state !== 'acked' && isClosedPeer(d.peer); });
 }
 function attentionCount() { return state.pauses.size + state.messages.filter(isStale).length + closedUnread().length; }
@@ -687,30 +1094,30 @@ function attentionCount() { return state.pauses.size + state.messages.filter(isS
  // ---- header
  function renderTop() {
   els.conn.setAttribute('data-state', state.conn);
-  els.connLabel.textContent = state.conn === 'connected' ? '已连接' : (state.conn === 'reconnecting' ? '重连中' : (state.conn === 'disconnected' ? '已断开' : '连接中'));
+  els.connLabel.textContent = t(state.conn === 'connected' ? 'conn.connected' : (state.conn === 'reconnecting' ? 'conn.reconnecting' : (state.conn === 'disconnected' ? 'conn.disconnected' : 'conn.connecting')));
   setHidden(els.reconnect, !(state.conn === 'reconnecting' || state.conn === 'disconnected'));
   var online = state.peers.filter(function (p) { return p.status !== 'offline'; }).length;
-  els.tbStats.textContent = online + ' 个会话在线';
+  els.tbStats.textContent = t('stats.online', { n: online });
   var n = attentionCount();
   setHidden(els.attn, n === 0);
   els.attnN.textContent = String(n);
   els.attn.setAttribute('aria-pressed', String(!!(state.filter && state.filter.type === 'attention')));
  }
  function renderMetrics() { renderTop(); }
- // ---- sidebar: one list, titled 会话
+ // ---- sidebar: one list, titled Sessions
  function peerRow(p, selected) {
   var offline = p.status === 'offline', seen = seenBasis(p), L = launchFor(p.peer);
   var relay = !!(p.meta && p.meta.role === 'relay');
-  return h('button', { type: 'button', class: 'row' + (offline ? ' is-offline' : ''), 'data-peer': p.peer, 'aria-pressed': String(selected), title: p.peer + '（' + (STATUS_WORD[p.status] || p.status) + '）' }, [
+  return h('button', { type: 'button', class: 'row' + (offline ? ' is-offline' : ''), 'data-peer': p.peer, 'aria-pressed': String(selected), title: t('peer.title', { name: p.peer, status: lookup('status.', p.status) }) }, [
    h('span', { class: 'row-1' }, [
     h('span', { class: 'dot ' + p.status }),
     h('span', { class: 'row-name', text: short(p.peer, 18) }),
-    relay ? h('span', { class: 'tag-n', title: '专用转发会话：只转发消息，不接活', text: '邮差' }) : null,
+    relay ? h('span', { class: 'tag-n', title: t('relay.title'), text: t('relay.tag') }) : null,
     h('span', { class: 'rt rt-' + rtKey(p.runtime), text: runtimeShort(p.runtime) }),
-    p.unread_count > 0 ? h('span', { class: 'unread', title: '未收到的消息 ' + p.unread_count + ' 条', text: String(p.unread_count) }) : null
+    p.unread_count > 0 ? h('span', { class: 'unread', title: t('unread.title', { n: p.unread_count }), text: String(p.unread_count) }) : null
    ]),
    h('span', { class: 'row-2' }, [
-    L ? h('span', { class: 'ws', text: '由 ' + L.opened_by + ' 开启' }) : null,
+    L ? h('span', { class: 'ws', text: t('launch.openedBy', { who: L.opened_by }) }) : null,
     L ? h('span', { class: 'sep', text: '·' }) : null,
     h('span', { class: 'ws', text: shortPath(p.workspace) }),
     h('span', { class: 'sep', text: '·' }),
@@ -722,7 +1129,7 @@ function attentionCount() { return state.pauses.size + state.messages.filter(isS
   els.peerQ.value = state.query;
   document.querySelectorAll('[data-rt]').forEach(function (b) { b.setAttribute('aria-pressed', String(b.getAttribute('data-rt') === state.rt)); });
   var q = state.query.trim().toLowerCase();
-  // The sidebar lists online sessions only; closed ones stay in the stream and in 需要处理.
+  // The sidebar lists online sessions only; closed ones stay in the stream and in Needs attention.
   var rows = state.peers.filter(function (p) {
    if (p.status === 'offline') return false;
    if (state.rt !== 'all' && p.runtime !== state.rt) return false;
@@ -737,12 +1144,12 @@ function attentionCount() { return state.pauses.size + state.messages.filter(isS
   var sel = state.drawer && state.drawer.kind === 'peer' ? state.drawer.name : null;
   els.sideCount.textContent = on.length ? String(on.length) : '';
   var nodes = [];
-  if (!state.peers.length) { if (noSessionsYet()) nodes.push(h('div', { class: 'empty-note' }, [h('b', { text: '还没有会话' }), '打开一个已装好集成的会话，它就会出现在这里。', h('div', {}, [readmeLink('查看安装说明')])])); }
+  if (!state.peers.length) { if (noSessionsYet()) nodes.push(h('div', { class: 'empty-note' }, [h('b', { text: t('peers.none') }), t('peers.noneHint'), h('div', {}, [readmeLink(t('link.install'))])])); }
   else if (!rows.length) {
-   if (state.query || state.rt !== 'all') nodes.push(h('div', { class: 'empty-note' }, [h('b', { text: '没有符合条件的会话' }), '换个运行时或清空搜索试试']));
-   else nodes.push(h('div', { class: 'empty-note' }, [h('b', { text: '现在没有在线的会话' }), '已关闭会话的消息仍在消息列表里']));
+   if (state.query || state.rt !== 'all') nodes.push(h('div', { class: 'empty-note' }, [h('b', { text: t('peers.noMatch') }), t('peers.noMatchHint')]));
+   else nodes.push(h('div', { class: 'empty-note' }, [h('b', { text: t('peers.noneOnline') }), t('peers.noneOnlineHint')]));
   } else {
-   nodes.push(groupHead('on', '在线', on.length, state.groupOpen.on));
+   nodes.push(groupHead('on', t('group.online'), on.length, state.groupOpen.on));
    if (state.groupOpen.on) on.forEach(function (p) { nodes.push(peerRow(p, p.peer === sel)); });
   }
   els.peers.replaceChildren.apply(els.peers, nodes);
@@ -756,9 +1163,9 @@ function attentionCount() { return state.pauses.size + state.messages.filter(isS
   if (els.to.getAttribute('data-key') === key) return;
   var current = els.to.value;
   // No default recipient: a broadcast reaches every session, so it must be an explicit choice.
-  var options = [h('option', { value: '', text: '选择会话…', disabled: 'disabled' })];
+  var options = [h('option', { value: '', text: t('composer.pick'), disabled: 'disabled' })];
   names.forEach(function (n) { options.push(h('option', { value: n, text: n })); });
-  options.push(h('option', { value: '*', text: '所有会话（广播）' }));
+  options.push(h('option', { value: '*', text: t('broadcast') }));
   els.to.replaceChildren.apply(els.to, options);
   els.to.setAttribute('data-key', key);
   els.to.value = (current && (current === '*' || names.indexOf(current) !== -1)) ? current : '';
@@ -767,10 +1174,10 @@ function attentionCount() { return state.pauses.size + state.messages.filter(isS
  function renderFilters() {
   var f = state.filter, nodes = [];
   if (f) {
-   var text = f.type === 'node' ? '会话：' + f.name : (f.type === 'edge' ? '会话：' + f.from + ' → ' + f.to : '需要处理');
-   nodes.push(h('span', { class: 'fchip' }, [h('span', { text: text }), h('button', { type: 'button', 'data-action': 'clear-filter', 'aria-label': '清除筛选', title: '清除筛选', text: '×' })]));
+   var text = f.type === 'node' ? t('filter.session', { name: f.name }) : (f.type === 'edge' ? t('filter.edge', { from: f.from, to: f.to }) : t('attn.label'));
+   nodes.push(h('span', { class: 'fchip' }, [h('span', { text: text }), h('button', { type: 'button', 'data-action': 'clear-filter', 'aria-label': t('filter.clear'), title: t('filter.clear'), text: '×' })]));
   }
-  if (state.notice) nodes.push(h('span', { class: 'count', text: state.notice }));
+  if (state.notice) nodes.push(h('span', { class: 'count', text: t(state.notice, state.noticeParams) }));
   els.filters.replaceChildren.apply(els.filters, nodes);
   els.filters.style.display = nodes.length ? '' : 'none';
  }
@@ -790,51 +1197,51 @@ function attentionCount() { return state.pauses.size + state.messages.filter(isS
  function renderComposerReply() {
   var r = state.reply;
   setHidden(els.replyChip, !r);
-  if (r) els.replyText.textContent = '回复 ' + displayName(r.target || r.from);
+  if (r) els.replyText.textContent = t('reply.to', { name: displayName(r.target || r.from) });
  }
  function emptyBlock() {
-  var msg = '还没有消息', sub = '在下方输入框直接发给会话，或发送给所有会话', more = null;
-  if (state.filter) { msg = '没有符合当前筛选条件的消息'; sub = '点击上方筛选条件的 × 恢复全部消息'; }
-  else if (state.mq) { msg = '没有匹配搜索的消息'; sub = '换个关键词试试'; }
-  else if (state.scope === 'unacked') { msg = '所有消息都已收到'; sub = ''; }
-  else if (!snapshotSeen) { msg = '正在连接 Bridge…'; sub = ''; }
+  var msg = t('empty.none'), sub = t('empty.noneHint'), more = null;
+  if (state.filter) { msg = t('empty.filter'); sub = t('empty.filterHint'); }
+  else if (state.mq) { msg = t('empty.search'); sub = t('empty.searchHint'); }
+  else if (state.scope === 'unacked') { msg = t('empty.allRead'); sub = ''; }
+  else if (!snapshotSeen) { msg = t('empty.connecting'); sub = ''; }
   else if (noSessionsYet()) {
-   msg = '还没有会话连上来。';
-   sub = '装好任一集成（Claude Code、Codex、Antigravity、DeepSeek）后打开一个会话，它会自动出现在这里。';
-   more = h('small', {}, [readmeLink('查看安装说明')]);
+   msg = t('empty.firstRun');
+   sub = t('empty.firstRunHint');
+   more = h('small', {}, [readmeLink(t('link.install'))]);
   }
   return h('div', { class: 'empty-block' }, [h('p', { text: msg }), sub ? h('small', { text: sub }) : null, more]);
  }
  function pauseBanner(p) {
   return h('div', { class: 'pause-banner', role: 'status' }, [
-   h('span', { class: 'pause-text', text: pairLabel(p) + ' 来回太快，已自动暂停' }),
-   h('button', { type: 'button', class: 'btn', 'data-action': 'resume', 'data-a': p.a, 'data-b': p.b, text: '恢复' })
+   h('span', { class: 'pause-text', text: t('pause.text', { pair: pairLabel(p) }) }),
+   h('button', { type: 'button', class: 'btn', 'data-action': 'resume', 'data-a': p.a, 'data-b': p.b, text: t('pause.resume') })
   ]);
  }
  function closedBanner(p) {
   return h('div', { class: 'pause-banner closed-banner', role: 'status' }, [
-   h('button', { type: 'button', class: 'closed-item', 'data-action': 'closed-filter', 'data-name': p.peer, title: '只看这个会话的消息', text: p.peer + ' 已关闭，还有 ' + p.direct_unread_count + ' 条未读' })
+   h('button', { type: 'button', class: 'closed-item', 'data-action': 'closed-filter', 'data-name': p.peer, title: t('closed.title'), text: t('closed.text', { name: p.peer, n: p.direct_unread_count }) })
   ]);
  }
  function deliveryNode(m, d) {
-  var stale = isStaleDelivery(m, d), label = stale ? '等待过久' : (DELIVERY_LABEL[d.state] || d.state);
+  var stale = isStaleDelivery(m, d), label = stale ? t('dlv.stale') : lookup('dlv.', d.state);
   var when = d.state === 'acked' ? d.acked_at : (d.state === 'delivered' ? d.delivered_at : null);
-  return h('span', { class: 'dlv ' + d.state + (stale ? ' stale' : ''), title: when ? label + '：' + msgTime(when) : label }, [
+  return h('span', { class: 'dlv ' + d.state + (stale ? ' stale' : ''), title: when ? t('dlv.title', { label: label, time: msgTime(when) }) : label }, [
    h('i'), d.peer + ' · ' + label
   ]);
  }
- // More than three recipients: one summary line, the per-recipient list only on 展开.
+ // More than three recipients: one summary line, the per-recipient list only when expanded.
  function deliveryFoot(m, list) {
   if (list.length <= 3) return list.map(function (d) { return deliveryNode(m, d); });
   var counts = { acked: 0, delivered: 0, pending: 0 };
   list.forEach(function (d) { if (counts[d.state] !== undefined) counts[d.state] += 1; });
-  var open = state.dlvOpen.has(m.id), parts = [h('span', { class: 'dlv-n', text: list.length + ' 个会话' })];
-  [['acked', '已收到'], ['delivered', '已送达'], ['pending', '待接收']].forEach(function (kv) {
+  var open = state.dlvOpen.has(m.id), parts = [h('span', { class: 'dlv-n', text: t('dlv.sessions', { n: list.length }) })];
+  [['acked', t('dlv.acked')], ['delivered', t('dlv.delivered')], ['pending', t('dlv.pending')]].forEach(function (kv) {
    if (!counts[kv[0]]) return;
    parts.push(h('span', { class: 'dlv ' + kv[0] }, [h('i'), kv[1] + ' ' + counts[kv[0]]]));
   });
   var sum = h('span', { class: 'dlv-sum' }, parts.reduce(function (acc, node, i) { if (i) acc.push(h('span', { class: 'dlv-sep', text: '·' })); acc.push(node); return acc; }, []));
-  var toggle = h('button', { type: 'button', class: 'lnk', 'data-action': 'dlv-toggle', 'data-id': m.id, 'aria-expanded': String(open), text: open ? '收起' : '展开' });
+  var toggle = h('button', { type: 'button', class: 'lnk', 'data-action': 'dlv-toggle', 'data-id': m.id, 'aria-expanded': String(open), text: t(open ? 'action.collapse' : 'action.expand') });
   var nodes = [sum, toggle];
   if (open) list.forEach(function (d) { nodes.push(deliveryNode(m, d)); });
   return nodes;
@@ -845,31 +1252,31 @@ function attentionCount() { return state.pauses.size + state.messages.filter(isS
   var head = h('div', { class: 'card-head' }, [
    h('span', { class: 'from-dot', style: rtStyle(fromRt) }),
    h('span', { class: 'route' }, [h('span', { text: m.from }), h('span', { class: 'arr', text: '→' }), h('span', { class: 'to', text: displayName(m.to) })]),
-   [m.from, m.to].some(advisorOnly) ? h('span', { class: 'flag adv', text: ADVISOR_NOTE }) : null,
-   m.priority === 'urgent' ? h('span', { class: 'flag', text: '紧急' }) : null,
-   paused ? h('span', { class: 'flag', text: '已暂停' }) : null,
+   [m.from, m.to].some(advisorOnly) ? h('span', { class: 'flag adv', text: t('advisor.note') }) : null,
+   m.priority === 'urgent' ? h('span', { class: 'flag', text: t('flag.urgent') }) : null,
+   paused ? h('span', { class: 'flag', text: t('flag.paused') }) : null,
    h('time', { class: 'time', datetime: m.created_at, title: stampTitle(m.created_at), text: msgTime(m.created_at) })
   ]);
   var md = h('div', { class: 'md', 'data-id': m.id });
   if (String(m.body || '').trim()) md.innerHTML = renderMarkdown(m.body);
-  else md.appendChild(h('span', { class: 'dr-empty', text: '（无正文）' }));
+  else md.appendChild(h('span', { class: 'dr-empty', text: t('msg.noBody') }));
   var children = [head];
   if (!summaryIsRedundant(m)) children.push(h('div', { class: 'summary', text: m.summary }));
   children.push(md);
   if (m.refs && m.refs.length) {
    children.push(h('div', { class: 'card-refs' }, m.refs.map(function (path) {
-    return h('button', { type: 'button', class: 'ref', 'data-action': 'copy', 'data-path': path, title: '点击复制路径', text: path });
+    return h('button', { type: 'button', class: 'ref', 'data-action': 'copy', 'data-path': path, title: t('ref.copyTitle'), text: path });
    })));
   }
   var extra = [];
   if (m.reply_to) {
    var parent = state.byId.get(m.reply_to);
    extra.push(h('button', {
-    type: 'button', class: 'lnk', 'data-action': 'jump', 'data-id': m.reply_to, title: parent ? '跳到被回复的消息' : '被回复的消息不在当前窗口内',
-    disabled: parent ? null : 'disabled', text: '↩ 回复的消息'
+    type: 'button', class: 'lnk', 'data-action': 'jump', 'data-id': m.reply_to, title: parent ? t('reply.jumpTitle') : t('reply.outside'),
+    disabled: parent ? null : 'disabled', text: t('reply.jump')
    }));
   }
-  extra.push(h('button', { type: 'button', class: 'reply-btn', 'data-action': 'reply', 'data-id': m.id, text: '回复' }));
+  extra.push(h('button', { type: 'button', class: 'reply-btn', 'data-action': 'reply', 'data-id': m.id, text: t('action.reply') }));
   var foot = deliveryFoot(m, m.deliveries || []);
   foot.push(h('span', { class: 'card-extra' }, extra));
   children.push(h('div', { class: 'card-foot' }, foot));
@@ -882,18 +1289,18 @@ function attentionCount() { return state.pauses.size + state.messages.filter(isS
    var lh = parseFloat(getComputedStyle(el).lineHeight) || 23;
    if (el.scrollHeight > lh * 12 + 8) {
     el.classList.add('clamp');
-    el.insertAdjacentElement('afterend', h('button', { type: 'button', class: 'more', 'data-action': 'expand', 'data-id': id, text: '展开' }));
+    el.insertAdjacentElement('afterend', h('button', { type: 'button', class: 'more', 'data-action': 'expand', 'data-id': id, text: t('action.expand') }));
    }
   });
  }
  function renderStream() {
   var s = els.stream, top = s.scrollTop, follow = state.follow;
   var msgs = visibleMessages();
-  els.wsCount.textContent = msgs.length === state.messages.length ? state.messages.length + ' 条消息' : msgs.length + ' / ' + state.messages.length + ' 条';
+  els.wsCount.textContent = msgs.length === state.messages.length ? t('count.all', { n: state.messages.length }) : t('count.filtered', { a: msgs.length, b: state.messages.length });
   var col = h('div', { class: 'stream-col' });
-  var banners = []; // every paused pair, even one whose messages left the loaded window: its 恢复 must stay reachable
+  var banners = []; // every paused pair, even one whose messages left the loaded window: its Resume must stay reachable
   state.pauses.forEach(function (p) { banners.push(pauseBanner(p)); });
-  // 需要处理 also lists closed sessions that still have unread messages; a click shows that session's messages.
+  // Needs attention also lists closed sessions that still have unread messages; a click shows that session's messages.
   if (state.filter && state.filter.type === 'attention') closedUnread().forEach(function (p) { banners.push(closedBanner(p)); });
   if (!msgs.length) col.appendChild(emptyBlock());
   else msgs.forEach(function (m) { col.appendChild(messageCard(m)); });
@@ -906,7 +1313,7 @@ function attentionCount() { return state.pauses.size + state.messages.filter(isS
  function updateJump() {
   var show = !state.follow && state.newSinceFollow > 0;
   els.jump.hidden = !show;
-  if (show) els.jump.textContent = state.newSinceFollow + ' 条新消息 ↓';
+  if (show) els.jump.textContent = t('jump.new', { n: state.newSinceFollow });
  }
  function showLatest() { state.follow = true; state.newSinceFollow = 0; renderStream(); }
  function onStreamScroll() {
@@ -915,8 +1322,8 @@ function attentionCount() { return state.pauses.size + state.messages.filter(isS
   if (state.follow) state.newSinceFollow = 0;
   updateJump();
  }
- function flashNotice(text) {
-  state.notice = text; renderFilters(); clearTimeout(state.noticeTimer);
+ function flashNotice(key, params) {
+  state.notice = key; state.noticeParams = params || null; renderFilters(); clearTimeout(state.noticeTimer);
   state.noticeTimer = setTimeout(function () { state.notice = ''; renderFilters(); }, 3000);
  }
  function findCard(id) {
@@ -926,7 +1333,7 @@ function attentionCount() { return state.pauses.size + state.messages.filter(isS
  }
  function focusMessage(id) {
   var m = state.byId.get(id);
-  if (!m) { flashNotice('这条消息不在当前窗口内（最近 ' + STREAM_LIMIT + ' 条）'); return; }
+  if (!m) { flashNotice('notice.outside', { n: STREAM_LIMIT }); return; }
   if (state.view !== 'messages') setView('messages');
   if (state.filter && !matchesFilter(m)) state.filter = null;
   if (state.scope === 'unacked' && !isUnacked(m)) state.scope = 'all';
@@ -944,12 +1351,12 @@ function attentionCount() { return state.pauses.size + state.messages.filter(isS
  function openDrawer(d) { state.drawer = d; renderAll(); }
  function closeDrawer() { if (!state.drawer) return; state.drawer = null; renderAll(); }
  function copyValue(value) {
-  return h('button', { type: 'button', class: 'ref copy-id', 'data-action': 'copy', 'data-path': value, title: '点击复制', text: value });
+  return h('button', { type: 'button', class: 'ref copy-id', 'data-action': 'copy', 'data-path': value, title: t('copy.title'), text: value });
  }
  function msgItem(m) {
   return h('button', { type: 'button', class: 'dr-item', 'data-action': 'open-msg', 'data-id': m.id }, [
    h('span', { class: 'dr-item-1' }, [h('span', { text: m.from + ' → ' + displayName(m.to) }), h('time', { text: msgTime(m.created_at) })]),
-   h('span', { class: 'dr-item-2', text: m.summary || firstLine(m.body) || '（无正文）' })
+   h('span', { class: 'dr-item-2', text: m.summary || firstLine(m.body) || t('msg.noBody') })
   ]);
  }
  function msgList(list, empty) {
@@ -957,48 +1364,49 @@ function attentionCount() { return state.pauses.size + state.messages.filter(isS
   return h('div', { class: 'dr-list' }, list.map(msgItem));
  }
  function appName(rt) {
-  var names = { claude: 'Claude', antigravity: 'Antigravity', codex: 'Codex', dsh: 'DeepSeek', human: '人' };
+  if (rt === 'human') return t('runtime.human');
+  var names = { claude: 'Claude', antigravity: 'Antigravity', codex: 'Codex', dsh: 'DeepSeek' };
   return names[rt] || rt || '—';
  }
  function peerDrawer(name) {
   var p = peerByName(name), node = state.model && state.model.byName.get(name);
   var recent = state.messages.filter(function (m) { return involves(m, name); }).slice(-8).reverse();
-  var sec = h('div', { class: 'dr-sec' }, [h('h4', { text: '最近消息' }), msgList(recent, '最近没有与它相关的消息')]);
-  if (!p) return [h('div', { class: 'dr-empty', text: advisorOnly(name) ? ADVISOR_NOTE : '这个会话已不在列表中' }), sec];
+  var sec = h('div', { class: 'dr-sec' }, [h('h4', { text: t('drawer.recent') }), msgList(recent, t('drawer.noRecent'))]);
+  if (!p) return [h('div', { class: 'dr-empty', text: advisorOnly(name) ? t('advisor.note') : t('drawer.gone') }), sec];
   var seen = seenBasis(p), L = launchFor(name);
   var rows = [
-   ['状态', STATUS_WORD[p.status] || p.status],
-   ['应用', appName(p.runtime)],
-   ['工作目录', copyValue(p.workspace)],
-   ['会话 ID', copyValue(p.handle)],
-   ['进程', p.pid == null ? '—' : String(p.pid), 'mono'],
+   [t('kv.status'), lookup('status.', p.status)],
+   [t('kv.app'), appName(p.runtime)],
+   [t('kv.workspace'), copyValue(p.workspace)],
+   [t('kv.sessionId'), copyValue(p.handle)],
+   [t('kv.pid'), p.pid == null ? '—' : String(p.pid), 'mono'],
    [seen.label, relTime(seen.iso)],
-   ['消息', '发出 ' + (node ? node.sent : 0) + ' · 收到 ' + (node ? node.recv : 0) + ' · 未收到 ' + p.unread_count]
+   [t('kv.messages'), t('peer.msgCounts', { sent: node ? node.sent : 0, recv: node ? node.recv : 0, unread: p.unread_count })]
   ];
-  if (L) rows.splice(5, 0, ['由 ' + L.opened_by + ' 开启', msgTime(L.opened_at) + ' · ' + (LAUNCH_WORD[L.status] || L.status)]);
+  if (L) rows.splice(5, 0, [t('launch.openedBy', { who: L.opened_by }), msgTime(L.opened_at) + ' · ' + lookup('launch.', L.status)]);
   return [
    h('dl', { class: 'kv' }, kvRows(rows)),
-   p.status === 'offline' ? null : h('div', { class: 'dr-actions' }, [h('button', { type: 'button', class: 'btn-ink', 'data-action': 'dm', 'data-peer': name, text: '发消息' })]),
+   p.status === 'offline' ? null : h('div', { class: 'dr-actions' }, [h('button', { type: 'button', class: 'btn-ink', 'data-action': 'dm', 'data-peer': name, text: t('action.message') })]),
    sec
   ];
  }
  function messageDrawer(id) {
   var m = state.byId.get(id);
-  if (!m) return [h('div', { class: 'dr-empty', text: '这条消息不在当前窗口内' })];
+  if (!m) return [h('div', { class: 'dr-empty', text: t('drawer.msgOutside') })];
   return [
    h('div', { class: 'dr-card' }, [messageCard(m)]),
    h('dl', { class: 'kv', style: 'margin-top:16px' }, kvRows([
-    ['发出', stampTitle(m.created_at)], ['编号', copyValue(m.id), 'mono']
+    [t('kv.sent'), stampTitle(m.created_at)], [t('kv.id'), copyValue(m.id), 'mono']
    ])),
-   h('div', { class: 'dr-actions' }, [h('button', { type: 'button', class: 'btn-ink', 'data-action': 'reply', 'data-id': m.id, text: '回复' })])
+   h('div', { class: 'dr-actions' }, [h('button', { type: 'button', class: 'btn-ink', 'data-action': 'reply', 'data-id': m.id, text: t('action.reply') })])
   ];
  }
  function edgeDrawer(d) {
   var msgs = state.messages.filter(function (m) { return m.from === d.from && recipientsOf(m).indexOf(d.to) !== -1; });
   var unacked = msgs.filter(function (m) { var dv = deliveryFor(m, d.to); return dv && dv.state !== 'acked'; }).length;
   return [
-   h('dl', { class: 'kv' }, kvRows([['消息', msgs.length + ' 条'], ['未收到', String(unacked)]])),
-   h('div', { class: 'dr-sec' }, [h('h4', { text: '消息' }), msgList(msgs.slice(-30).reverse(), '这条连线上没有消息')])
+   h('dl', { class: 'kv' }, kvRows([[t('kv.messages'), t('edge.count', { n: msgs.length })], [t('label.notReceived'), String(unacked)]])),
+   h('div', { class: 'dr-sec' }, [h('h4', { text: t('kv.messages') }), msgList(msgs.slice(-30).reverse(), t('drawer.edgeEmpty'))])
   ];
  }
  function renderDrawer() {
@@ -1006,11 +1414,11 @@ function attentionCount() { return state.pauses.size + state.messages.filter(isS
   setHidden(els.drawer, !d);
   if (!d) { state.drawerKey = ''; return; }
   var kind, title, body;
-  if (d.kind === 'peer') { kind = advisorOnly(d.name) ? '只读顾问' : '会话'; title = d.name; body = peerDrawer(d.name); }
-  else if (d.kind === 'edge') { kind = '连线'; title = d.from + ' → ' + d.to; body = edgeDrawer(d); }
+  if (d.kind === 'peer') { kind = advisorOnly(d.name) ? t('kind.advisor') : t('kind.session'); title = d.name; body = peerDrawer(d.name); }
+  else if (d.kind === 'edge') { kind = t('kind.link'); title = d.from + ' → ' + d.to; body = edgeDrawer(d); }
   else {
    var m = state.byId.get(d.id);
-   kind = '消息'; title = m ? (m.summary || firstLine(m.body) || '消息') : '消息'; body = messageDrawer(d.id);
+   kind = t('kind.message'); title = m ? (m.summary || firstLine(m.body) || t('kind.message')) : t('kind.message'); body = messageDrawer(d.id);
   }
   var key = JSON.stringify(d), scroll = els.drawerBody.scrollTop;
   els.drawerKind.textContent = kind;
@@ -1027,19 +1435,19 @@ function attentionCount() { return state.pauses.size + state.messages.filter(isS
   var online = function (name) { var p = peerByName(name); return !!p && p.status !== 'offline'; }, target = null;
   if (m.from !== 'human' && online(m.from)) target = m.from;
   else if (m.to !== '*' && online(m.to)) target = m.to;
-  // The 发给 select has no option for a closed session, so a reply to one cannot be sent: say so instead.
-  if (!target && (isClosedPeer(m.from) || isClosedPeer(m.to))) { flashNotice('这个会话已关闭，不能直接回复'); return; }
+  // The "Send to" select has no option for a closed session, so a reply to one cannot be sent: say so instead.
+  if (!target && (isClosedPeer(m.from) || isClosedPeer(m.to))) { flashNotice('notice.closedReply'); return; }
   if (target) els.to.value = target;
   state.reply = { id: m.id, from: m.from, target: target };
   renderComposerReply();
-  var notInList = [m.from, m.to].some(advisorOnly) ? ADVISOR_NOTE + '，请手动选择收件人' : '该对象不在会话列表里，请手动选择收件人';
+  var notInList = [m.from, m.to].some(advisorOnly) ? 'send.advisorPick' : 'send.notInList';
   setSendStatus(target ? '' : notInList, !target);
   els.body.focus();
  }
  function targetPeerInComposer(name) {
   els.to.value = name;
   state.reply = null; renderComposerReply();
-  setSendStatus('准备发给 ' + name, false);
+  setSendStatus('send.preparing', false, { name: name });
   els.body.focus();
  }
  function autosize() {
@@ -1051,8 +1459,8 @@ function attentionCount() { return state.pauses.size + state.messages.filter(isS
   var code = button.parentNode.querySelector('code');
   var text = code ? code.textContent : '', ok;
   try { await navigator.clipboard.writeText(text); ok = true; } catch (e) { ok = fallbackCopy(text); }
-  button.textContent = ok ? '已复制' : '复制失败';
-  setTimeout(function () { button.textContent = '复制'; }, 1500);
+  button.textContent = ok ? t('copy.done') : t('copy.failed');
+  setTimeout(function () { button.textContent = t('copy.button'); }, 1500);
  }
  async function resumePair(a, b, button) {
   if (button) button.disabled = true;
@@ -1062,16 +1470,15 @@ function attentionCount() { return state.pauses.size + state.messages.filter(isS
    var data = await readJson(res);
    if (!res.ok) err = errorText(res, data); else applyPause({ a: a, b: b }, false);
   } catch (e) { err = networkErrorText(); }
-  if (err) flashNotice('恢复失败：' + err);
+  if (err) flashNotice('notice.resumeFailed', { err: err });
   scheduleRender();
  }
  // ---- filters and selection
-// ---- filters and selection
  function setFilter(next) {
   var same = state.filter && next && JSON.stringify(state.filter) === JSON.stringify(next);
   state.filter = same ? null : next;
   state.follow = true; state.newSinceFollow = 0;
-  // 需要处理 opens at its top: the closed-session list comes first, not the end of the stream.
+  // Needs attention opens at its top: the closed-session list comes first, not the end of the stream.
   if (state.filter && state.filter.type === 'attention') { state.follow = false; els.stream.scrollTop = 0; }
   renderAll();
  }
@@ -1105,11 +1512,10 @@ function attentionCount() { return state.pauses.size + state.messages.filter(isS
   setHidden(els.peerSvg, swim);
   setHidden(els.swimView, !swim);
   var m = state.gmodel;
-  var label = state.win24 ? '最近 24 小时' : '全部已加载消息';
   var sessions = m.nodes.filter(function (n) { return n.kind === 'peer' && graphShown(n); }).length;
-  els.graphSummary.textContent = !state.messages.length ? '还没有消息'
-   : (swim ? '最近 ' + Math.min(SWIM_LATEST, state.messages.length) + ' 条消息的时间线'
-    : sessions + ' 个会话 · ' + state.gwinCount + ' 条往来');
+  els.graphSummary.textContent = !state.messages.length ? t('empty.none')
+   : (swim ? t('graph.swimSummary', { n: Math.min(SWIM_LATEST, state.messages.length) })
+    : t('graph.summary', { sessions: sessions, n: state.gwinCount }));
   setHidden(els.gEmpty, true);
  }
  function renderPanels() {
@@ -1229,8 +1635,8 @@ function attentionCount() { return state.pauses.size + state.messages.filter(isS
   var cw = xf.cw, ch = xf.ch;
   els.peerSvg.setAttribute('viewBox', '0 0 ' + cw + ' ' + ch);
   if (!active.length) {
-   var msg = !state.messages.length ? '还没有消息' : (state.win24 ? '最近 24 小时没有消息往来' : '没有可显示的会话');
-   var tip = state.win24 && state.messages.length ? '关闭「仅最近 24 小时」可查看全部已加载消息' : '';
+   var msg = !state.messages.length ? t('empty.none') : (state.win24 ? t('graph.noWin') : t('graph.noSessions'));
+   var tip = state.win24 && state.messages.length ? t('graph.tipAll') : '';
    var empty = [sv('text', { class: 'g-empty', x: cw / 2, y: ch / 2 - 6, 'text-anchor': 'middle' }, msg)];
    if (tip) empty.push(sv('text', { class: 'g-name', x: cw / 2, y: ch / 2 + 16, 'text-anchor': 'middle' }, tip));
    els.peerLayer.replaceChildren.apply(els.peerLayer, empty);
@@ -1294,21 +1700,21 @@ function attentionCount() { return state.pauses.size + state.messages.filter(isS
   return appendAll(g, children);
  }
  function tooltipFor(node) {
-  var rw = '发出 ' + node.sent + ' · 收到 ' + node.recv, p = node.peer;
-  if (node.kind === 'human') return '操作者\n' + rw;
-  if (node.kind === 'unreg') return node.name + '\n' + (advisorOnly(node.name) ? ADVISOR_NOTE : '尚未上线：消息已保存，等它上线后送达') + '\n' + rw;
-  return [p.peer, STATUS_WORD[p.status] || p.status, rw, '未收到 ' + p.unread_count].join('\n');
+  var rw = t('node.sentRecv', { sent: node.sent, recv: node.recv }), p = node.peer;
+  if (node.kind === 'human') return t('node.human') + '\n' + rw;
+  if (node.kind === 'unreg') return node.name + '\n' + (advisorOnly(node.name) ? t('advisor.note') : t('node.unreg')) + '\n' + rw;
+  return [p.peer, lookup('status.', p.status), rw, t('label.unreceivedN', { n: p.unread_count })].join('\n');
  }
  function edgeLabelLines(e, compact) {
-  if (compact) return [{ text: String(e.count) + (e.unacked > 0 ? ' · 未收到 ' + e.unacked : ''), cls: 'g-label-main' + (e.pending > 0 ? ' danger' : (e.unacked > 0 ? ' warn' : '')), px: 10 }];
-  var lines = [{ text: e.count + ' 条', cls: 'g-label-main', px: 10 }];
-  if (e.unacked > 0) lines.push({ text: '未收到 ' + e.unacked, cls: 'g-label-sub' + (e.pending > 0 ? ' danger' : ' warn'), px: 9.5 });
+  if (compact) return [{ text: t('edge.count', { n: e.count }) + (e.unacked > 0 ? ' · ' + t('label.unreceivedN', { n: e.unacked }) : ''), cls: 'g-label-main' + (e.pending > 0 ? ' danger' : (e.unacked > 0 ? ' warn' : '')), px: 10 }];
+  var lines = [{ text: t('edge.count', { n: e.count }), cls: 'g-label-main', px: 10 }];
+  if (e.unacked > 0) lines.push({ text: t('label.unreceivedN', { n: e.unacked }), cls: 'g-label-sub' + (e.pending > 0 ? ' danger' : ' warn'), px: 9.5 });
   return lines;
  }
  function edgeTitle(e) {
-  var lines = [e.from + ' → ' + e.to, e.count + ' 条消息'];
-  if (e.unacked) lines.push('未收到 ' + e.unacked + '（待接收 ' + e.pending + '）');
-  lines.push('点击：只看这条连线上的消息');
+  var lines = [e.from + ' → ' + e.to, t('count.msgs', { n: e.count })];
+  if (e.unacked) lines.push(t('graph.edgeUnacked', { n: e.unacked, p: e.pending }));
+  lines.push(t('graph.edgeClick'));
   return lines.join('\n');
  }
  function edgeLabelNode(e, parts, idx, sel, dim, show) {
@@ -1342,13 +1748,13 @@ function attentionCount() { return state.pauses.size + state.messages.filter(isS
   var laneY = function (name) { return TOP + laneAt.get(name) * LANE + LANE / 2; };
   var colX = function (i) { return LEFT + (i + 0.5) * colW; };
   var out = [];
-  if (!msgs.length) out.push(sv('text', { class: 'g-empty', x: 20, y: 60 }, filter ? '这个筛选条件下没有消息' : '还没有消息'));
+  if (!msgs.length) out.push(sv('text', { class: 'g-empty', x: 20, y: 60 }, filter ? t('empty.filterGraph') : t('empty.none')));
   lanes.forEach(function (n, i) {
    var y = TOP + i * LANE + LANE / 2;
    if (i % 2) out.push(sv('rect', { class: 'sw-band-bg', x: 0, y: TOP + i * LANE, width: width, height: LANE }));
    out.push(sv('line', { class: 'sw-lane', x1: LEFT - 12, y1: y, x2: width - 12, y2: y }));
    var label = sv('text', { class: 'sw-lane-label' + (n.kind === 'human' ? ' human' : '') + (n.kind === 'unreg' ? ' unreg' : ''), x: 16, y: y + 4, 'data-node': n.name }, short(n.name, 22));
-   label.appendChild(sv('title', {}, n.name + '：点击查看会话'));
+   label.appendChild(sv('title', {}, t('graph.laneTitle', { name: n.name })));
    out.push(label);
   });
   var step = Math.max(1, Math.ceil(56 / colW));
@@ -1376,7 +1782,7 @@ function attentionCount() { return state.pauses.size + state.messages.filter(isS
     g.appendChild(sv('circle', { class: 'sw-state st-' + (d ? d.state : 'pending'), cx: round1(x), cy: yr, r: 4.5 }));
    });
    g.appendChild(sv('circle', { class: 'sw-dot', cx: round1(x), cy: ys, r: 5.5 }));
-   g.appendChild(sv('title', {}, hm(m.created_at) + '  ' + m.from + ' → ' + displayName(m.to) + '\n' + (m.summary || firstLine(m.body)) + '\n点击查看消息'));
+   g.appendChild(sv('title', {}, hm(m.created_at) + '  ' + m.from + ' → ' + displayName(m.to) + '\n' + (m.summary || firstLine(m.body)) + '\n' + t('graph.colTitle')));
    out.push(g);
   });
   var pausedSeen = new Set();
@@ -1384,7 +1790,7 @@ function attentionCount() { return state.pauses.size + state.messages.filter(isS
    var pk = pairOf(m);
    if (!state.pauses.has(pk) || pausedSeen.has(pk)) return;
    pausedSeen.add(pk);
-   out.push(sv('text', { class: 'sw-paused', x: round1(colX(i)), y: bottom + 20, 'text-anchor': 'middle' }, '已暂停'));
+   out.push(sv('text', { class: 'sw-paused', x: round1(colX(i)), y: bottom + 20, 'text-anchor': 'middle' }, t('flag.paused')));
   });
   els.swimLayer.replaceChildren.apply(els.swimLayer, out);
  }
@@ -1419,7 +1825,7 @@ function attentionCount() { return state.pauses.size + state.messages.filter(isS
     var code = []; i += 1;
     while (i < lines.length && !FENCE_CLOSE_RE.test(lines[i])) { code.push(lines[i]); i += 1; }
     i += 1;
-    out.push('<div class="codewrap"><pre><code>' + code.join('\n') + '</code></pre><button type="button" class="copy" data-action="copy-code">复制</button></div>');
+    out.push('<div class="codewrap"><pre><code>' + code.join('\n') + '</code></pre><button type="button" class="copy" data-action="copy-code">' + t('copy.button') + '</button></div>');
     continue;
    }
    var hd = HEADING_RE.exec(line);
@@ -1568,12 +1974,15 @@ function attentionCount() { return state.pauses.size + state.messages.filter(isS
   sendHuman().then(autosize);
  }
 function init() {
+  LANG = detectLang();
+  applyStatic();
   applyTheme(state.theme);
   if (window.matchMedia) {
    var mq = window.matchMedia('(prefers-color-scheme: dark)');
    if (mq.addEventListener) mq.addEventListener('change', function () { if (state.theme === 'auto') applyTheme('auto'); });
   }
   els.themeToggle.addEventListener('click', cycleTheme);
+  els.langToggle.addEventListener('click', function () { setLang(LANG === 'zh' ? 'en' : 'zh'); });
   document.addEventListener('keydown', onKey);
   document.addEventListener('click', onAction);
   els.viewMsg.addEventListener('click', function () { setView('messages'); });
@@ -1673,16 +2082,16 @@ function init() {
  function appendAll(node, children) { children.forEach(function (c) { if (c) node.appendChild(c); }); return node; }
  function readJson(res) { return res.json().catch(function () { return null; }); }
  // Bridge errors arrive as {"error": "<code>", "detail": "<message>"} (api.py bridge_error).
- var SEND_ERRORS = { peer_not_found: '找不到这个会话，它可能已关闭', ambiguous_handle: '有多个会话对应这个地址，请从列表里选一个', body_too_large: '内容太长了' };
+ var SEND_ERRORS = { peer_not_found: 'err.peer_not_found', ambiguous_handle: 'err.ambiguous_handle', body_too_large: 'err.body_too_large' };
  function errorText(res, data) {
   var code = data && typeof data.error === 'string' ? data.error : '';
-  if (code && Object.prototype.hasOwnProperty.call(SEND_ERRORS, code)) return SEND_ERRORS[code];
+  if (code && Object.prototype.hasOwnProperty.call(SEND_ERRORS, code)) return t(SEND_ERRORS[code]);
   var detail = data && data.detail ? String(data.detail) : '';
   if (detail) return detail;
   if (code) return code;
-  return '请求失败（HTTP ' + res.status + '）';
+  return t('err.http', { status: res.status });
  }
- function networkErrorText() { return '连不上 Bridge，确认它还在运行'; }
+ function networkErrorText() { return t('err.network'); }
  function setHidden(node, flag) { if (flag) node.setAttribute('hidden', ''); else node.removeAttribute('hidden'); }
  function clamp(v, lo, hi) { return Math.min(hi, Math.max(lo, v)); }
  function round1(v) { return Math.round(v * 10) / 10; }
@@ -1692,12 +2101,15 @@ function init() {
   var parts = String(p).replace(/[\\/]+$/, '').split(/[\\/]/).filter(Boolean);
   return parts.length <= 2 ? String(p) : parts.slice(-2).join('/');
  }
- function runtimeShort(rt) { return { antigravity: 'AGY', claude: 'Claude', codex: 'Codex', dsh: 'DeepSeek', human: '人' }[rt] || '其他'; }
+ function runtimeShort(rt) {
+  if (rt === 'human') return t('runtime.human');
+  return { antigravity: 'AGY', claude: 'Claude', codex: 'Codex', dsh: 'DeepSeek' }[rt] || t('runtime.other');
+ }
  function pad2(n) { return (n < 10 ? '0' : '') + n; }
  function hms(d) { return pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds()); }
  function hm(iso) { var d = new Date(iso); return isNaN(d.getTime()) ? '' : pad2(d.getHours()) + ':' + pad2(d.getMinutes()); }
  function fullStamp(d) { return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) + ' ' + hms(d); }
- function stampTitle(iso) { var d = new Date(iso); return isNaN(d.getTime()) ? String(iso) : fullStamp(d) + '（本地时间）'; }
+ function stampTitle(iso) { var d = new Date(iso); return isNaN(d.getTime()) ? String(iso) : fullStamp(d) + t('time.local'); }
  function msgTime(iso) {
   var d = new Date(iso);
   if (isNaN(d.getTime())) return String(iso || '');
@@ -1706,14 +2118,14 @@ function init() {
   return same ? hms(d) : pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) + ' ' + hms(d);
  }
  function relTime(iso) {
-  var t = Date.parse(iso);
-  if (isNaN(t)) return '时间未知';
-  var sec = Math.floor((Date.now() - t) / 1000);
-  if (sec < 60) return '刚刚';
+  var ts = Date.parse(iso);
+  if (isNaN(ts)) return t('time.unknown');
+  var sec = Math.floor((Date.now() - ts) / 1000);
+  if (sec < 60) return t('time.now');
   var min = Math.floor(sec / 60);
-  if (min < 60) return min + ' 分钟前';
+  if (min < 60) return t('time.min', { n: min });
   var hr = Math.floor(min / 60);
-  return hr < 24 ? hr + ' 小时前' : Math.floor(hr / 24) + ' 天前';
+  return hr < 24 ? t('time.hour', { n: hr }) : t('time.day', { n: Math.floor(hr / 24) });
  }
  function secsBetween(from, to) {
   var a = Date.parse(from), b = Date.parse(to);
@@ -1726,7 +2138,12 @@ function init() {
  function storedText(key) { try { return window.localStorage.getItem(key); } catch (e) { return null; } }
  function storedFlag(key, fallback) { var r = storedText(key); return r === null ? fallback : r === '1'; }
  function storeText(key, value) { try { window.localStorage.setItem(key, value); } catch (e) {} }
- function setSendStatus(text, isError) { els.sendStatus.textContent = text; els.sendStatus.className = 'send-status' + (isError ? ' error' : ''); }
+ // The status is kept as a key, so a language switch can translate it again. An empty key clears it.
+function setSendStatus(key, isError, params) { state.sendKey = key || ''; state.sendParams = params || null; state.sendErr = !!isError; renderSendStatus(); }
+function renderSendStatus() {
+  els.sendStatus.textContent = state.sendKey ? t(state.sendKey, state.sendParams) : '';
+  els.sendStatus.className = 'send-status' + (state.sendErr ? ' error' : '');
+}
  function fallbackCopy(text) {
   var area = document.createElement('textarea'); area.value = text; area.setAttribute('readonly', ''); area.style.position = 'fixed'; area.style.opacity = '0';
   document.body.appendChild(area); area.select();
@@ -1736,7 +2153,7 @@ function init() {
  async function copyPath(button) {
   var path = button.getAttribute('data-path') || '', ok;
   try { await navigator.clipboard.writeText(path); ok = true; } catch (e) { ok = fallbackCopy(path); }
-  button.setAttribute('data-hint', ok ? '已复制' : '复制失败');
+  button.setAttribute('data-hint', ok ? t('copy.done') : t('copy.failed'));
   setTimeout(function () { button.removeAttribute('data-hint'); }, 1500);
  }
  function recipientsOf(m) {
@@ -2012,7 +2429,7 @@ function init() {
   return { lines: lines, box: box };
  }
  function nodeGlyph(node) {
-  if (node.kind === 'human') return '人';
+  if (node.kind === 'human') return t('glyph.human');
   if (node.kind === 'unreg') return '?';
   return '';
  }
@@ -2107,21 +2524,21 @@ function init() {
  }
  async function sendHuman() {
   var body = els.body.value;
-  if (!body.trim()) { setSendStatus('内容为空，未发送', true); els.body.focus(); return; }
-  if (!els.to.value) { setSendStatus('先选择发给哪个会话', true); els.to.focus(); return; }
+  if (!body.trim()) { setSendStatus('send.empty', true); els.body.focus(); return; }
+  if (!els.to.value) { setSendStatus('send.pickFirst', true); els.to.focus(); return; }
   var payload = { from: 'human', to: els.to.value, body: body };
   if (state.reply) payload.reply_to = state.reply.id;
-  els.sendBtn.disabled = true; setSendStatus('发送中…', false);
+  els.sendBtn.disabled = true; setSendStatus('send.sending', false);
   try {
    var res = await fetch('/api/messages', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
    var data = await readJson(res);
-   if (!res.ok) { setSendStatus('发送失败：' + errorText(res, data), true); return; }
+   if (!res.ok) { setSendStatus('send.failed', true, { err: errorText(res, data) }); return; }
    if (applyCreated(data)) { state.follow = true; state.newSinceFollow = 0; }
    els.body.value = '';
    state.reply = null; renderComposerReply();
-   setSendStatus('已发送给 ' + (payload.to === '*' ? '全体（广播）' : payload.to), false);
+   setSendStatus('send.sent', false, { to: payload.to === '*' ? t('broadcast') : payload.to });
    scheduleRender(); schedulePeers();
-  } catch (err) { setSendStatus('发送失败：' + networkErrorText(), true); }
+  } catch (err) { setSendStatus('send.failed', true, { err: networkErrorText() }); }
   finally { els.sendBtn.disabled = false; }
  }
  init();
