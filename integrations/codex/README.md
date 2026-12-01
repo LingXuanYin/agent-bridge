@@ -17,6 +17,7 @@ This merges three hook entries (SessionStart, UserPromptSubmit, Stop) into `~/.c
 Then do the two manual steps the installer prints:
 
 1. `codex mcp add agent-bridge --url http://127.0.0.1:7788/mcp`
+   (Optional: to allow Bridge MCP calls without per-call approval prompts, add `[mcp_servers.agent-bridge.tools.<tool>] approval_mode = "approve"` for `list_peers`, `send_message`, `list_sessions`, `launch_session` in `~/.codex/config.toml`.)
 2. Open Codex and approve the new hooks once in `/hooks`.
 
 ## Peer name

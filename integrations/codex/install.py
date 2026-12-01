@@ -25,10 +25,25 @@ def default_codex_home() -> Path:
     return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
 
 
+def _no_space_path(path: str) -> str:
+    """On Windows, ask for the 8.3 short path when `path` contains a space so hooks need no shell quoting."""
+    if os.name == "nt" and " " in path:
+        try:
+            import ctypes
+
+            buf = ctypes.create_unicode_buffer(512)
+            n = ctypes.windll.kernel32.GetShortPathNameW(os.path.normpath(path), buf, 512)
+            if n and " " not in buf.value:
+                return buf.value.replace("\\", "/")
+        except Exception:
+            pass
+    return path.replace("\\", "/")
+
+
 def command_for(python: str, event: str) -> str:
-    # Codex runs the command through cmd on Windows, which strips the outer pair of quotes from a line that has
-    # more than two; so a path is quoted only when it has a space, and then the whole line is wrapped once more.
-    parts = [python.replace("\\", "/"), HOOK.as_posix()]
+    # Codex runs hooks through the platform shell (cmd/PowerShell on Windows), where quoted paths with
+    # spaces break easily; prefer Windows 8.3 short paths when available so no quotes are needed.
+    parts = [_no_space_path(python), _no_space_path(HOOK.as_posix())]
     if not any(" " in p for p in parts):
         return f"{parts[0]} {parts[1]} {event}"
     line = f'"{parts[0]}" "{parts[1]}" {event}'
