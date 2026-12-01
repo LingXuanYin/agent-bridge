@@ -114,3 +114,20 @@ def start_server(tmp_path: Path) -> Iterator[Callable[..., LiveServer]]:
 @pytest.fixture
 def live(start_server: Callable[..., LiveServer]) -> LiveServer:
     return start_server()
+
+
+def play_dsh_host(live: LiveServer, host: str, session_id: str, ok: bool = True) -> dict | None:
+    """Plays the agent-bridge-dsh plugin from a thread, over HTTP only: one long-poll, then (on ok) register the
+    peer the launch asked for under `session_id`, then answer. Returns the result route's answer, None if no
+    request came."""
+    with live.client(timeout=15) as client:
+        request = client.get("/api/dsh/launcher/wait", params={"host": host, "timeout": 10}).json()["request"]
+        if request is None:
+            return None
+        if ok:
+            client.post("/api/peers/register", json={
+                "peer": request["peer"], "runtime": "dsh", "handle": session_id,
+                "workspace": request["cwd"], "status": "idle"}).raise_for_status()
+        answer = {"host": host, "request_id": request["request_id"], "ok": ok}
+        answer.update({"session_id": session_id} if ok else {"error": "dsh refused the session"})
+        return client.post("/api/dsh/launcher/result", json=answer).json()

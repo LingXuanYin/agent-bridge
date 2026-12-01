@@ -11,6 +11,7 @@ import json
 import os
 import socket
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -18,7 +19,7 @@ import pytest
 
 from agent_bridge import service as bridge_service
 from agent_bridge import session_cli
-from conftest_http import LiveServer, live, start_server  # noqa: F401 (live needs start_server)
+from conftest_http import LiveServer, live, play_dsh_host, start_server, wait_until  # noqa: F401 (fixtures)
 
 REAL_PERSISTENT_ENV = session_cli.persistent_env  # captured before the autouse fixture replaces it
 ROOT = Path(__file__).resolve().parents[1]
@@ -27,6 +28,7 @@ SKILL_COPIES = (
     ROOT / "integrations" / "claude-mod" / "skills" / "agent-bridge-sessions" / "SKILL.md",
     ROOT / ".agents" / "plugins" / "agent-bridge" / "skills" / "agent-bridge-sessions" / "SKILL.md",
     ROOT / "integrations" / "codex" / "skills" / "agent-bridge-sessions" / "SKILL.md",
+    ROOT / "integrations" / "dsh" / "skills" / "agent-bridge-sessions" / "SKILL.md",
 )
 OPENER = "alpha"
 NEW_PEER = "beta"
@@ -491,3 +493,48 @@ def test_skill_copies_are_byte_identical_to_source():
     source = SKILL_SOURCE.read_bytes()
     for copy in SKILL_COPIES:
         assert copy.read_bytes() == source, f"{copy} differs from {SKILL_SOURCE}"
+
+
+# ----------------------------------------------------------------- dsh (the Bridge opens the session in a running dsh)
+
+def test_dsh_launch_posts_route_and_prints_result(live, tmp_path, fake_start, capsys):
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(play_dsh_host, live, "dsh-host-cli", "session-cli-1")
+        assert wait_until(lambda: "dsh-host-cli" in live.bridge._dsh_hosts)  # noqa: SLF001
+        code = run(live, *start_args(tmp_path, runtime="dsh", name="epsilon", task="hello epsilon"))
+        assert future.result(timeout=15) == {"accepted": True}
+    assert code == 0
+    assert fake_start.calls == []  # no window for this runtime
+    out = read_stdout_json(capsys)
+    assert out["peer"] == "epsilon" and out["runtime"] == "dsh" and out["registered"] is True
+    assert out["handle"] == "session-cli-1" and out["launch_id"] and out["task_message_id"]
+    detail = live.client().get(f"/api/messages/{out['task_message_id']}").json()
+    assert detail["from"] == OPENER and detail["to"] == "epsilon" and detail["body"] == "hello epsilon"
+    assert [(r["peer"], r["runtime"], r["opened_by"]) for r in ledger(live, runtime="dsh")] == [
+        ("epsilon", "dsh", OPENER)]
+
+
+def test_dsh_without_a_running_dsh_exits_2(live, tmp_path, fake_start, capsys):
+    code = run(live, *start_args(tmp_path, runtime="dsh", name="zeta"))
+    assert code == 2
+    assert "dsh_unavailable" in capsys.readouterr().err
+    assert fake_start.calls == [] and ledger(live) == []
+
+
+def test_dsh_online_peer_exits_3(live, tmp_path, fake_start, capsys):
+    register(live, "zeta", "dsh", "session-old", str(tmp_path), status="idle")
+    code = run(live, *start_args(tmp_path, runtime="dsh", name="zeta"))
+    assert code == 3
+    assert "zeta" in capsys.readouterr().err
+    assert ledger(live) == []
+
+
+def test_dsh_failed_answer_exits_2_and_records_nothing(live, tmp_path, fake_start, capsys):
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(play_dsh_host, live, "dsh-host-cli-fail", "unused", False)
+        assert wait_until(lambda: "dsh-host-cli-fail" in live.bridge._dsh_hosts)  # noqa: SLF001
+        code = run(live, *start_args(tmp_path, runtime="dsh", name="eta"))
+        future.result(timeout=15)
+    assert code == 2
+    assert "dsh_launch_failed" in capsys.readouterr().err
+    assert ledger(live) == []

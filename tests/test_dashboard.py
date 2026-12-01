@@ -65,3 +65,10 @@ GRAPH_LABELS = ("图谱", "关系图", "时间线")
 def test_page_carries_the_graph_panel_labels(live: LiveServer) -> None:
     _, _, served = _served_root(live)
     assert [label for label in GRAPH_LABELS if label not in served] == []
+
+
+def test_page_carries_the_deepseek_runtime_colour_filter_and_legend(live: LiveServer) -> None:
+    _, _, served = _served_root(live)
+    assert "--rt-dsh:#d4609c" in served and ".rt.rt-dsh{" in served
+    assert 'data-rt="dsh"' in served and "DeepSeek" in served
+    assert "'dsh'" in served and "--rt-dsh)\"></i>DeepSeek" in served

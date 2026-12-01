@@ -12,7 +12,7 @@ import httpx
 import pytest
 
 from agent_bridge import api, service
-from conftest_http import LiveServer, live, parked, start_server, wait_until  # noqa: F401 (pytest fixtures)
+from conftest_http import LiveServer, live, parked, play_dsh_host, start_server, wait_until  # noqa: F401 (fixtures)
 
 AGY = "agy-lead"
 CLAUDE = "claude-assistant"
@@ -421,3 +421,37 @@ def test_launch_routes_reject_bad_input_with_400(live):
     for response in responses:
         assert response.status_code == 400, response.text
         assert response.json()["error"] == "invalid_argument"
+
+
+def test_dsh_launch_round_trip_over_http_is_201(live):
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(play_dsh_host, live, "dsh-host-rest", "session-rest-1")
+        assert wait_until(lambda: "dsh-host-rest" in live.bridge._dsh_hosts)  # noqa: SLF001
+        with live.client(timeout=15) as client:
+            created = client.post("/api/launches/dsh", json={
+                "opened_by": AGY, "peer": "dsh-rest", "cwd": "/workspace/app", "task": "hello"})
+        assert future.result(timeout=15) == {"accepted": True}
+    assert created.status_code == 201
+    launch = created.json()
+    assert launch["status"] == "registered" and launch["runtime"] == "dsh" and launch["handle"] == "session-rest-1"
+    assert launch["task_message_id"] is not None and launch["alive"] is True
+
+
+def test_dsh_launcher_routes_answer_as_documented(live):
+    with live.client() as client:
+        # Before any host has polled: no launcher, so the launch is refused at once (a poll would make a host available).
+        unavailable = client.post("/api/launches/dsh", json={"opened_by": AGY, "peer": "dsh-one", "cwd": "/w"})
+        bad_launch = client.post("/api/launches/dsh", json={"opened_by": AGY, "peer": "dsh-two"})
+        idle = client.get("/api/dsh/launcher/wait", params={"host": "dsh-host-idle", "timeout": 0})
+        no_host = client.get("/api/dsh/launcher/wait", params={"timeout": 0})
+        unknown = client.post("/api/dsh/launcher/result", json={
+            "host": "dsh-host-idle", "request_id": "dshreq_gone", "ok": True, "session_id": "s"})
+        bad_result = client.post("/api/dsh/launcher/result", json={"host": "dsh-host-idle", "request_id": "x"})
+        not_object = client.post("/api/dsh/launcher/result", content=b"[]")
+    assert unavailable.status_code == 503 and unavailable.json()["error"] == "dsh_unavailable"
+    assert bad_launch.status_code == 400 and bad_launch.json()["error"] == "invalid_argument"
+    assert idle.status_code == 200 and idle.json() == {"request": None}
+    assert no_host.status_code == 400 and no_host.json()["error"] == "invalid_argument"
+    assert unknown.status_code == 200 and unknown.json() == {"accepted": False}
+    assert bad_result.status_code == 400 and bad_result.json()["error"] == "invalid_argument"
+    assert not_object.status_code == 400

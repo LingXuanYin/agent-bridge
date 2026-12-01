@@ -11,7 +11,7 @@
       "name": "agent-bridge",
       "source": "./integrations/claude-mod",
       "description": "Agent Bridge inside Claude Code: native SendMessage to Bridge peers, ListAgents shows them, and Bridge messages wake the session.",
-      "version": "0.1.4"
+      "version": "0.1.5"
     }
   ]
 }

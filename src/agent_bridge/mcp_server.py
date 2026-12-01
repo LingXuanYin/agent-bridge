@@ -5,6 +5,7 @@ Everything else stays on the REST surface (`/api/*`).
 """
 
 import contextlib
+import hashlib
 import shlex
 from collections.abc import Iterator
 
@@ -15,6 +16,7 @@ from .service import Bridge, BridgeError, Kind, _invalid, _peer_name, _text
 
 COMMAND_RUNTIMES = ("claude", "codex")  # the caller runs agent-bridge-session in its own shell
 APP_RUNTIMES = ("antigravity", "agy")  # the Bridge opens an Antigravity App conversation itself
+HOST_RUNTIMES = ("dsh",)  # the Bridge asks a running DeepSeek Harness (with the agent-bridge-dsh plugin) to open it
 
 
 @contextlib.contextmanager
@@ -32,8 +34,8 @@ def build_mcp(bridge: Bridge) -> MCPServer:
     async def list_peers(include_sessions: bool = False, runtime: str | None = None,
                          workspace: str | None = None) -> dict:
         """List the registered peers with their status and unread counts; include_sessions adds the Claude sessions.
-        runtime and workspace filter the peers; a workspace matches ignoring case, slash
-        direction and a trailing slash."""
+        runtime (claude, codex, antigravity, dsh, human, other) and workspace filter the peers; a workspace matches
+        ignoring case, slash direction and a trailing slash."""
         with _tool_errors():
             data = bridge.list_peers(runtime=runtime, workspace=workspace)
         return data if include_sessions else {"peers": data["peers"]}
@@ -41,10 +43,19 @@ def build_mcp(bridge: Bridge) -> MCPServer:
     @mcp.tool()
     async def send_message(to: str, body: str, from_peer: str, kind: Kind = "request",
                            thread: str | None = None, reply_to: str | None = None) -> dict:
-        """Send a message to one peer, or "*" for everyone else; only kind "request" expects a reply."""
+        """Send a message to one peer, or "*" for everyone else; only kind "request" expects a reply.
+        Returns a compact receipt: ids, routing, recipient count, and the body's MD5 and UTF-8 size
+        (the body itself is not echoed back)."""
         with _tool_errors():
             message, created = bridge.send_message(from_peer, to, body, kind=kind, thread=thread, reply_to=reply_to)
-        return {"message": message, "created": created}
+        stored = message["body"].encode("utf-8")
+        return {
+            "id": message["id"], "thread": message["thread"], "reply_to": message["reply_to"],
+            "from": message["from"], "to": message["to"], "kind": message["kind"],
+            "recipients": len(message["deliveries"]),
+            "body_md5": hashlib.md5(stored).hexdigest(), "body_bytes": len(stored),
+            "created": created, "created_at": message["created_at"],
+        }
 
     @mcp.tool()
     async def list_sessions(opened_by: str | None = None, runtime: str | None = None) -> dict:
@@ -62,6 +73,8 @@ def build_mcp(bridge: Bridge) -> MCPServer:
         The task is not put in the command: send it with send_message once the session has registered ("then").
         runtime antigravity (alias agy): the Bridge opens an Antigravity App conversation itself, which works only when
         the Bridge runs as the App sidecar; this returns {"status": "launched", ...} with the Launch.
+        runtime dsh: the Bridge asks a running DeepSeek Harness (with the agent-bridge-dsh plugin) to open the session
+        in its Web UI and sends the task; it never starts dsh, and fails with dsh_unavailable when none is running.
         The new session is an independent session, not a subagent. `name` must not be an online peer;
         message an online peer with send_message instead."""
         with _tool_errors():
@@ -72,8 +85,12 @@ def build_mcp(bridge: Bridge) -> MCPServer:
                 launch = await bridge.launch_antigravity(opener, peer, folder, task=task, model=model)
                 # The Launch's own status stays "registered" in the ledger; here the tool reports the outcome.
                 return {**launch, "status": "launched"}
+            if runtime in HOST_RUNTIMES:
+                launch = await bridge.launch_dsh(opener, peer, folder, task=task, model=model)
+                return {**launch, "status": "launched"}
             if runtime not in COMMAND_RUNTIMES:
-                raise _invalid(f"runtime must be one of: {', '.join(COMMAND_RUNTIMES + APP_RUNTIMES)}")
+                raise _invalid(f"runtime must be one of: "
+                               f"{', '.join(COMMAND_RUNTIMES + APP_RUNTIMES + HOST_RUNTIMES)}")
             online = {p["peer"] for p in bridge.list_peers()["peers"] if p["status"] != "offline"}
             if peer in online:
                 raise BridgeError("peer_online", 409,

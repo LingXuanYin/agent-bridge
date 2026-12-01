@@ -5,9 +5,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shlex
 from collections.abc import Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import anyio
@@ -16,7 +18,7 @@ from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 
 from agent_bridge import service
-from conftest_http import LiveServer, live, start_server  # noqa: F401 (live needs start_server)
+from conftest_http import LiveServer, live, play_dsh_host, start_server, wait_until  # noqa: F401 (fixtures)
 
 EXPECTED_TOOLS = ["launch_session", "list_peers", "list_sessions", "send_message"]
 
@@ -62,7 +64,12 @@ def test_send_message_and_list_peers_round_trip(live):
 
     sent, peers = run_mcp(live, scenario)
     assert sent["created"] is True
-    assert sent["message"]["from"] == "agy-lead" and sent["message"]["kind"] == "request"
+    assert sent["from"] == "agy-lead" and sent["to"] == "claude-assistant" and sent["kind"] == "request"
+    assert sent["id"].startswith("msg_") and sent["thread"] and sent["recipients"] == 1
+    # A compact receipt: the body is not echoed back, only its checksum and size.
+    assert "body" not in sent and "summary" not in sent and "deliveries" not in sent and "message" not in sent
+    assert sent["body_md5"] == hashlib.md5("review please".encode("utf-8")).hexdigest()
+    assert sent["body_bytes"] == len("review please".encode("utf-8"))
     assert sorted(peers) == ["peers"]
 
 
@@ -204,3 +211,36 @@ def test_launch_session_rejects_a_bad_name_and_an_unknown_runtime(live):
     bad_name, bad_runtime = run_mcp(live, scenario)
     assert bad_name.is_error is True and "invalid_argument" in bad_name.content[0].text
     assert bad_runtime.is_error is True and "invalid_argument" in bad_runtime.content[0].text
+
+
+def test_launch_session_dsh_without_a_running_dsh_is_unavailable(live):
+    async def scenario(client: Client):
+        return await client.call_tool("launch_session", {**LAUNCH, "runtime": "dsh"})
+
+    result = run_mcp(live, scenario)
+    assert result.is_error is True and "dsh_unavailable" in result.content[0].text
+
+
+def test_launch_session_refuses_an_online_dsh_name(live):
+    register_peer(live, "dsh-helper", "dsh", "session-old")
+
+    async def scenario(client: Client):
+        return await client.call_tool("launch_session", {**LAUNCH, "runtime": "dsh", "name": "dsh-helper"})
+
+    result = run_mcp(live, scenario)
+    assert result.is_error is True and "peer_online" in result.content[0].text
+
+
+def test_launch_session_dsh_opens_the_session_in_a_running_dsh(live):
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(play_dsh_host, live, "dsh-host-mcp", "session-mcp-1")
+        assert wait_until(lambda: "dsh-host-mcp" in live.bridge._dsh_hosts)  # noqa: SLF001
+
+        async def scenario(client: Client):
+            return payload(await client.call_tool(
+                "launch_session", {**LAUNCH, "runtime": "dsh", "name": "dsh-helper", "task": "look at it"}))
+
+        launched = run_mcp(live, scenario)
+        assert future.result(timeout=15) == {"accepted": True}
+    assert launched["status"] == "launched" and launched["runtime"] == "dsh"
+    assert launched["peer"] == "dsh-helper" and launched["handle"] == "session-mcp-1" and launched["alive"] is True

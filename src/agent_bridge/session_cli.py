@@ -1,4 +1,7 @@
-"""`agent-bridge-session`: open a new, visible Claude Code or Codex session that joins the Agent Bridge.
+"""`agent-bridge-session`: open a new, visible session that joins the Agent Bridge.
+
+Claude Code and Codex sessions are started in a Windows Terminal window by this script; Antigravity App and
+DeepSeek Harness sessions are opened by the Bridge itself (`start` only asks it and prints the answer).
 
 Run by an agent (or a person) in its own shell. `start` refuses a name that is online, sends the task
 as a Bridge message from the opener (it waits as pending until the new session registers), records the
@@ -29,14 +32,17 @@ DEFAULT_URL = "http://127.0.0.1:7788"
 URL_ENV = "AGENT_BRIDGE_URL"
 CODEX_BIN_ENV = "AGENT_BRIDGE_CODEX_BIN"
 PEER_ENV = "AGENT_BRIDGE_PEER"
-RUNTIMES = ("claude", "codex", "antigravity")
+RUNTIMES = ("claude", "codex", "antigravity", "dsh")
 RUNTIME_ALIASES = {"agy": "antigravity"}
+BRIDGE_OPENED_RUNTIMES = ("antigravity", "dsh")  # the Bridge opens these; no window, no wait here
 EXIT_OK = 0
 EXIT_USAGE = 2
 EXIT_ONLINE = 3
 EXIT_TIMEOUT = 4
 POLL_SECONDS = 1.0
 REQUEST_TIMEOUT = 10
+# The Bridge answers a Bridge-opened launch only after the host has answered (dsh: up to 30 s), so it gets more.
+LAUNCH_REQUEST_TIMEOUT = 40
 
 # Variables that make a child believe it is the opener's own child session, so it would never register.
 # Compared case-insensitively.
@@ -102,9 +108,10 @@ class BridgeClient:
         self._host = parts.hostname
         self._port = parts.port
 
-    def call(self, method: str, path: str, body: Mapping[str, Any] | None = None) -> Any:
+    def call(self, method: str, path: str, body: Mapping[str, Any] | None = None,
+             timeout: float = REQUEST_TIMEOUT) -> Any:
         conn_class = http.client.HTTPSConnection if self._scheme == "https" else http.client.HTTPConnection
-        conn = conn_class(self._host, self._port, timeout=REQUEST_TIMEOUT)
+        conn = conn_class(self._host, self._port, timeout=timeout)
         headers = {"Accept": "application/json"}
         data = None
         if body is not None:
@@ -274,10 +281,10 @@ def canonical_runtime(value: str) -> str:
     return RUNTIME_ALIASES.get(value, value)
 
 
-def start_antigravity(args: argparse.Namespace, name: str, cwd: str, opener: str) -> int:
-    """The Bridge creates the App conversation, registers the peer and sends the task itself. No window,
-    no environment and no wait here. Codex/Claude-only options (--effort, --permission-mode, --codex-*)
-    do not apply and are ignored."""
+def start_bridge_opened(args: argparse.Namespace, name: str, cwd: str, opener: str) -> int:
+    """The Bridge opens the session (Antigravity App conversation, or a session in a running dsh), registers
+    the peer and sends the task itself. No window, no environment and no wait here. Codex/Claude-only options
+    (--effort, --permission-mode, --codex-*) do not apply and are ignored."""
     bridge = BridgeClient(resolve_url(args.url))
     body: dict[str, Any] = {"opened_by": opener, "peer": name, "cwd": cwd}
     if args.task is not None:
@@ -285,13 +292,13 @@ def start_antigravity(args: argparse.Namespace, name: str, cwd: str, opener: str
     if args.model is not None:
         body["model"] = args.model
     try:
-        launch = bridge.call("POST", "/api/launches/antigravity", body)
+        launch = bridge.call("POST", f"/api/launches/{args.runtime}", body, timeout=LAUNCH_REQUEST_TIMEOUT)
     except CliError as exc:
         if exc.status == 409:  # peer_online
             raise CliError(EXIT_ONLINE, exc.message) from None
         raise
     print(json.dumps({
-        "launch_id": launch["id"], "peer": launch.get("peer", name), "runtime": launch.get("runtime", "antigravity"),
+        "launch_id": launch["id"], "peer": launch.get("peer", name), "runtime": launch.get("runtime", args.runtime),
         "handle": launch.get("handle"), "pid": launch.get("pid"), "registered": True,
         "task_message_id": launch.get("task_message_id"),
     }))
@@ -308,8 +315,8 @@ def start(args: argparse.Namespace) -> int:
     if args.sender:  # checked before anything is sent, so a refused opener leaves no queued task behind
         check_peer_name(args.sender)
     opener = args.sender or "human"
-    if args.runtime == "antigravity":
-        return start_antigravity(args, name, cwd, opener)
+    if args.runtime in BRIDGE_OPENED_RUNTIMES:
+        return start_bridge_opened(args, name, cwd, opener)
     if args.wait < 0:
         raise CliError(EXIT_USAGE, "--wait must not be negative")
     codex_bin = args.codex_bin or os.environ.get(CODEX_BIN_ENV) or "codex"
@@ -392,7 +399,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     start_cmd = commands.add_parser("start", help="open a new visible session and wait for it to register")
     start_cmd.add_argument("--runtime", required=True, type=canonical_runtime, choices=RUNTIMES,
-                           help="claude, codex, or antigravity (alias agy)")
+                           help="claude, codex, antigravity (alias agy), or dsh")
     start_cmd.add_argument("--cwd", required=True, help="working directory of the new session")
     start_cmd.add_argument("--name", required=True, help="peer name the new session registers under")
     start_cmd.add_argument("--from", dest="sender", metavar="PEER", help="your peer name (opener)")

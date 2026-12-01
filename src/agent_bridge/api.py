@@ -220,6 +220,32 @@ async def create_antigravity_launch(request: Request) -> JSONResponse:
     return JSONResponse(view, status_code=201)
 
 
+async def dsh_launcher_wait(request: Request) -> JSONResponse:
+    params = request.query_params
+    result = await _bridge(request).dsh_wait(params.get("host"), timeout=_float_param(params, "timeout", 50.0),
+                                             is_disconnected=request.is_disconnected)
+    return JSONResponse(result)
+
+
+async def dsh_launcher_result(request: Request) -> JSONResponse:
+    payload = await _json_object(request)
+    view = _bridge(request).dsh_result(payload.get("host"), payload.get("request_id"), payload.get("ok"),
+                                       session_id=payload.get("session_id"), error=payload.get("error"))
+    return JSONResponse(view)
+
+
+async def create_dsh_launch(request: Request) -> JSONResponse:
+    payload = await _json_object(request)
+    view = await _bridge(request).launch_dsh(
+        opened_by=payload.get("opened_by"),
+        peer=payload.get("peer"),
+        cwd=payload.get("cwd"),
+        task=payload.get("task"),
+        model=payload.get("model"),
+    )
+    return JSONResponse(view, status_code=201)
+
+
 async def update_launch(request: Request) -> JSONResponse:
     payload = await _json_object(request)
     view = _bridge(request).update_launch(
@@ -296,6 +322,9 @@ def create_app(settings: Settings | None = None) -> Starlette:
         Route("/api/launches", create_launch, methods=["POST"]),
         Route("/api/launches", list_launches),
         Route("/api/launches/antigravity", create_antigravity_launch, methods=["POST"]),
+        Route("/api/launches/dsh", create_dsh_launch, methods=["POST"]),
+        Route("/api/dsh/launcher/wait", dsh_launcher_wait),
+        Route("/api/dsh/launcher/result", dsh_launcher_result, methods=["POST"]),
         Route("/api/launches/{launch_id}", update_launch, methods=["PATCH"]),
         Route("/api/events", event_stream),
         Mount("/", app=mcp_app),  # last: everything not matched above, /mcp included

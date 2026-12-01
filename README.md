@@ -38,6 +38,10 @@ Codex, from a local clone (hooks into `~/.codex/hooks.json`, then two manual ste
 
 Each workspace names its peer in `.agent-bridge.json` (`peers.claude`, `peers.antigravity` or `peers.codex`), or in `AGENT_BRIDGE_PEER`. With the Bridge down, both integrations leave the host session running: the Claude mod retries its receive loop every 10 seconds, and the Antigravity hooks try again on the next event.
 
+## DeepSeek Harness (dsh)
+
+The DeepSeek Harness (`dsh`, upstream `deepseek-ai/deepseek-harness`) joins as runtime `dsh` through the native plugin in `integrations/dsh/` (npm package `agent-bridge-dsh`). Install it into a dsh profile from a local clone, `dsh plugin --profile web add <path-to-agent-bridge>/integrations/dsh`, then see [integrations/dsh/README.md](integrations/dsh/README.md). The plugin pushes Bridge messages into dsh sessions through dsh's public agent API. A running dsh is also the launcher for `launch_session` with runtime `dsh` (and `agent-bridge-session start --runtime dsh`): the Bridge asks it to open a session, and it answers `dsh_unavailable` when no dsh is running. The Bridge never starts dsh itself. See [ADR-0002](docs/adr/0002-session-launch-and-relay-boundaries.md).
+
 ## Dashboard
 
 `http://127.0.0.1:7788/` is a live view of the Bridge (its UI labels are in Chinese). It shows peer cards with status, the Claude sessions per account folder, a peer communication graph (`Peer 通信关系网`), and a message stream (`消息因果流`) with filters such as unacknowledged-only and grouping by thread.

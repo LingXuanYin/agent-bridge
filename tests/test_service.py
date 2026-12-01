@@ -1450,3 +1450,200 @@ def test_an_unreachable_app_is_502():
     with pytest.raises(BridgeError) as info:
         service._create_conversation(f"127.0.0.1:{port}", "tok", {})
     assert_error(info, "antigravity_launch_failed", 502)
+
+
+# ------------------------------------------------------------ dsh launches (ADR 0002: launcher host, not a Peer)
+
+async def dsh_host(bridge, host: str, seen: list, session_id: str = "session-new-1", ok: bool = True,
+                   error: str | None = None) -> dict:
+    """Plays the agent-bridge-dsh plugin on the loop: one long-poll, then register the peer and answer."""
+    request = (await bridge.dsh_wait(host, 5))["request"]
+    seen.append(request)
+    if ok:
+        bridge.register_peer(request["peer"], "dsh", session_id, request["cwd"], status="idle")
+    return bridge.dsh_result(host, request["request_id"], ok, session_id=session_id if ok else None, error=error)
+
+
+def test_dsh_is_a_runtime_for_peers(bridge):
+    assert "dsh" in service.RUNTIMES
+    bridge.register_peer("dsh-1", "dsh", "session-1", "/workspace/ws", status="idle")
+    assert [p["peer"] for p in bridge.list_peers(runtime="dsh")["peers"]] == ["dsh-1"]
+
+
+@pytest.mark.anyio
+async def test_dsh_wait_answers_null_on_timeout_and_checks_its_arguments(bridge):
+    assert await bridge.dsh_wait("host-1", 0) == {"request": None}
+    with pytest.raises(BridgeError) as info:
+        await bridge.dsh_wait("", 0)
+    assert_error(info, "invalid_argument", 400)
+    with pytest.raises(BridgeError) as info:
+        await bridge.dsh_wait("host-1", float("nan"))
+    assert_error(info, "invalid_argument", 400)
+
+
+@pytest.mark.anyio
+async def test_a_dsh_that_disconnects_ends_its_poll_and_is_unavailable_at_once(bridge):
+    # The poll would last 30 s; the client is gone, so it ends at the next disconnect check (about 1 s)...
+    started = asyncio.get_running_loop().time()
+    assert await bridge.dsh_wait("host-gone", 30, is_disconnected=lambda: True) == {"request": None}
+    assert asyncio.get_running_loop().time() - started < 5
+    # ...and a launch right after fails fast instead of waiting for the vanished host's answer.
+    with pytest.raises(BridgeError) as info:
+        await bridge.launch_dsh("agy-lead", "dsh-helper", "/workspace/ws")
+    assert_error(info, "dsh_unavailable", 503)
+
+
+@pytest.mark.anyio
+async def test_launch_dsh_without_a_running_dsh_is_unavailable(bridge):
+    with pytest.raises(BridgeError) as info:
+        await bridge.launch_dsh("agy-lead", "dsh-helper", "/workspace/ws", task="review it")
+    assert_error(info, "dsh_unavailable", 503)
+    assert "dsh-helper" not in [p["peer"] for p in bridge.list_peers()["peers"]]
+    assert bridge.list_launches()["launches"] == [] and bridge.stats()["total_messages"] == 0
+
+
+@pytest.mark.anyio
+async def test_a_host_that_stopped_polling_is_unavailable_after_30_seconds(bridge, clock):
+    await bridge.dsh_wait("host-1", 0)  # one poll, now returned
+    clock.advance(31)
+    with pytest.raises(BridgeError) as info:
+        await bridge.launch_dsh("agy-lead", "dsh-helper", "/workspace/ws")
+    assert_error(info, "dsh_unavailable", 503)
+
+
+@pytest.mark.anyio
+async def test_a_host_that_polled_29_seconds_ago_still_takes_the_request(bridge, clock):
+    await bridge.dsh_wait("host-1", 0)
+    clock.advance(29)
+    launch = asyncio.create_task(bridge.launch_dsh("agy-lead", "dsh-helper", "/workspace/app"))
+    request = (await bridge.dsh_wait("host-1", 5))["request"]
+    bridge.register_peer("dsh-helper", "dsh", "session-late-host", "/workspace/app", status="idle")
+    assert bridge.dsh_result("host-1", request["request_id"], True, session_id="session-late-host") == {"accepted": True}
+    assert (await launch)["handle"] == "session-late-host"
+
+
+@pytest.mark.anyio
+async def test_launch_dsh_round_trip_registers_the_peer_sends_the_task_and_records_it(bridge):
+    seen: list = []
+    host = asyncio.create_task(dsh_host(bridge, "host-1", seen))
+    await until(lambda: "host-1" in bridge._dsh_hosts)
+    launch = await bridge.launch_dsh("agy-lead", "dsh-helper", "/workspace/app", task="review it", model="m1")
+    assert await host == {"accepted": True}
+    assert launch["status"] == "registered" and launch["runtime"] == "dsh" and launch["opened_by"] == "agy-lead"
+    assert launch["handle"] == "session-new-1" and launch["alive"] is True
+    [request] = seen
+    assert request["peer"] == "dsh-helper" and request["opened_by"] == "agy-lead"
+    assert request["cwd"] == "/workspace/app" and request["model"] == "m1"
+    assert "task" not in request and "review it" not in json.dumps(request)
+    peer = peer_view(bridge, "dsh-helper")
+    assert (peer["runtime"], peer["handle"], peer["workspace"]) == ("dsh", "session-new-1", "/workspace/app")
+    message = bridge.get_message(launch["task_message_id"])
+    assert (message["from"], message["to"], message["body"]) == ("agy-lead", "dsh-helper", "review it")
+    assert message["deliveries"][0]["state"] == "pending"
+    assert bridge._dsh_requests == {}
+
+
+@pytest.mark.anyio
+async def test_launch_dsh_without_a_task_sends_no_message(bridge):
+    seen: list = []
+    host = asyncio.create_task(dsh_host(bridge, "host-1", seen))
+    await until(lambda: "host-1" in bridge._dsh_hosts)
+    launch = await bridge.launch_dsh("agy-lead", "dsh-helper", "/workspace/app")
+    await host
+    assert launch["task_message_id"] is None and seen[0]["model"] is None
+    assert bridge.stats()["total_messages"] == 0
+
+
+@pytest.mark.anyio
+async def test_a_host_error_is_dsh_launch_failed_and_records_nothing(bridge):
+    seen: list = []
+    host = asyncio.create_task(dsh_host(bridge, "host-1", seen, ok=False, error="dsh refused the agent"))
+    await until(lambda: "host-1" in bridge._dsh_hosts)
+    with pytest.raises(BridgeError) as info:
+        await bridge.launch_dsh("agy-lead", "dsh-helper", "/workspace/app", task="review it")
+    assert_error(info, "dsh_launch_failed", 502)
+    assert info.value.detail == "dsh refused the agent"
+    await host
+    assert "dsh-helper" not in [p["peer"] for p in bridge.list_peers()["peers"]]
+    assert bridge.list_launches()["launches"] == [] and bridge.stats()["total_messages"] == 0
+
+
+@pytest.mark.anyio
+async def test_a_host_that_never_answers_times_out_and_its_late_answer_is_not_accepted(bridge, monkeypatch):
+    monkeypatch.setattr(service, "DSH_LAUNCH_TIMEOUT", 0.05)
+    taken: list = []
+
+    async def take_and_stay_silent() -> None:
+        taken.append((await bridge.dsh_wait("host-1", 5))["request"])
+
+    host = asyncio.create_task(take_and_stay_silent())
+    await until(lambda: "host-1" in bridge._dsh_hosts)
+    with pytest.raises(BridgeError) as info:
+        await bridge.launch_dsh("agy-lead", "dsh-helper", "/workspace/app")
+    assert_error(info, "dsh_launch_failed", 502)
+    await host
+    assert bridge._dsh_requests == {}
+    assert bridge.dsh_result("host-1", taken[0]["request_id"], True, session_id="session-late") == {"accepted": False}
+    assert "dsh-helper" not in [p["peer"] for p in bridge.list_peers()["peers"]]
+
+
+@pytest.mark.anyio
+async def test_a_request_whose_launch_gave_up_is_never_handed_to_the_host(bridge, monkeypatch):
+    monkeypatch.setattr(service, "DSH_LAUNCH_TIMEOUT", 0.05)
+    await bridge.dsh_wait("host-1", 0)  # the host polled and returned: it is available for 30 s
+    with pytest.raises(BridgeError) as info:
+        await bridge.launch_dsh("agy-lead", "dsh-helper", "/workspace/app")
+    assert_error(info, "dsh_launch_failed", 502)
+    assert (await bridge.dsh_wait("host-1", 0.2)) == {"request": None}
+
+
+@pytest.mark.anyio
+async def test_an_online_peer_name_is_refused_before_any_host_is_asked(bridge):
+    bridge.register_peer("dsh-helper", "dsh", "session-old", "/workspace/app", status="busy")
+    await bridge.dsh_wait("host-1", 0)
+    with pytest.raises(BridgeError) as info:
+        await bridge.launch_dsh("agy-lead", "dsh-helper", "/workspace/app")
+    assert_error(info, "peer_online", 409)
+    assert bridge._dsh_requests == {}
+
+
+@pytest.mark.anyio
+async def test_an_oversized_task_is_refused_before_a_request_is_queued(bridge):
+    await bridge.dsh_wait("host-1", 0)
+    with pytest.raises(BridgeError) as info:
+        await bridge.launch_dsh("agy-lead", "dsh-helper", "/workspace/app", task="x" * 40000)
+    assert_error(info, "body_too_large", 413)
+    assert bridge._dsh_requests == {}
+
+
+def test_dsh_result_is_accepted_only_for_a_pending_request_from_its_host(bridge):
+    assert bridge.dsh_result("host-1", "dshreq_unknown", True, session_id="s") == {"accepted": False}
+    with pytest.raises(BridgeError) as info:
+        bridge.dsh_result("host-1", "dshreq_unknown", "yes")
+    assert_error(info, "invalid_argument", 400)
+    with pytest.raises(BridgeError) as info:
+        bridge.dsh_result("host-1", "dshreq_unknown", True)  # ok needs a session id
+    assert_error(info, "invalid_argument", 400)
+    with pytest.raises(BridgeError) as info:
+        bridge.dsh_result("host-1", "dshreq_unknown", False)  # not ok needs the error text
+    assert_error(info, "invalid_argument", 400)
+
+
+@pytest.mark.anyio
+async def test_the_launcher_host_is_never_a_peer_and_never_in_the_snapshot(bridge):
+    await bridge.dsh_wait("host-1", 0)
+    assert bridge.list_peers()["peers"] == []
+    assert "host-1" not in json.dumps(bridge.snapshot())
+
+
+@pytest.mark.anyio
+async def test_a_long_poll_whose_client_is_gone_does_not_take_the_request(bridge):
+    dead = asyncio.create_task(bridge.dsh_wait("host-1", 5, is_disconnected=lambda: True))  # first in line
+    await until(lambda: "host-1" in bridge._dsh_hosts)
+    seen: list = []
+    live_poll = asyncio.create_task(dsh_host(bridge, "host-1", seen))
+    await until(lambda: bridge._dsh_hosts["host-1"].open_waits == 2)
+    launch = await bridge.launch_dsh("agy-lead", "dsh-helper", "/workspace/app")
+    assert (await dead) == {"request": None}
+    assert await live_poll == {"accepted": True}
+    assert seen[0]["peer"] == "dsh-helper" and launch["handle"] == "session-new-1"

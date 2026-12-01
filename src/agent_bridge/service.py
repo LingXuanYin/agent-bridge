@@ -34,7 +34,7 @@ from urllib.parse import urlsplit
 
 from . import claude_sessions, db
 
-Runtime = Literal["antigravity", "claude", "codex", "human", "other"]
+Runtime = Literal["antigravity", "claude", "codex", "dsh", "human", "other"]
 Status = Literal["busy", "idle", "offline"]
 Kind = Literal["request", "reply", "notice"]
 Priority = Literal["normal", "urgent"]
@@ -68,6 +68,11 @@ WAKE_REPLACE_DELAY = 0.02
 # address and CSRF token the App injected into this sidecar's environment.
 ANTIGRAVITY_CREATE_PATH = "/product.v1.ConversationService/CreateConversation"
 ANTIGRAVITY_CONNECT_TIMEOUT = 15
+# DeepSeek Harness launcher (ADR 0002): a dsh process with the agent-bridge-dsh plugin long-polls the Bridge
+# for launch requests and answers with the session it opened. Nothing is stored; a restart forgets it all.
+DSH_LAUNCH_TIMEOUT = 30  # seconds a launch waits for the host's answer
+DSH_HOST_STALE_SEC = 30  # a host with no open long-poll stays available this long after its last poll
+DSH_DISCONNECT_CHECK_SEC = 1.0  # how often an idle launcher long-poll checks that its dsh is still connected
 _log = logging.getLogger(__name__)
 
 
@@ -90,9 +95,11 @@ class BridgeError(Exception):
 #   peer_not_registered     409  wait() on a peer that never registered
 #   thread_not_found        404
 #   launch_not_found        404  update_launch() on an unknown launch id
-#   peer_online             409  launch_antigravity() / launch_session (MCP) for a peer name that is online now
+#   peer_online             409  launch_antigravity() / launch_dsh() / launch_session (MCP) for a peer name that is online now
 #   antigravity_unavailable 503  launch_antigravity() when the Bridge is not the Antigravity App sidecar
 #   antigravity_launch_failed 502  CreateConversation failed, or its answer had no conversation id
+#   dsh_unavailable         503  launch_dsh() when no dsh process with the agent-bridge-dsh plugin polled recently
+#   dsh_launch_failed       502  launch_dsh(): the dsh host answered ok:false, or did not answer within 30 s
 
 
 @dataclass
@@ -349,6 +356,19 @@ def _create_conversation(addr: str, token: str, body: dict) -> str:
     return cid
 
 
+class _DshClientGone(Exception):
+    """The dsh behind a launcher long-poll disconnected."""
+
+
+@dataclass
+class _DshHost:
+    """A dsh process running the agent-bridge-dsh plugin: its queued launch requests, how many of its
+    long-polls are open, and the Bridge clock (epoch seconds) of its last poll."""
+    queue: asyncio.Queue = field(default_factory=asyncio.Queue)
+    open_waits: int = 0
+    last_poll: float = 0.0
+
+
 class _Waiter:
     """The single active waiter of a peer: a wake event plus a superseded flag."""
 
@@ -379,6 +399,8 @@ class Bridge:
         self._db = db.Store(settings.db_path)
         self._waiters: dict[str, _Waiter] = {}
         self._subscriptions: list[Subscription] = []
+        self._dsh_hosts: dict[str, _DshHost] = {}  # host id -> launcher state, in memory only
+        self._dsh_requests: dict[str, tuple[str, asyncio.Future]] = {}  # request id -> (host id, answer future)
 
     def close(self) -> None:
         """Close the DB connection; resolve every open waiter with status "superseded"."""
@@ -667,6 +689,156 @@ class Bridge:
             message, _ = self.send_message(opened_by, peer, task, kind="request")
             task_id = message["id"]
         launch = self.record_launch(opened_by, "antigravity", peer, cwd, handle=cid, task_message_id=task_id)
+        return self.update_launch(launch["id"], status="registered")
+
+    # ---------------------------------------------------------- dsh launcher
+    # A dsh process with the agent-bridge-dsh plugin is a launcher host, not a Peer: it long-polls for launch
+    # requests and answers with the session it opened through dsh's public agent API (ADR 0002). The host is
+    # never listed, messaged or shown; its state lives only in self._dsh_hosts and self._dsh_requests.
+    async def dsh_wait(self, host: str, timeout: float,
+                       is_disconnected: Callable[[], Any] | None = None) -> dict:
+        """Long-poll for the next launch request of `host`: {"request": {...}}, or {"request": None} on timeout.
+        The request is {"request_id", "opened_by", "peer", "cwd", "model"}; the task is never in it.
+        Timeout is clamped to 0..wait_max_sec like wait(). Requests whose launch has already given up are skipped.
+        As in wait() (D2), a client that is gone when a request arrives does not take it: the request goes back
+        to the queue for the next poll, so an abandoned long-poll never swallows a launch."""
+        _text(host, "host")
+        try:
+            requested = float(timeout)
+        except (TypeError, ValueError):
+            raise _invalid("timeout must be a number of seconds") from None
+        if math.isnan(requested):
+            raise _invalid("timeout must be a number, not NaN")
+        budget = min(max(requested, 0.0), float(self.settings.wait_max_sec))
+        state = self._dsh_hosts.get(host)
+        if state is None:
+            state = self._dsh_hosts[host] = _DshHost()
+        state.open_waits += 1
+        state.last_poll = self._clock().timestamp()
+        request = gone = None
+        try:
+            request = await asyncio.wait_for(self._next_dsh_request(state, is_disconnected), budget)
+        except TimeoutError:
+            pass
+        except _DshClientGone:
+            gone = True
+        finally:
+            state.open_waits -= 1
+            # A dsh that went away is unavailable at once (its next poll makes it available again),
+            # so a launch fails fast with dsh_unavailable instead of waiting out DSH_LAUNCH_TIMEOUT.
+            state.last_poll = 0.0 if gone else self._clock().timestamp()
+        return {"request": request}
+
+    async def _next_dsh_request(self, state: _DshHost, is_disconnected: Callable[[], Any] | None) -> dict:
+        """The next live request for this poll. Checks the client every second while idle, so a dsh that
+        went away ends its poll at once (raises _DshClientGone) instead of holding it open until the timeout."""
+        async def client_gone() -> bool:
+            gone = is_disconnected() if is_disconnected is not None else False
+            return bool(await gone) if inspect.isawaitable(gone) else bool(gone)
+
+        while True:
+            try:
+                request = await asyncio.wait_for(state.queue.get(), DSH_DISCONNECT_CHECK_SEC)
+            except TimeoutError:
+                if await client_gone():
+                    raise _DshClientGone from None
+                continue
+            if request["request_id"] not in self._dsh_requests:  # its launch has already given up
+                continue
+            try:
+                gone = await client_gone()
+            except asyncio.CancelledError:  # the poll timed out right here: keep the request for the next poll
+                state.queue.put_nowait(request)
+                raise
+            if not gone:
+                return request
+            state.queue.put_nowait(request)  # the client is gone: a live poll takes it instead
+            raise _DshClientGone
+
+    def dsh_result(self, host: str, request_id: str, ok: bool, session_id: str | None = None,
+                   error: str | None = None) -> dict:
+        """The host's answer to one launch request. {"accepted": true} when a launch is waiting for it.
+        {"accepted": false} when the request is unknown, already answered, timed out, or came from another host:
+        the host gets 200 either way, so a late answer never looks like a missing launcher route."""
+        _text(host, "host")
+        _text(request_id, "request_id")
+        if not isinstance(ok, bool):
+            raise _invalid("ok must be true or false")
+        if ok:
+            _text(session_id, "session_id")
+        else:
+            _text(error, "error")
+        entry = self._dsh_requests.get(request_id)
+        if entry is None or entry[0] != host or entry[1].done():
+            return {"accepted": False}
+        entry[1].set_result({"ok": ok, "session_id": session_id, "error": error})
+        return {"accepted": True}
+
+    def _pick_dsh_host(self) -> tuple[str, _DshHost] | None:
+        """The host that most recently polled among the available ones; stale idle hosts are dropped here."""
+        now = self._clock().timestamp()
+        for host_id, state in list(self._dsh_hosts.items()):
+            if not self._dsh_available(state, now) and state.queue.empty():
+                del self._dsh_hosts[host_id]
+        available = [(host_id, state) for host_id, state in self._dsh_hosts.items()
+                     if self._dsh_available(state, now)]
+        if not available:
+            return None
+        return max(available, key=lambda item: item[1].last_poll)
+
+    @staticmethod
+    def _dsh_available(state: _DshHost, now: float) -> bool:
+        return state.open_waits > 0 or now - state.last_poll <= DSH_HOST_STALE_SEC
+
+    async def launch_dsh(self, opened_by: str, peer: str, cwd: str, task: str | None = None,
+                         model: str | None = None) -> dict:
+        """Open a DeepSeek Harness session for `peer` in a running dsh and return its Launch (status "registered").
+
+        A dsh with the agent-bridge-dsh plugin creates the session through its public agent API and registers
+        the peer itself before it answers, so the Bridge registers nothing here. The task then goes as a Bridge
+        message from opened_by and the launch is recorded with handle = the session id. Nothing is started when
+        no dsh has polled within DSH_HOST_STALE_SEC: the Bridge never cold-starts a host.
+
+        Errors: peer_online 409 (checked first), dsh_unavailable 503, dsh_launch_failed 502 (ok:false or no answer
+        within DSH_LAUNCH_TIMEOUT), body_too_large 413 (checked before any request is queued). On a failure
+        nothing is recorded and no message is sent.
+        """
+        _peer_name(opened_by, "opened_by")
+        _peer_name(peer, "peer")
+        _text(cwd, "cwd")
+        if model is not None:
+            _text(model, "model")
+        if task is not None:
+            size = _utf8_len(_text(task, "task"), "task")
+            if size > BODY_MAX_BYTES:
+                raise BridgeError("body_too_large", 413,
+                                  f"task is {size} UTF-8 bytes; the limit is {BODY_MAX_BYTES}")
+        self._refuse_if_online(peer)
+        picked = self._pick_dsh_host()
+        if picked is None:
+            raise BridgeError("dsh_unavailable", 503,
+                              "DeepSeek Harness sessions can be opened only while a dsh with the agent-bridge-dsh plugin is running")
+        host_id, state = picked
+        request_id = "dshreq_" + secrets.token_hex(6)
+        answer = asyncio.get_running_loop().create_future()
+        self._dsh_requests[request_id] = (host_id, answer)
+        state.queue.put_nowait({"request_id": request_id, "opened_by": opened_by, "peer": peer,
+                                "cwd": cwd, "model": model})
+        try:
+            outcome = await asyncio.wait_for(answer, DSH_LAUNCH_TIMEOUT)
+        except TimeoutError:
+            raise BridgeError("dsh_launch_failed", 502,
+                              f"the dsh did not answer within {DSH_LAUNCH_TIMEOUT} s") from None
+        finally:
+            self._dsh_requests.pop(request_id, None)
+        if not outcome["ok"]:
+            raise BridgeError("dsh_launch_failed", 502, outcome["error"])
+        session_id = outcome["session_id"]
+        task_id = None
+        if task is not None:
+            message, _ = self.send_message(opened_by, peer, task, kind="request")
+            task_id = message["id"]
+        launch = self.record_launch(opened_by, "dsh", peer, cwd, handle=session_id, task_message_id=task_id)
         return self.update_launch(launch["id"], status="registered")
 
     def _refuse_if_online(self, peer: str) -> None:

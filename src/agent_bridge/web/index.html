@@ -24,7 +24,7 @@ color-scheme:light;
 --text:#18181b;--text-2:#52525b;--text-3:#8a8a93;
 --ink:#18181b;--on-ink:#ffffff;
 --ok:#1f883d;--warn:#b07d0b;--danger:#cf222e;
---rt-antigravity:#5b7cfa;--rt-claude:#d97757;--rt-codex:#2fb38a;--rt-human:#9b7cf6;--rt-other:#8a8a93;
+--rt-antigravity:#5b7cfa;--rt-claude:#d97757;--rt-codex:#2fb38a;--rt-dsh:#d4609c;--rt-human:#9b7cf6;--rt-other:#8a8a93;
 --shadow:0 12px 32px rgba(0,0,0,.10);
 --sans:"PingFang SC","Microsoft YaHei UI","Segoe UI",system-ui,sans-serif;
 --mono:"JetBrains Mono","Cascadia Code",Consolas,monospace;
@@ -145,6 +145,7 @@ svg{display:block}
 .rt.rt-antigravity{color:var(--rt-antigravity);background:color-mix(in srgb,var(--rt-antigravity) 12%,transparent)}
 .rt.rt-claude{color:var(--rt-claude);background:color-mix(in srgb,var(--rt-claude) 12%,transparent)}
 .rt.rt-codex{color:var(--rt-codex);background:color-mix(in srgb,var(--rt-codex) 12%,transparent)}
+.rt.rt-dsh{color:var(--rt-dsh);background:color-mix(in srgb,var(--rt-dsh) 12%,transparent)}
 .rt.rt-human{color:var(--rt-human);background:color-mix(in srgb,var(--rt-human) 12%,transparent)}
 .tag-n{flex:0 0 auto;font-size:11px;line-height:18px;padding:0 6px;border-radius:4px;color:var(--text-2);background:var(--hover);white-space:nowrap}
 .unread{flex:0 0 auto;min-width:18px;height:18px;padding:0 5px;border-radius:9px;font-size:11px;font-weight:500;line-height:18px;text-align:center;background:var(--hover);color:var(--text-2)}
@@ -446,6 +447,7 @@ svg{display:block}
             <button type="button" class="chip-b" data-rt="antigravity" aria-pressed="false">AGY</button>
             <button type="button" class="chip-b" data-rt="claude" aria-pressed="false">Claude</button>
             <button type="button" class="chip-b" data-rt="codex" aria-pressed="false">Codex</button>
+            <button type="button" class="chip-b" data-rt="dsh" aria-pressed="false">DeepSeek</button>
             <button type="button" class="chip-b" id="online-only" aria-pressed="false" title="只看在线会话">仅在线</button>
           </div>
         </div>
@@ -496,7 +498,7 @@ svg{display:block}
             <button type="button" data-gview="swimlane" aria-pressed="false">时间线</button>
           </div>
           <span class="g-summary" id="graph-summary"></span>
-          <span class="g-legend" aria-hidden="true"><i style="--rt:var(--rt-claude)"></i>Claude<i style="--rt:var(--rt-antigravity)"></i>AGY<i style="--rt:var(--rt-codex)"></i>Codex<i style="--rt:var(--rt-human)"></i>人</span>
+          <span class="g-legend" aria-hidden="true"><i style="--rt:var(--rt-claude)"></i>Claude<i style="--rt:var(--rt-antigravity)"></i>AGY<i style="--rt:var(--rt-codex)"></i>Codex<i style="--rt:var(--rt-dsh)"></i>DeepSeek<i style="--rt:var(--rt-human)"></i>人</span>
           <div class="g-right">
             <label class="check" id="g-win-opt"><input type="checkbox" id="graph-win"> 仅最近 24 小时</label>
             <label class="check" id="g-off-opt"><input type="checkbox" id="graph-offline"> 显示离线</label>
@@ -568,7 +570,7 @@ svg{display:block}
  var KIND_WORD = { request: '请求', reply: '回复', notice: '通知' };
  var KIND_SHORT = { request: '请求', reply: '回复', notice: '通知' };
  var LAUNCH_WORD = { launched: '已启动', registered: '已注册', timeout: '超时', failed: '失败' };
- var RUNTIME_KEYS = ['antigravity', 'claude', 'codex', 'human'];
+ var RUNTIME_KEYS = ['antigravity', 'claude', 'codex', 'dsh', 'human'];
  var STREAM_LIMIT = 200, SWIM_LATEST = 24, SWIM_THREAD_MAX = 60, TICK_MS = 30000;
  var PEER_DEBOUNCE_MS = 200, RECONNECT_MS = 3000, PULSE_MS = 1400, FLASH_MS = 1800;
  var STALE_MS = 5 * 60 * 1000, DAY_MS = 24 * 60 * 60 * 1000;
@@ -998,7 +1000,7 @@ svg{display:block}
   return h('div', { class: 'dr-list' }, list.map(msgItem));
  }
  function appName(rt) {
-  var names = { claude: 'Claude', antigravity: 'Antigravity', codex: 'Codex', human: '人' };
+  var names = { claude: 'Claude', antigravity: 'Antigravity', codex: 'Codex', dsh: 'DeepSeek', human: '人' };
   return names[rt] || rt || '—';
  }
  function peerDrawer(name) {
@@ -1758,7 +1760,7 @@ svg{display:block}
   var parts = String(p).replace(/[\\/]+$/, '').split(/[\\/]/).filter(Boolean);
   return parts.length <= 2 ? String(p) : parts.slice(-2).join('/');
  }
- function runtimeShort(rt) { return { antigravity: 'AGY', claude: 'Claude', codex: 'Codex', human: '人' }[rt] || '其他'; }
+ function runtimeShort(rt) { return { antigravity: 'AGY', claude: 'Claude', codex: 'Codex', dsh: 'DeepSeek', human: '人' }[rt] || '其他'; }
  function pad2(n) { return (n < 10 ? '0' : '') + n; }
  function hms(d) { return pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds()); }
  function hm(iso) { var d = new Date(iso); return isNaN(d.getTime()) ? '' : pad2(d.getHours()) + ':' + pad2(d.getMinutes()); }

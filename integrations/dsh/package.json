@@ -1,0 +1,44 @@
+{
+  "name": "agent-bridge-dsh",
+  "version": "0.1.0",
+  "description": "Agent Bridge for DeepSeek Harness: dsh sessions become Bridge peers, and the Bridge can open sessions in a running dsh.",
+  "license": "MIT",
+  "type": "module",
+  "main": "index.js",
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "skills",
+    "README.md",
+    "README.zh.md"
+  ],
+  "engines": {
+    "dsh": ">=0.2.2-rc.5 <0.3.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "scripts": {
+    "test": "node --test \"test/*.test.js\""
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-llm": ">=0.2.2-rc.5 <0.3.0"
+  },
+  "devDependencies": {
+    "@deepseek-ai/dsh-llm": "0.2.2-rc.5"
+  },
+  "keywords": [
+    "agent-bridge",
+    "deepseek",
+    "dsh",
+    "deepseek-harness",
+    "dsh-plugin"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/LingXuanYin/agent-bridge.git",
+    "directory": "integrations/dsh"
+  }
+}
