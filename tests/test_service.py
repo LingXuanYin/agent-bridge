@@ -194,11 +194,12 @@ def test_direct_send_to_unregistered_peer_creates_pending_delivery(bridge):
     pair(bridge, "agy-lead")
     msg, created = bridge.send_message("agy-lead", "ghost", "hello")
     assert created is True
-    assert msg["to"] == "ghost" and msg["kind"] == "request" and msg["priority"] == "normal"
+    assert msg["to"] == "ghost" and msg["priority"] == "normal"
+    assert set(msg) == {"id", "client_msg_id", "from", "to", "reply_to", "priority", "summary", "body", "refs",
+                        "created_at", "deliveries"}
     assert msg["deliveries"] == [
         {"peer": "ghost", "state": "pending", "delivered_at": None, "acked_at": None}
     ]
-    assert msg["thread"].startswith("thr_") and len(msg["thread"]) == 16
     assert msg["summary"] == "hello" and msg["refs"] == [] and msg["client_msg_id"] is None
     assert msg["created_at"] == "2026-11-29T08:00:00Z"
     pending = bridge.get_messages(to="ghost", state="pending")["messages"]
@@ -314,13 +315,11 @@ def test_summary_auto_derived_and_limited(bridge):
     assert_error(info, "summary_too_long", 400)
 
 
-def test_thread_inherits_from_reply_to(bridge):
+def test_reply_to_names_an_existing_message(bridge):
     pair(bridge, "a", "b")
     first, _ = bridge.send_message("a", "b", "question")
-    reply, _ = bridge.send_message("b", "a", "answer", kind="reply", reply_to=first["id"])
-    assert reply["thread"] == first["thread"] and reply["reply_to"] == first["id"]
-    explicit, _ = bridge.send_message("b", "a", "y", reply_to=first["id"], thread="thr_explicit")
-    assert explicit["thread"] == "thr_explicit"
+    reply, _ = bridge.send_message("b", "a", "answer", reply_to=first["id"])
+    assert reply["reply_to"] == first["id"]
     with pytest.raises(BridgeError) as info:
         bridge.send_message("b", "a", "x", reply_to="msg_000000000000")
     assert_error(info, "invalid_argument", 400)
@@ -329,7 +328,6 @@ def test_thread_inherits_from_reply_to(bridge):
 def test_invalid_arguments_are_400(bridge):
     pair(bridge, "a", "b")
     cases = [
-        lambda: bridge.send_message("a", "b", "x", kind="bogus"),
         lambda: bridge.send_message("a", "b", "x", priority="loud"),
         lambda: bridge.send_message("a", "b", "x", refs=[1]),
         lambda: bridge.get_messages(state="pending"),
@@ -351,60 +349,107 @@ def test_get_message_unknown_is_404(bridge):
 
 # ----------------------------------------------------------------- breaker
 
-def test_thirteenth_message_pauses_thread(make_bridge):
+def test_thirteenth_message_pauses_the_pair(make_bridge):
     bridge = make_bridge()
     pair(bridge, "a", "b")
     for i in range(12):
-        bridge.send_message("a", "b", f"m{i}", thread="thr_loop")
-    assert bridge.list_threads()["threads"][0]["paused"] is False
-    bridge.send_message("a", "b", "m12", thread="thr_loop")
-    assert bridge.list_threads()["threads"][0] == {
-        "thread": "thr_loop", "message_count": 13, "last_message_at": "2026-11-29T08:00:00Z",
-        "paused": True, "paused_reason": "rate_limit_exceeded", "paused_at": "2026-11-29T08:00:00Z",
-    }
+        bridge.send_message("a", "b", f"m{i}")
+    assert bridge.list_pauses()["pauses"] == []
+    bridge.send_message("b", "a", "m12")  # the other direction counts toward the same pair
+    assert bridge.list_pauses()["pauses"] == [
+        {"a": "a", "b": "b", "paused_at": "2026-11-29T08:00:00Z", "paused_reason": "rate_limit_exceeded"}
+    ]
+    assert bridge.stats()["paused_pairs"] == 1
+
+
+def test_each_pair_has_its_own_window(make_bridge):
+    bridge = make_bridge()
+    pair(bridge, "a", "b", "c")
+    for i in range(12):
+        bridge.send_message("a", "b", f"m{i}")
+        bridge.send_message("a", "c", f"m{i}")
+    assert bridge.list_pauses()["pauses"] == []
+    bridge.send_message("a", "b", "m12")
+    assert [(p["a"], p["b"]) for p in bridge.list_pauses()["pauses"]] == [("a", "b")]
+
+
+def test_broadcast_is_its_own_pair(make_bridge):
+    bridge = make_bridge()
+    pair(bridge, "a", "b")
+    for i in range(13):
+        bridge.send_message("a", "*", f"all{i}")
+    assert [(p["a"], p["b"]) for p in bridge.list_pauses()["pauses"]] == [("*", "a")]
+    bridge.send_message("a", "b", "still open")
+    assert len(bridge.list_pauses()["pauses"]) == 1
 
 
 def test_window_slides_so_old_messages_stop_counting(make_bridge, clock):
     bridge = make_bridge()
     pair(bridge, "a", "b")
     for i in range(12):
-        bridge.send_message("a", "b", f"m{i}", thread="thr_slow")
+        bridge.send_message("a", "b", f"m{i}")
     clock.advance(121)
     for i in range(12):
-        bridge.send_message("a", "b", f"n{i}", thread="thr_slow")
-    assert bridge.list_threads()["threads"][0]["paused"] is False
+        bridge.send_message("a", "b", f"n{i}")
+    assert bridge.list_pauses()["pauses"] == []
 
 
-def test_human_message_resumes_and_breaker_does_not_retrip(make_bridge):
+def test_human_message_does_not_resume_a_paused_pair(make_bridge):
+    bridge = make_bridge()
+    pair(bridge, "a", "b")
+    for i in range(13):
+        bridge.send_message("a", "b", f"old{i}")
+    bridge.send_message("human", "a", "ok, carry on")  # a human message is not counted and resumes nothing
+    assert [(p["a"], p["b"]) for p in bridge.list_pauses()["pauses"]] == [("a", "b")]
+
+
+def test_resume_pair_clears_the_window_so_the_pair_does_not_retrip(make_bridge):
     # The clock is frozen, so every message shares one second: this covers D6 at that granularity.
     bridge = make_bridge()
     pair(bridge, "a", "b")
     for i in range(13):
-        bridge.send_message("a", "b", f"old{i}", thread="thr_loop")
-    assert bridge.list_threads()["threads"][0]["paused"] is True
-    bridge.send_message("human", "b", "ok, carry on", thread="thr_loop")
-    assert bridge.list_threads()["threads"][0]["paused"] is False
+        bridge.send_message("a", "b", f"old{i}")
+    assert len(bridge.list_pauses()["pauses"]) == 1
+    bridge.resume_pair("b", "a")  # order-free
+    assert bridge.list_pauses()["pauses"] == []
     for i in range(12):  # the 13 old messages must not count any more
-        bridge.send_message("a", "b", f"new{i}", thread="thr_loop")
-    assert bridge.list_threads()["threads"][0]["paused"] is False
-    bridge.send_message("a", "b", "new12", thread="thr_loop")  # 13th new message in the window
-    assert bridge.list_threads()["threads"][0]["paused"] is True
+        bridge.send_message("a", "b", f"new{i}")
+    assert bridge.list_pauses()["pauses"] == []
+    bridge.send_message("a", "b", "new12")  # 13th new message in the window
+    assert len(bridge.list_pauses()["pauses"]) == 1
+
+
+def test_pauses_from_before_pair_keys_are_released_at_start(make_bridge):
+    import sqlite3
+
+    bridge = make_bridge()
+    settings = bridge.settings
+    bridge.close()
+    raw = sqlite3.connect(settings.db_path)  # a database written by the version before pair keys
+    raw.execute("INSERT INTO threads (thread, paused, paused_reason, paused_at) "
+                "VALUES ('thr_legacy', 1, 'rate_limit_exceeded', '2026-11-29T07:00:00Z')")
+    raw.commit()
+    raw.close()
+    reopened = service.Bridge(settings)
+    assert reopened._db.thread_state("thr_legacy")["paused"] == 0
+    assert reopened.list_pauses() == {"pauses": []}
+    reopened.close()
 
 
 @pytest.mark.anyio
-async def test_paused_thread_messages_are_not_returned_by_wait(bridge):
+async def test_paused_pair_messages_are_not_returned_by_wait(bridge):
     pair(bridge, "a", "b")
     for i in range(13):
-        bridge.send_message("a", "b", f"m{i}", thread="thr_loop")
+        bridge.send_message("a", "b", f"m{i}")
     result = await bridge.wait("b", "b-h", timeout=0)
     assert result == {"status": "timeout", "messages": []}
 
 
 @pytest.mark.anyio
-async def test_resume_thread_wakes_waiting_peer_with_pending_messages(bridge):
+async def test_resume_pair_wakes_waiting_peer_with_pending_messages(bridge):
     pair(bridge, "a", "b")
     for i in range(13):
-        bridge.send_message("a", "b", f"m{i}", thread="thr_loop")
+        bridge.send_message("a", "b", f"m{i}")
     results = []
 
     async def waiter():
@@ -413,30 +458,31 @@ async def test_resume_thread_wakes_waiting_peer_with_pending_messages(bridge):
     async with anyio.create_task_group() as tg:
         tg.start_soon(waiter)
         await until(lambda: "b" in bridge._waiters)
-        view = bridge.resume_thread("thr_loop")
+        view = bridge.resume_pair("a", "b")
         await until(lambda: results)
-    assert view["paused"] is False
+    assert view == {"a": "a", "b": "b", "paused": False, "paused_at": None, "paused_reason": None}
     assert results[0]["status"] == "messages"
     assert [m["body"] for m in results[0]["messages"]] == [f"m{i}" for i in range(13)]
 
 
-def test_resume_unknown_thread_is_404(bridge):
-    with pytest.raises(BridgeError) as info:
-        bridge.resume_thread("thr_missing")
-    assert_error(info, "thread_not_found", 404)
+def test_resume_of_a_pair_that_is_not_paused_is_a_no_op(bridge):
+    assert bridge.resume_pair("x", "y") == {"a": "x", "b": "y", "paused": False,
+                                            "paused_at": None, "paused_reason": None}
+    assert bridge.list_pauses() == {"pauses": []}
 
 
-def test_mark_delivered_skips_paused_thread_but_plain_read_returns_it(bridge):
+def test_mark_delivered_skips_paused_pair_but_plain_read_returns_it(bridge):
     pair(bridge, "a", "b")
     for i in range(13):
-        bridge.send_message("a", "b", f"loop{i}", thread="thr_loop")
-    bridge.send_message("a", "b", "fine", thread="thr_ok")
-    pulled = bridge.get_messages(to="b", mark_delivered=True)["messages"]
-    assert [m["body"] for m in pulled] == ["fine"]
+        bridge.send_message("a", "b", f"loop{i}")
+    pulled_none = bridge.get_messages(to="b", mark_delivered=True)["messages"]
+    assert pulled_none == []  # the pair is paused: nothing is pulled
     still = bridge.get_messages(to="b", state="pending")["messages"]
-    assert sum(1 for m in still if m["thread"] == "thr_loop") == 13
+    assert sum(1 for m in still if m["body"].startswith("loop")) == 13
     plain = bridge.get_messages(to="b")["messages"]  # mark_delivered=False still returns them
-    assert sum(1 for m in plain if m["thread"] == "thr_loop") == 13
+    assert sum(1 for m in plain if m["body"].startswith("loop")) == 13
+    # The hooks' Stop check asks for deliverable messages only: a paused pair gives it nothing to continue for.
+    assert bridge.get_messages(to="b", state="pending", deliverable=True)["messages"] == []
 
 
 @pytest.mark.anyio
@@ -444,12 +490,17 @@ async def test_pause_and_resume_events_in_order(bridge):
     pair(bridge, "a", "b")
     sub = bridge.subscribe()
     for i in range(13):
-        bridge.send_message("a", "b", f"m{i}", thread="thr_loop")
-    names = [(await next_event(sub))["event"] for _ in range(14)]
-    assert names == ["message_created"] * 13 + ["thread_paused"]
-    bridge.send_message("human", "b", "resume please", thread="thr_loop")
-    names = [(await next_event(sub))["event"] for _ in range(2)]
-    assert names == ["thread_resumed", "message_created"]
+        bridge.send_message("a", "b", f"m{i}")
+    names = [(await next_event(sub))["event"] for _ in range(13)]
+    assert names == ["message_created"] * 13
+    paused = await next_event(sub)
+    assert paused["event"] == "pair_paused"
+    assert paused["data"] == {"a": "a", "b": "b", "paused": True, "paused_at": "2026-11-29T08:00:00Z",
+                              "paused_reason": "rate_limit_exceeded"}
+    bridge.resume_pair("b", "a")
+    resumed = await next_event(sub)
+    assert resumed == {"event": "pair_resumed", "data": {"a": "a", "b": "b", "paused": False,
+                                                         "paused_at": None, "paused_reason": None}}
     sub.close()
 
 
@@ -611,17 +662,6 @@ async def test_delivered_but_unacked_is_not_returned_again(bridge):
     assert [m["deliveries"][0]["state"] for m in unacked] == ["delivered"]
 
 
-@pytest.mark.anyio
-async def test_wait_kinds_filter(bridge):
-    pair(bridge, "a", "b")
-    bridge.send_message("a", "b", "a request", kind="request")
-    notice, _ = bridge.send_message("a", "b", "an fyi", kind="notice")
-    result = await bridge.wait("b", "b-h", timeout=0, kinds=["notice"])
-    assert [m["id"] for m in result["messages"]] == [notice["id"]]
-    left = bridge.get_messages(to="b", state="pending")["messages"]
-    assert [m["kind"] for m in left] == ["request"]
-
-
 # -------------------------------------------------------------- wake files
 
 def test_send_writes_wake_file_with_incrementing_seq(bridge):
@@ -636,13 +676,13 @@ def test_send_writes_wake_file_with_incrementing_seq(bridge):
     assert [n for n in os.listdir(wake_dir) if n.endswith(".tmp")] == []
 
 
-def test_paused_thread_writes_no_wake_file(bridge):
+def test_paused_pair_writes_no_wake_file(bridge):
     pair(bridge, "a", "b")
     wake_dir = bridge.settings.wake_dir
     for i in range(12):
-        bridge.send_message("a", "b", f"m{i}", thread="thr_loop")
+        bridge.send_message("a", "b", f"m{i}")
     assert read_wake(wake_dir, "b")["seq"] == 12
-    bridge.send_message("a", "b", "m12", thread="thr_loop")  # trips the breaker, no wake
+    bridge.send_message("a", "b", "m12")  # trips the breaker, no wake
     assert read_wake(wake_dir, "b")["seq"] == 12
 
 
@@ -650,9 +690,9 @@ def test_resume_rewrites_wake_for_peers_with_pending_messages(bridge):
     pair(bridge, "a", "b")
     wake_dir = bridge.settings.wake_dir
     for i in range(13):
-        bridge.send_message("a", "b", f"m{i}", thread="thr_loop")
+        bridge.send_message("a", "b", f"m{i}")
     assert read_wake(wake_dir, "b")["seq"] == 12
-    bridge.resume_thread("thr_loop")
+    bridge.resume_pair("a", "b")
     wake = read_wake(wake_dir, "b")
     assert wake["seq"] == 13
 
@@ -672,12 +712,19 @@ async def test_subscription_delivers_events_in_order(bridge):
     sub.close()
 
 
-def test_list_threads_sorted_by_last_message_desc(bridge, clock):
-    pair(bridge, "a", "b")
-    bridge.send_message("a", "b", "old", thread="thr_old")
+def test_list_pauses_lists_only_paused_pairs_oldest_first(make_bridge, clock):
+    bridge = make_bridge()
+    pair(bridge, "a", "b", "c")
+    bridge.send_message("a", "c", "quiet")
+    for i in range(13):
+        bridge.send_message("a", "b", f"x{i}")
     clock.advance(10)
-    bridge.send_message("a", "b", "new", thread="thr_new")
-    assert [t["thread"] for t in bridge.list_threads()["threads"]] == ["thr_new", "thr_old"]
+    for i in range(13):
+        bridge.send_message("a", "c", f"y{i}")
+    assert bridge.list_pauses()["pauses"] == [
+        {"a": "a", "b": "b", "paused_at": "2026-11-29T08:00:00Z", "paused_reason": "rate_limit_exceeded"},
+        {"a": "a", "b": "c", "paused_at": "2026-11-29T08:00:10Z", "paused_reason": "rate_limit_exceeded"},
+    ]
 
 
 def test_snapshot_shape_and_message_order(bridge):
@@ -685,33 +732,33 @@ def test_snapshot_shape_and_message_order(bridge):
     for i in range(3):
         bridge.send_message("a", "b", f"m{i}")
     snap = bridge.snapshot()
-    assert set(snap) == {"peers", "claude_sessions", "threads", "stats", "messages"}
+    assert set(snap) == {"peers", "claude_sessions", "pauses", "stats", "messages"}
     assert [m["body"] for m in snap["messages"]] == ["m0", "m1", "m2"]
 
 
 def test_snapshot_keeps_the_latest_200_messages(bridge):
     pair(bridge, "a", "b")
-    for i in range(205):  # no thread given: each send starts its own thread, so the breaker never trips
+    for i in range(205):  # the pair pauses at the 13th message, but the snapshot still lists every message
         bridge.send_message("a", "b", f"m{i}")
     snap = bridge.snapshot()
     assert [m["body"] for m in snap["messages"]] == [f"m{i}" for i in range(5, 205)]
     assert snap["stats"]["total_messages"] == 205
 
 
-def test_stats_count_messages_threads_pauses_and_delivery_states(bridge):
+def test_stats_count_messages_pauses_and_delivery_states(bridge):
     pair(bridge, "a", "b")
     first, _ = bridge.send_message("a", "b", "one")
     bridge.send_message("a", "b", "two")
     bridge.get_messages(to="b", mark_delivered=True)  # "one" and "two" are delivered
     bridge.ack_message(first["id"], "b")              # "one" is acked
     bridge.send_message("a", "b", "three")            # still pending
-    for i in range(13):                               # the 13th message pauses thr_loop
-        bridge.send_message("a", "b", f"loop{i}", thread="thr_loop")
+    for i in range(13):                               # the 13th message of the pair pauses it
+        bridge.send_message("a", "b", f"loop{i}")
     sub = bridge.subscribe()
     stats = bridge.stats()
     sub.close()
     assert stats == {
-        "total_messages": 16, "total_threads": 4, "paused_threads": 1,
+        "total_messages": 16, "paused_pairs": 1,
         "deliveries": {"pending": 14, "delivered": 1, "acked": 1},
         "active_waiters": 0, "sse_clients": 1,
     }
@@ -824,13 +871,13 @@ def test_wake_write_failure_is_logged_and_the_message_still_counts(bridge, monke
 def test_human_messages_never_count_toward_the_breaker(bridge):
     pair(bridge, "a", "b")
     for i in range(13):
-        bridge.send_message("human", "b", f"h{i}", thread="thr_h")
-    assert bridge.list_threads()["threads"][0]["paused"] is False
+        bridge.send_message("human", "b", f"h{i}")
+    assert bridge.list_pauses()["pauses"] == []
     for i in range(12):
-        bridge.send_message("a", "b", f"n{i}", thread="thr_h")
-    assert bridge.list_threads()["threads"][0]["paused"] is False  # the 13 human messages did not count
-    bridge.send_message("a", "b", "n12", thread="thr_h")
-    assert bridge.list_threads()["threads"][0]["paused"] is True
+        bridge.send_message("a", "b", f"n{i}")
+    assert bridge.list_pauses()["pauses"] == []  # the 13 human messages did not count
+    bridge.send_message("a", "b", "n12")
+    assert len(bridge.list_pauses()["pauses"]) == 1
 
 
 def test_register_without_meta_keeps_stored_meta(bridge):
@@ -899,7 +946,6 @@ def test_lone_surrogates_and_unserialisable_meta_are_invalid_argument(bridge):
     cases = [
         lambda: bridge.send_message("a", "b", "x\ud800y"),
         lambda: bridge.send_message("a", "b", "ok", summary="s\udc80"),
-        lambda: bridge.send_message("a", "b", "ok", thread="t\ud800"),
         lambda: bridge.send_message("a", "b", "ok", refs=["r\ud800"]),
         lambda: bridge.send_message("a", "b", "ok", client_msg_id="c\ud800"),
         lambda: bridge.send_message("a\ud800", "b", "ok"),
@@ -959,10 +1005,10 @@ def test_windows_device_names_are_rejected_as_peer_names(bridge):
 # ------------------------------------------------------------- follow-ups
 
 @pytest.mark.anyio
-async def test_human_resume_notifies_every_peer_pending_on_thread(bridge):
+async def test_resume_pair_notifies_every_peer_pending_on_the_pair(bridge):
     pair(bridge, "a", "b")
     for i in range(13):
-        bridge.send_message("a", "b", f"m{i}", thread="thr_loop")
+        bridge.send_message("a", "b", f"m{i}")
     assert read_wake(bridge.settings.wake_dir, "b")["seq"] == 12
     results = []
 
@@ -972,12 +1018,10 @@ async def test_human_resume_notifies_every_peer_pending_on_thread(bridge):
     async with anyio.create_task_group() as tg:
         tg.start_soon(waiter)
         await until(lambda: "b" in bridge._waiters)
-        # The human writes to a, not b; b still has 13 pending deliveries on the resumed thread.
-        bridge.send_message("human", "a", "resume", thread="thr_loop")
+        bridge.resume_pair("a", "b")  # b still has 13 pending deliveries on the pair
         await until(lambda: results)
     assert results[0]["status"] == "messages" and len(results[0]["messages"]) == 13
     assert read_wake(bridge.settings.wake_dir, "b")["seq"] == 13
-    assert read_wake(bridge.settings.wake_dir, "a")["seq"] == 1
 
 
 def test_bridge_built_on_one_thread_is_usable_and_closable_on_another(make_bridge):
@@ -1079,21 +1123,39 @@ async def test_observe_only_records_an_acked_message_without_waking_or_counting(
     sub = bridge.subscribe()
     seq_before = read_wake(bridge.settings.wake_dir, "b")["seq"] if os.path.exists(
         os.path.join(bridge.settings.wake_dir, "b.json")) else 0
-    thread = None
     for i in range(bridge.settings.thread_max_msgs + 2):  # past the breaker threshold
-        msg, created = bridge.send_message("a", "b", f"native {i}", thread=thread, observe_only=True)
-        thread = msg["thread"]
+        msg, created = bridge.send_message("a", "b", f"native {i}", observe_only=True)
         assert created is True
         assert [(d["peer"], d["state"]) for d in msg["deliveries"]] == [("b", "acked")]
         assert (await next_event(sub))["event"] == "message_created"
-    assert sub._queue.empty()  # no thread_paused, no message_delivered
-    assert bridge.list_threads()["threads"][0]["paused"] is False
+    assert sub._queue.empty()  # no pair_paused, no message_delivered
+    assert bridge.list_pauses()["pauses"] == []
     seq_after = read_wake(bridge.settings.wake_dir, "b")["seq"] if os.path.exists(
         os.path.join(bridge.settings.wake_dir, "b.json")) else 0
     assert seq_after == seq_before
     result = await bridge.wait("b", "b-h", timeout=0)  # nothing pending for the recipient
     assert result == {"status": "timeout", "messages": []}
     sub.close()
+
+
+@pytest.mark.anyio
+async def test_observed_traffic_never_counts_toward_the_next_real_message(bridge):
+    # Two Claude sessions chatting natively are observed; the first real Bridge message after that still goes out.
+    pair(bridge, "a", "b")
+    for i in range(bridge.settings.thread_max_msgs + 2):
+        bridge.send_message("a", "b", f"native {i}", observe_only=True)
+    real, _ = bridge.send_message("a", "b", "a real Bridge message")
+    assert bridge.list_pauses()["pauses"] == []
+    result = await bridge.wait("b", "b-h", timeout=0)
+    assert [m["id"] for m in result["messages"]] == [real["id"]]
+
+
+def test_a_sender_must_be_a_valid_peer_name(bridge):
+    pair(bridge, "a", "b")
+    for bad in ("x\x1fy", "*"):
+        with pytest.raises(BridgeError) as info:
+            bridge.send_message(bad, "b", "hi")
+        assert_error(info, "invalid_argument", 400)
 
 
 @pytest.mark.anyio

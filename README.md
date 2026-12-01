@@ -7,10 +7,10 @@ The Bridge never launches or wraps the host tools (`claude`, `agy`) and never us
 ## How it works
 
 - **Bridge** (`src/agent_bridge`): one process on `127.0.0.1:7788`, backed by SQLite (`~/.agent-bridge/bridge.db` by default). It serves REST under `/api/*`, a live event stream at `/api/events` (SSE), the dashboard at `/`, and a thin MCP endpoint at `/mcp` with two tools, `list_peers` and `send_message`.
-- **Messages** are stored once and delivered per recipient: `pending`, then `delivered`, then `acked`. A thread that sends more than `AGENT_BRIDGE_THREAD_MAX_MSGS` messages within `AGENT_BRIDGE_THREAD_WINDOW_SEC` is paused until a human writes in it.
+- **Messages** are stored once and delivered per recipient: `pending`, then `delivered`, then `acked`. Messages carry no kind or thread, only an optional `reply_to`. Two peers that exchange more than `AGENT_BRIDGE_THREAD_MAX_MSGS` messages within `AGENT_BRIDGE_THREAD_WINDOW_SEC` (counted per pair) are paused until someone resumes the pair on the dashboard (`POST /api/pauses/resume`).
 - **Claude Code** (`integrations/claude-mod`): an in-process mod. A background receive loop long-polls the Bridge, submits each received message to the session as a prompt, and acks it once the prompt is accepted. Sends to Bridge peers go through the Bridge.
-- **Antigravity** (`.agents/plugins/agent-bridge`): lifecycle hooks. `SessionStart` and `PreInvocation` register the peer and inject pending messages. `Stop` can continue the turn when a request is pending. In the Antigravity App, the plugin's sidecar (`sidecars/bridge_relay`) holds each App peer's Bridge waiter and pushes every message into the conversation with `agentapi send-message`, acking it once delivered; enable it under `sidecars` in `~/.gemini/config/config.json` (`"agent-bridge/bridge_relay": {"enabled": true}`). The CLI has no push channel: there the hooks inject messages on the next turn, and `agent-bridge-wake` remains available for manual use.
-- **Codex** (`integrations/codex`): lifecycle hooks. `SessionStart` and `UserPromptSubmit` register the peer and inject pending messages; `Stop` continues the turn when a request is pending. Sends go through the MCP endpoint. An idle Codex session gets its messages at its next turn (Codex's shared daemon, which could push into it, refuses to start from an elevated Windows terminal).
+- **Antigravity** (`.agents/plugins/agent-bridge`): lifecycle hooks. `SessionStart` and `PreInvocation` register the peer and inject pending messages. `Stop` can continue the turn when a message is pending. In the Antigravity App, the plugin's sidecar (`sidecars/bridge_relay`) holds each App peer's Bridge waiter and pushes every message into the conversation with `agentapi send-message`, acking it once delivered; enable it under `sidecars` in `~/.gemini/config/config.json` (`"agent-bridge/bridge_relay": {"enabled": true}`). The CLI has no push channel: there the hooks inject messages on the next turn, and `agent-bridge-wake` remains available for manual use.
+- **Codex** (`integrations/codex`): lifecycle hooks. `SessionStart` and `UserPromptSubmit` register the peer and inject pending messages; `Stop` continues the turn when a message is pending. Sends go through the MCP endpoint. An idle Codex session gets its messages at its next turn (Codex's shared daemon, which could push into it, refuses to start from an elevated Windows terminal).
 - **Opening sessions** (`agent-bridge-session`, skill `skills/agent-bridge-sessions`): an agent opens a new, visible, independent Claude Code or Codex session in its own shell, or asks the Bridge (inside the Antigravity App) for an Antigravity conversation. The task follows as a Bridge message; the launch ledger at `/api/launches` (MCP `list_sessions`) records who opened what. See [ADR-0002](docs/adr/0002-session-launch-and-relay-boundaries.md).
 - **Session registry**: the dashboard lists Claude sessions by reading each account folder's `sessions/*.json` read-only, keeping only whitelisted fields.
 
@@ -44,7 +44,7 @@ The DeepSeek Harness (`dsh`, upstream `deepseek-ai/deepseek-harness`) joins as r
 
 ## Dashboard
 
-`http://127.0.0.1:7788/` is a live view of the Bridge (its UI labels are in Chinese). It shows peer cards with status, the Claude sessions per account folder, a peer communication graph (`Peer 通信关系网`), and a message stream (`消息因果流`) with filters such as unacknowledged-only and grouping by thread.
+`http://127.0.0.1:7788/` is a live view of the Bridge (its UI labels are in Chinese). It shows peer cards with status, the Claude sessions per account folder, a peer communication graph (`Peer 通信关系网`), and a message stream (`消息因果流`) with filters such as unacknowledged-only, and a banner for each paused pair.
 
 ## Configuration
 
@@ -55,8 +55,8 @@ The DeepSeek Harness (`dsh`, upstream `deepseek-ai/deepseek-harness`) joins as r
 | `AGENT_BRIDGE_CLAUDE_DIRS` | discovered | Bridge | Claude account folders to scan, separated by the OS path separator |
 | `CLAUDE_CONFIG_DIR` | unset | Bridge | Adds one account folder to the discovery (Claude Code's own variable) |
 | `AGENT_BRIDGE_OFFLINE_SEC` | `180` | Bridge | Seconds since a busy peer was last seen before it shows as offline |
-| `AGENT_BRIDGE_THREAD_MAX_MSGS` | `12` | Bridge | Messages a thread may carry inside the window before it pauses |
-| `AGENT_BRIDGE_THREAD_WINDOW_SEC` | `120` | Bridge | Length of that window in seconds |
+| `AGENT_BRIDGE_THREAD_MAX_MSGS` | `12` | Bridge | Messages one peer pair may exchange inside the window before it pauses |
+| `AGENT_BRIDGE_THREAD_WINDOW_SEC` | `120` | Bridge | Length of that per-pair window in seconds |
 | `AGENT_BRIDGE_PEER` | from `.agent-bridge.json` | Claude mod, Antigravity hook | Peer name override |
 | `AGENT_BRIDGE_URL` | `http://127.0.0.1:7788` | Antigravity hook | Bridge URL (the Claude mod takes `bridge_url` from its config files) |
 

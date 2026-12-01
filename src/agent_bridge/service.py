@@ -36,7 +36,6 @@ from . import claude_sessions, db
 
 Runtime = Literal["antigravity", "claude", "codex", "dsh", "human", "other"]
 Status = Literal["busy", "idle", "offline"]
-Kind = Literal["request", "reply", "notice"]
 Priority = Literal["normal", "urgent"]
 StateFilter = Literal["pending", "delivered", "acked", "unacked"]
 LaunchStatus = Literal["launched", "registered", "timeout", "failed"]
@@ -47,11 +46,12 @@ SUMMARY_AUTO_MAX = 120
 
 RUNTIMES: tuple[str, ...] = get_args(Runtime)
 STATUSES: tuple[str, ...] = get_args(Status)
-KINDS: tuple[str, ...] = get_args(Kind)
 PRIORITIES: tuple[str, ...] = get_args(Priority)
 STATE_FILTERS: tuple[str, ...] = get_args(StateFilter)
 LAUNCH_STATUSES: tuple[str, ...] = get_args(LaunchStatus)
 PAUSE_REASON = "rate_limit_exceeded"
+# A pair key joins the two peer names, sorted, with this control character (peer names never contain one).
+PAIR_SEP = "\x1f"
 TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 _UNSAFE_PEER_CHARS = frozenset('\\/:*?"<>|')
 _WINDOWS_DEVICE_NAMES = frozenset(
@@ -93,7 +93,6 @@ class BridgeError(Exception):
 #   summary_too_long        400  summary > 200 chars
 #   message_not_found       404
 #   peer_not_registered     409  wait() on a peer that never registered
-#   thread_not_found        404
 #   launch_not_found        404  update_launch() on an unknown launch id
 #   peer_online             409  launch_antigravity() / launch_dsh() / launch_session (MCP) for a peer name that is online now
 #   antigravity_unavailable 503  launch_antigravity() when the Bridge is not the Antigravity App sidecar
@@ -108,8 +107,8 @@ class Settings:
     wake_dir: str                     # default <dir of db>\wake
     claude_dirs: list[str]            # AGENT_BRIDGE_CLAUDE_DIRS (os.pathsep-separated)
     offline_sec: int = 180            # AGENT_BRIDGE_OFFLINE_SEC
-    thread_max_msgs: int = 12         # AGENT_BRIDGE_THREAD_MAX_MSGS
-    thread_window_sec: int = 120      # AGENT_BRIDGE_THREAD_WINDOW_SEC
+    thread_max_msgs: int = 12         # AGENT_BRIDGE_THREAD_MAX_MSGS: per peer pair (see send_message)
+    thread_window_sec: int = 120      # AGENT_BRIDGE_THREAD_WINDOW_SEC: the per-pair window in seconds
     wait_max_sec: int = 600           # cap for wait(timeout)
 
 
@@ -214,15 +213,18 @@ def _state_of(delivered_at: str | None, acked_at: str | None) -> str:
     return "pending"
 
 
+def _pair_key(a: str, b: str) -> str:
+    """Circuit-breaker key of a conversation: the two peer names sorted and joined. A broadcast from X is (X, "*")."""
+    return PAIR_SEP.join(sorted((a, b)))
+
+
 def _message_view(row: Any, deliveries: list[Any]) -> dict:
     return {
         "id": row["id"],
         "client_msg_id": row["client_msg_id"],
         "from": row["from_peer"],
         "to": row["to_peer"],
-        "thread": row["thread"],
         "reply_to": row["reply_to"],
-        "kind": row["kind"],
         "priority": row["priority"],
         "summary": row["summary"],
         "body": row["body"],
@@ -240,14 +242,16 @@ def _message_view(row: Any, deliveries: list[Any]) -> dict:
     }
 
 
-def _thread_view(row: Any) -> dict:
+def _pair_view(key: str, row: Any | None) -> dict:
+    """Pause state of a pair; `row` is its threads row, or None when it was never paused."""
+    a, b = key.split(PAIR_SEP, 1)
+    paused = row is not None and bool(row["paused"])
     return {
-        "thread": row["thread"],
-        "message_count": row["message_count"],
-        "last_message_at": row["last_message_at"],
-        "paused": bool(row["paused"]),
-        "paused_reason": row["paused_reason"],
-        "paused_at": row["paused_at"],
+        "a": a,
+        "b": b,
+        "paused": paused,
+        "paused_at": row["paused_at"] if paused else None,
+        "paused_reason": row["paused_reason"] if paused else None,
     }
 
 
@@ -397,6 +401,7 @@ class Bridge:
         self.settings = settings
         self._clock = clock if clock is not None else _utc_now
         self._db = db.Store(settings.db_path)
+        self._db.unpause_legacy_threads()  # pauses from before pair keys could never be resumed; release them
         self._waiters: dict[str, _Waiter] = {}
         self._subscriptions: list[Subscription] = []
         self._dsh_hosts: dict[str, _DshHost] = {}  # host id -> launcher state, in memory only
@@ -414,7 +419,7 @@ class Bridge:
         """Register an SSE subscriber. Returns an object with `async get() -> dict`
         (next event) and `close()`. Each event is {"event": <name>, "data": <dict>}.
         Event names: peer_updated, peer_rebound, message_created, message_delivered,
-        message_acked, thread_paused, thread_resumed, launch_updated. (`snapshot` is built by the
+        message_acked, pair_paused, pair_resumed, launch_updated. (`snapshot` is built by the
         SSE route from `snapshot()` below, not pushed through here.)"""
         subscription = Subscription(self._unsubscribe)
         self._subscriptions.append(subscription)
@@ -429,20 +434,20 @@ class Bridge:
             subscription._queue.put_nowait({"event": event, "data": data})
 
     def snapshot(self) -> dict:
-        """{"peers": [...], "claude_sessions": [...], "threads": [...], "stats": {...},
+        """{"peers": [...], "claude_sessions": [...], "pauses": [...], "stats": {...},
         "messages": [<latest 200 messages, newest last>]}"""
         listing = self.list_peers()
         recent = list(reversed(self._db.latest_message_ids(200)))
         return {
             "peers": listing["peers"],
             "claude_sessions": listing["claude_sessions"],
-            "threads": self.list_threads()["threads"],
+            "pauses": self.list_pauses()["pauses"],
             "stats": self.stats(),
             "messages": self._messages(recent),
         }
 
     def stats(self) -> dict:
-        """Bridge-wide counters: {"total_messages", "total_threads", "paused_threads",
+        """Bridge-wide counters: {"total_messages", "paused_pairs",
         "deliveries": {"pending", "delivered", "acked"}, "active_waiters", "sse_clients"}."""
         return {
             **self._db.stats_counts(),
@@ -686,7 +691,7 @@ class Bridge:
         self.register_peer(peer, "antigravity", cid, cwd, status="idle", meta={"surface": "app"})
         task_id = None
         if task is not None:
-            message, _ = self.send_message(opened_by, peer, task, kind="request")
+            message, _ = self.send_message(opened_by, peer, task)
             task_id = message["id"]
         launch = self.record_launch(opened_by, "antigravity", peer, cwd, handle=cid, task_message_id=task_id)
         return self.update_launch(launch["id"], status="registered")
@@ -836,7 +841,7 @@ class Bridge:
         session_id = outcome["session_id"]
         task_id = None
         if task is not None:
-            message, _ = self.send_message(opened_by, peer, task, kind="request")
+            message, _ = self.send_message(opened_by, peer, task)
             task_id = message["id"]
         launch = self.record_launch(opened_by, "dsh", peer, cwd, handle=session_id, task_message_id=task_id)
         return self.update_launch(launch["id"], status="registered")
@@ -875,8 +880,7 @@ class Bridge:
         return out
 
     # -------------------------------------------------------------- messages
-    def send_message(self, from_peer: str, to: str, body: str, kind: Kind = "request",
-                     thread: str | None = None, reply_to: str | None = None,
+    def send_message(self, from_peer: str, to: str, body: str, reply_to: str | None = None,
                      priority: Priority = "normal", summary: str | None = None,
                      refs: list[str] | None = None,
                      client_msg_id: str | None = None,
@@ -891,18 +895,16 @@ class Bridge:
         created=True -> 201).
         - to == "*": one delivery per registered peer except from_peer (snapshot at
           send time). Otherwise one delivery for `to`, even if unregistered.
-        - thread: explicit > reply_to's thread > new "thr_<12hex>". reply_to that
-          does not exist -> invalid_argument.
-        - Circuit breaker (§3.3): count messages on the thread with from != "human"
-          and created within the last thread_window_sec, including this one; if
-          > thread_max_msgs, pause the thread (paused_reason "rate_limit_exceeded",
-          emit thread_paused). A message from "human" on a paused thread resumes it
-          first (emit thread_resumed).
-        - Unless the thread is paused after this message: for each recipient,
+        - reply_to, when given, must name an existing message; otherwise invalid_argument.
+        - Circuit breaker (§3.3), per pair of peers (_pair_key; a broadcast counts as (from, "*")):
+          count the pair's messages with from != "human" created within the last
+          thread_window_sec, including this one; if > thread_max_msgs, pause the pair
+          (paused_reason "rate_limit_exceeded", emit pair_paused). Only resume_pair un-pauses.
+        - Unless the pair is paused after this message: for each recipient,
           write the wake file and wake that recipient's active waiter.
         - Emit message_created with the full message dict.
         """
-        _text(from_peer, "from")
+        _peer_name(from_peer, "from")  # a sender is a peer name: no control characters, so pair keys stay unique
         _text(to, "to")
         if client_msg_id is not None:
             _text(client_msg_id, "client_msg_id")
@@ -917,7 +919,6 @@ class Bridge:
         if size > BODY_MAX_BYTES:
             raise BridgeError("body_too_large", 413,
                               f"body is {size} UTF-8 bytes; the limit is {BODY_MAX_BYTES}")
-        _choice(kind, "kind", KINDS)
         _choice(priority, "priority", PRIORITIES)
         if summary is not None and not isinstance(summary, str):
             raise _invalid("summary must be a string")
@@ -933,41 +934,33 @@ class Bridge:
             raise _invalid("refs must be a list of strings")
         for ref in refs:
             _utf8_len(ref, "refs")
-        if thread is not None:
-            _text(thread, "thread")
-        reply_row = None
         if reply_to is not None:
             _text(reply_to, "reply_to")
-            reply_row = self._db.get_message(reply_to)
-            if reply_row is None:
+            if self._db.get_message(reply_to) is None:
                 raise _invalid(f"reply_to {reply_to!r} does not exist")
-        if thread is None:
-            thread = reply_row["thread"] if reply_row is not None else "thr_" + secrets.token_hex(6)
         if to == "*":
             recipients = [row["peer"] for row in self._db.list_peers()
                           if row["peer"] != from_peer and json.loads(row["meta"]).get("role") != "relay"]
         else:
             _peer_name(to, "to")
             recipients = [to]
+        pair = _pair_key(from_peer, to)
 
         moment = self._clock()
         now = _stamp(moment)
         message_id = "msg_" + secrets.token_hex(6)
-        resumed = tripped = False
+        tripped = False
         try:
             with self._db.tx():
-                self._db.ensure_thread(thread)
-                if from_peer == "human" and self._db.thread_state(thread)["paused"]:
-                    self._clear_pause(thread, now)
-                    resumed = True
+                self._db.ensure_thread(pair)
                 self._db.insert_message({
                     "id": message_id,
                     "client_msg_id": client_msg_id,
                     "from_peer": from_peer,
                     "to_peer": to,
-                    "thread": thread,
+                    "thread": pair,
                     "reply_to": reply_to,
-                    "kind": kind,
+                    "kind": "observed" if observe_only else "message",  # observed traffic never counts for the breaker
                     "priority": priority,
                     "summary": summary,
                     "body": body,
@@ -978,14 +971,14 @@ class Bridge:
                     self._db.insert_delivery(message_id, peer)
                     if observe_only:
                         self._db.ack(message_id, peer, now)
-                state = self._db.thread_state(thread)
+                state = self._db.thread_state(pair)
                 if from_peer != "human" and not state["paused"] and not observe_only:
                     since = _stamp(moment - timedelta(seconds=self.settings.thread_window_sec))
-                    count = self._db.count_window(thread, state["breaker_reset_seq"], since)
+                    count = self._db.count_window(pair, state["breaker_reset_seq"], since)
                     if count > self.settings.thread_max_msgs:
-                        self._db.set_paused(thread, now, PAUSE_REASON)
+                        self._db.set_paused(pair, now, PAUSE_REASON)
                         tripped = True
-                paused = bool(self._db.thread_state(thread)["paused"])
+                paused = bool(self._db.thread_state(pair)["paused"])
         except sqlite3.IntegrityError:
             # The unique (from, client_msg_id) index rejected the insert: an identical send won the race
             # after our lookup. The transaction is rolled back; the stored message is the answer.
@@ -995,30 +988,23 @@ class Bridge:
                 raise
             return self._messages([duplicate["id"]])[0], False
         message = self._messages([message_id])[0]
-        # Event order for one send: thread_resumed, message_created, thread_paused.
-        if resumed:
-            self._emit("thread_resumed", self._thread_snapshot(thread))
+        # Event order for one send: message_created, pair_paused.
         self._emit("message_created", message)
         if tripped:
-            self._emit("thread_paused", self._thread_snapshot(thread))
+            self._emit("pair_paused", self._pair_snapshot(pair))
         if not paused and not observe_only:
-            if resumed:  # D12: a resume wakes every peer pending on the thread, not only this message's recipients
-                self._notify_pending(thread, now)
-            else:
-                for peer in recipients:
-                    self._notify(peer, message_id, now)
+            for peer in recipients:
+                self._notify(peer, message_id, now)
         return message, True
 
     def get_messages(self, to: str | None = None, from_peer: str | None = None,
-                     thread: str | None = None, state: StateFilter | None = None,
-                     kind: Kind | None = None, limit: int = 50,
-                     mark_delivered: bool = False) -> dict:
+                     peer: str | None = None, state: StateFilter | None = None,
+                     limit: int = 50, mark_delivered: bool = False, deliverable: bool = False) -> dict:
         """{"messages": [...]} oldest first (by insertion order), limit 1..200.
-        `state` filters on the delivery of `to` (requires `to`; without `to`,
-        invalid_argument). mark_delivered=True requires `to`; it sets delivered_at
-        on the returned messages' deliveries for `to` that were pending and emits
-        message_delivered {"id", "peer", "delivered_at"} for each. Returned dicts
-        reflect the post-update state."""
+        `peer` keeps the messages that peer sent or received. `state` filters on the delivery of `to`
+        (requires `to`; without `to`, invalid_argument). mark_delivered=True requires `to`; it sets
+        delivered_at on the returned messages' deliveries for `to` that were pending and emits
+        message_delivered {"id", "peer", "delivered_at"} for each. Returned dicts reflect the post-update state."""
         if to is not None:
             _text(to, "to")
         if state is not None:
@@ -1029,17 +1015,16 @@ class Bridge:
             raise _invalid("mark_delivered requires to")
         if from_peer is not None:
             _text(from_peer, "from")
-        if thread is not None:
-            _text(thread, "thread")
-        if kind is not None:
-            _choice(kind, "kind", KINDS)
+        if peer is not None:
+            _text(peer, "peer")
         if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 200:
             raise _invalid("limit must be an integer from 1 to 200")
-        # D10: with mark_delivered=True, messages on paused threads are neither returned
-        # nor marked (the hooks' pull path must not bypass the breaker). Plain reads keep them.
+        # D10: with mark_delivered=True, messages on paused pairs are neither returned
+        # nor marked (the hooks' pull path must not bypass the breaker). Plain reads keep them,
+        # unless deliverable=True: the hooks' Stop check asks only for what a pull would deliver.
         ids = self._db.select_message_ids(
-            to=to, from_peer=from_peer, thread=thread, state=state, kind=kind,
-            limit=limit, exclude_paused=mark_delivered,
+            to=to, from_peer=from_peer, peer=peer, state=state,
+            limit=limit, exclude_paused=mark_delivered or deliverable,
         )
         if mark_delivered:
             now = _stamp(self._clock())
@@ -1078,7 +1063,6 @@ class Bridge:
 
     # ------------------------------------------------------------------ wait
     async def wait(self, peer: str, handle: str, timeout: float = 60,
-                   kinds: list[str] | None = None,
                    is_disconnected: Callable[[], Any] | None = None,
                    peek: bool = False, relay: bool | str = False) -> dict:
         """Blocking long-poll (spec §5.1, decisions D1-D3).
@@ -1089,8 +1073,8 @@ class Bridge:
         - handle != the peer's current handle -> immediately "superseded" (D1).
         - Otherwise this call becomes the peer's single active waiter; an earlier
           active waiter for the peer resolves "superseded".
-        - Eligible messages: deliveries for `peer` that are pending, on threads that
-          are not paused, kind in `kinds` if given. If any exist now, or when one
+        - Eligible messages: deliveries for `peer` that are pending, on pairs that
+          are not paused. If any exist now, or when one
           arrives before `timeout` (clamped to 0..wait_max_sec), they are marked
           delivered (message_delivered events) and returned.
         - D2: before marking delivered, `await is_disconnected()` (if given); if the
@@ -1111,8 +1095,6 @@ class Bridge:
         row = self._db.get_peer(peer)
         if row is None:
             raise BridgeError("peer_not_registered", 409, f"peer {peer!r} is not registered")
-        if kinds is not None:
-            kinds = [_choice(kind, "kinds", KINDS) for kind in kinds] or None
         try:
             requested = float(timeout)
         except (TypeError, ValueError):
@@ -1139,7 +1121,7 @@ class Bridge:
                 if waiter.superseded:
                     return {"status": "superseded", "messages": []}
                 relayed = self._relayable(peer) if relay else []
-                mine = [] if waiter.only else self._db.pending_message_ids(peer, kinds)
+                mine = [] if waiter.only else self._db.pending_message_ids(peer)
                 if mine and not peek:
                     relay_peer = self._relay_for(peer)
                     if relay_peer is not None:
@@ -1155,10 +1137,10 @@ class Bridge:
                         return {"status": "superseded", "messages": []}
                     if peek:
                         return {"status": "pending", "messages": []}
-                    claimed = self._claim(peer, kinds) if mine else []
+                    claimed = self._claim(peer) if mine else []
                     forwards = [{"peer": target, "handle": handle, "message": message}
                                 for target, handle in relayed
-                                for message in self._messages(self._claim(target, None))]
+                                for message in self._messages(self._claim(target))]
                     if claimed or forwards:
                         result = {"status": "messages", "messages": self._messages(claimed)}
                         if forwards:
@@ -1196,42 +1178,49 @@ class Bridge:
             return []
         out = []
         for other, w in list(self._waiters.items()):
-            if other == relay_peer or not w.relay or w.only or not self._db.pending_message_ids(other, None):
+            if other == relay_peer or not w.relay or w.only or not self._db.pending_message_ids(other):
                 continue
             row = self._db.get_peer(other)
             if row is not None and row["handle"]:
                 out.append((other, row["handle"]))
         return out
 
-    def _claim(self, peer: str, kinds: list[str] | None) -> list[str]:
+    def _claim(self, peer: str) -> list[str]:
         """Mark the eligible pending deliveries of `peer` as delivered; return their ids."""
         now = _stamp(self._clock())
         with self._db.tx():
-            claimed = [mid for mid in self._db.pending_message_ids(peer, kinds)
+            claimed = [mid for mid in self._db.pending_message_ids(peer)
                        if self._db.mark_delivered(mid, peer, now)]
         for message_id in claimed:
             self._emit("message_delivered", {"id": message_id, "peer": peer, "delivered_at": now})
         return claimed
 
-    # --------------------------------------------------------------- threads
-    def list_threads(self) -> dict:
-        """{"threads": [<Thread §3.3>]} sorted by last_message_at DESC."""
-        return {"threads": [_thread_view(row) for row in self._db.thread_views()]}
+    # ---------------------------------------------------------------- pauses
+    def list_pauses(self) -> dict:
+        """{"pauses": [{"a", "b", "paused_at", "paused_reason"}]}: only the paused pairs."""
+        pauses = []
+        for row in self._db.paused_pairs():
+            view = _pair_view(row["thread"], row)
+            pauses.append({key: view[key] for key in ("a", "b", "paused_at", "paused_reason")})
+        return {"pauses": pauses}
 
-    def resume_thread(self, thread: str) -> dict:
-        """Clear paused state, emit thread_resumed, wake active waiters of peers that
-        have pending deliveries on this thread (and rewrite their wake files).
-        Unknown thread -> thread_not_found. Returns the Thread dict. Also clears the
-        breaker window so the thread is not re-paused by the same old messages."""
-        _text(thread, "thread")
-        if self._db.thread_state(thread) is None:
-            raise BridgeError("thread_not_found", 404, f"thread {thread!r} not found")
+    def resume_pair(self, a: str, b: str) -> dict:
+        """Un-pause the pair {a, b} (order-free), emit pair_resumed, wake the active waiters of peers that
+        have pending deliveries on it, and return the pair view. Resuming a pair that is not paused changes
+        nothing and returns its view with paused false. Also restarts the breaker window, so the pair is not
+        re-paused by the messages that tripped it."""
+        _text(a, "a")
+        _text(b, "b")
+        key = _pair_key(a, b)
+        row = self._db.thread_state(key)
+        if row is None or not row["paused"]:
+            return _pair_view(key, None)
         now = _stamp(self._clock())
         with self._db.tx():
-            self._clear_pause(thread, now)
-        view = self._thread_snapshot(thread)
-        self._emit("thread_resumed", view)
-        self._notify_pending(thread, now)
+            self._clear_pause(key, now)
+        view = self._pair_snapshot(key)
+        self._emit("pair_resumed", view)
+        self._notify_pending(key, now)
         return view
 
     # ------------------------------------------------------------- internals
@@ -1242,13 +1231,13 @@ class Bridge:
             grouped.setdefault(delivery["message_id"], []).append(delivery)
         return [_message_view(rows[mid], grouped.get(mid, [])) for mid in ids if mid in rows]
 
-    def _thread_snapshot(self, thread: str) -> dict:
-        return _thread_view(self._db.thread_views(thread)[0])
+    def _pair_snapshot(self, key: str) -> dict:
+        return _pair_view(key, self._db.thread_state(key))
 
-    def _clear_pause(self, thread: str, now: str) -> None:
+    def _clear_pause(self, key: str, now: str) -> None:
         # D6: the window restarts after this point. The rowid high-water mark is what
         # separates old from new messages, since timestamps only have whole seconds.
-        self._db.clear_pause(thread, now, self._db.max_rowid())
+        self._db.clear_pause(key, now, self._db.max_rowid())
 
     def _notify(self, peer: str, message_id: str, now: str) -> None:
         seq = self._db.next_wake_seq(peer)  # durable before the file is written, so seq never goes backwards
@@ -1261,10 +1250,10 @@ class Bridge:
                 for w in [w for w in relays if w.only] or relays:
                     w.wake()
 
-    def _notify_pending(self, thread: str, now: str) -> None:
-        """Notify every peer with a pending delivery on `thread`, once each, naming its newest pending message."""
+    def _notify_pending(self, key: str, now: str) -> None:
+        """Notify every peer with a pending delivery on pair `key`, once each, naming its newest pending message."""
         latest: dict[str, str] = {}
-        for row in self._db.pending_on_thread(thread):  # insertion order: the last one per peer is the newest
+        for row in self._db.pending_on_pair(key):  # insertion order: the last one per peer is the newest
             latest[row["peer"]] = row["message_id"]
         for peer, message_id in latest.items():
             self._notify(peer, message_id, now)

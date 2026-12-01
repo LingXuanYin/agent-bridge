@@ -21,9 +21,9 @@ The local working directory in which a **Peer** is operating, carried as provena
 _Avoid_: repo, project, directory
 
 **Message**:
-A single immutable communication record sent through the **Bridge** by a **Peer** or `human`, classified as `request`, `reply`, or `notice`, with independent per-recipient delivery and acknowledgment state (`pending`, `delivered`, `acked`).
+A single immutable communication record sent through the **Bridge** by a **Peer** or `human`, optionally pointing at the **Message** it answers (`reply_to`), with independent per-recipient delivery and acknowledgment state (`pending`, `delivered`, `acked`).
 _Avoid_: event, packet, notification, prompt
 
-**Thread**:
-A logical conversation chain grouping related **Messages** under one stable identifier so **Peers** and the human operator can track a topic and enforce loop-prevention limits.
-_Avoid_: channel, room, topic, session
+**Pair**:
+The two **Peers** of a conversation, unordered (a broadcast from X is the pair X and `*`). Loop prevention counts the **Messages** of a **Pair** within a time window; a **Pair** that exceeds the limit is paused until the human operator resumes it.
+_Avoid_: thread, channel, room, topic, session

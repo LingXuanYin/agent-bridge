@@ -51,8 +51,20 @@ def test_lists_exactly_the_four_tools_with_their_parameters(live):
     assert sorted(tool.name for tool in tools) == EXPECTED_TOOLS
     send = next(tool for tool in tools if tool.name == "send_message")
     schema = send.model_dump(by_alias=True)["inputSchema"]
-    assert sorted(schema["properties"]) == ["body", "from_peer", "kind", "reply_to", "thread", "to"]
+    assert sorted(schema["properties"]) == ["body", "from_peer", "reply_to", "to"]
     assert sorted(schema["required"]) == ["body", "from_peer", "to"]
+
+
+def test_send_message_still_accepts_the_retired_kind_and_thread_arguments(live):
+    """An old client that still sends kind and thread is not refused; the receipt carries neither."""
+    async def scenario(client: Client):
+        return payload(await client.call_tool(
+            "send_message", {"from_peer": "agy-lead", "to": "claude-assistant", "body": "old client",
+                             "kind": "request", "thread": "thr_old"}))
+
+    sent = run_mcp(live, scenario)
+    assert sent["created"] is True and sent["to"] == "claude-assistant"
+    assert "kind" not in sent and "thread" not in sent
 
 
 def test_send_message_and_list_peers_round_trip(live):
@@ -64,8 +76,8 @@ def test_send_message_and_list_peers_round_trip(live):
 
     sent, peers = run_mcp(live, scenario)
     assert sent["created"] is True
-    assert sent["from"] == "agy-lead" and sent["to"] == "claude-assistant" and sent["kind"] == "request"
-    assert sent["id"].startswith("msg_") and sent["thread"] and sent["recipients"] == 1
+    assert sent["from"] == "agy-lead" and sent["to"] == "claude-assistant"
+    assert sent["id"].startswith("msg_") and sent["recipients"] == 1
     # A compact receipt: the body is not echoed back, only its checksum and size.
     assert "body" not in sent and "summary" not in sent and "deliveries" not in sent and "message" not in sent
     assert sent["body_md5"] == hashlib.md5("review please".encode("utf-8")).hexdigest()

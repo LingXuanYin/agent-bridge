@@ -36,7 +36,7 @@ Why the task goes as a Bridge message and not as the session's first prompt: a f
 
 ## After opening
 
-- The new session replies to you with `send_message` (kind `reply`). Wait for that reply; do not poll its screen.
+- The new session replies to you with `send_message`. Wait for that reply; do not poll its screen.
 - Write each follow-up as a Bridge message to its peer name.
 - Close it when its work is done: end the process by the `pid` in the output, or ask the human to close the window.
 

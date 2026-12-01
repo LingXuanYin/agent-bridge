@@ -33,9 +33,9 @@ PLACEHOLDER_PAGE = (
 )
 SSE_PING_SECONDS = 15
 # Optional fields of POST /api/messages. Only keys the caller actually sent are forwarded,
-# because an explicit None would replace the service default (kind "request", priority "normal").
-MESSAGE_OPTIONAL_FIELDS = ("kind", "thread", "reply_to", "priority", "summary", "refs", "client_msg_id",
-                           "observe_only")
+# because an explicit None would replace the service default (priority "normal").
+# Other keys (old clients' "kind" and "thread") are ignored.
+MESSAGE_OPTIONAL_FIELDS = ("reply_to", "priority", "summary", "refs", "client_msg_id", "observe_only")
 
 
 def _bridge(request: Request) -> Bridge:
@@ -79,12 +79,6 @@ def _bool_param(params: Mapping[str, str], name: str) -> bool:
     if raw == "true":
         return True
     raise BridgeError("invalid_argument", 400, f"{name} must be 'true' or 'false'")
-
-
-def _csv_param(raw: str | None) -> list[str] | None:
-    if raw is None:
-        return None
-    return [part.strip() for part in raw.split(",") if part.strip()] or None
 
 
 def _sse(event: str, data: Any) -> dict[str, str]:
@@ -148,11 +142,11 @@ async def list_messages(request: Request) -> JSONResponse:
     result = _bridge(request).get_messages(
         to=params.get("to"),
         from_peer=params.get("from"),
-        thread=params.get("thread"),
+        peer=params.get("peer"),
         state=params.get("state"),
-        kind=params.get("kind"),
         limit=_int_param(params, "limit", 50),
         mark_delivered=_bool_param(params, "mark_delivered"),
+        deliverable=_bool_param(params, "deliverable"),
     )
     return JSONResponse(result)
 
@@ -176,7 +170,6 @@ async def wait_for_peer(request: Request) -> JSONResponse:
         request.path_params["peer"],
         handle,
         timeout=_float_param(params, "timeout", 60.0),
-        kinds=_csv_param(params.get("kinds")),
         peek=params.get("peek") in ("1", "true"),
         relay="only" if params.get("relay") == "only" else params.get("relay") in ("1", "true"),
         # D2: a waiter whose client has gone must not mark messages delivered.
@@ -185,12 +178,13 @@ async def wait_for_peer(request: Request) -> JSONResponse:
     return JSONResponse(result)
 
 
-async def list_threads(request: Request) -> JSONResponse:
-    return JSONResponse(_bridge(request).list_threads())
+async def list_pauses(request: Request) -> JSONResponse:
+    return JSONResponse(_bridge(request).list_pauses())
 
 
-async def resume_thread(request: Request) -> JSONResponse:
-    return JSONResponse(_bridge(request).resume_thread(request.path_params["thread"]))
+async def resume_pause(request: Request) -> JSONResponse:
+    payload = await _json_object(request)
+    return JSONResponse(_bridge(request).resume_pair(payload.get("a"), payload.get("b")))
 
 
 async def create_launch(request: Request) -> JSONResponse:
@@ -317,8 +311,8 @@ def create_app(settings: Settings | None = None) -> Starlette:
         Route("/api/messages", list_messages),
         Route("/api/messages/{message_id}", read_message),
         Route("/api/messages/{message_id}/ack", ack_message, methods=["POST"]),
-        Route("/api/threads", list_threads),
-        Route("/api/threads/{thread}/resume", resume_thread, methods=["POST"]),
+        Route("/api/pauses", list_pauses),
+        Route("/api/pauses/resume", resume_pause, methods=["POST"]),
         Route("/api/launches", create_launch, methods=["POST"]),
         Route("/api/launches", list_launches),
         Route("/api/launches/antigravity", create_antigravity_launch, methods=["POST"]),

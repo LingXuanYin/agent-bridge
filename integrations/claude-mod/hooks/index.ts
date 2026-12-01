@@ -12,7 +12,7 @@ const BODY_MAX = 20_000 // characters of one body that go into the prompt
 const RELAY_NAME = 'agent-bridge-relay' // the dedicated relay session's name and peer name
 
 type Identity = { peer: string; url: string; workspace: string; explicitPeer: boolean; relayOnly: boolean }
-type Msg = { id: string; from: string; kind: string; body: string; refs?: string[] }
+type Msg = { id: string; from: string; body: string; refs?: string[] }
 type Relay = { peer: string; handle: string; message: Msg }
 type Peer = { peer: string; runtime: string; status: string }
 type SendResult = { isDelivered: true } | { isDelivered: false; reason: string }
@@ -23,9 +23,7 @@ type Ctx = {
   me?: Identity
   handle: string
   gen: number
-  pending: Map<string, string> // sender -> id of its last delivered request not yet replied to
-  asked: Map<string, string> // id -> sender of every request delivered to the session and not yet replied to
-  turns: Map<string, Set<string>> // main-loop turnId -> the asked request ids its text carries
+  pending: Map<string, string> // sender -> id of the last message received from it; the next send to it replies to that
   peers?: { at: number; list: Peer[] }
 }
 
@@ -148,15 +146,10 @@ async function sendBridge($: EngineInterface, ctx: Ctx, me: Identity, target: st
   const replyTo = target === '*' ? undefined : ctx.pending.get(target)
   try {
     const r = await http($, me.url, 'POST', '/api/messages', {
-      from: me.peer, to: target, body: text,
-      kind: replyTo ? 'reply' : 'request',
-      ...(replyTo ? { reply_to: replyTo } : {}),
+      from: me.peer, to: target, body: text, ...(replyTo ? { reply_to: replyTo } : {}),
     })
-    // Any answer that is not a 5xx settles the remembered request: replied to, or the id is stale (400 "does not exist").
-    if (replyTo && r.status < 500) {
-      ctx.pending.delete(target)
-      ctx.asked.delete(replyTo) // answered with SendMessage: no auto-reply at turn end
-    }
+    // A reply answers the message once; a 5xx keeps it, so a retry still carries reply_to.
+    if (replyTo && r.status < 500 && ctx.pending.get(target) === replyTo) ctx.pending.delete(target)
     if (r.status === 200 || r.status === 201) return { isDelivered: true }
     return { isDelivered: false, reason: `Agent Bridge refused the message (HTTP ${r.status}): ${detail(r.text)}` }
   } catch (err) {
@@ -166,17 +159,7 @@ async function sendBridge($: EngineInterface, ctx: Ctx, me: Identity, target: st
 
 // Native Claude-to-Claude traffic, reported for the dashboard. Fire and forget: the native send never waits.
 function observe($: EngineInterface, me: Identity, to: string, text: string): void {
-  http($, me.url, 'POST', '/api/messages', { from: me.peer, to, body: text, kind: 'request', observe_only: true }).catch(() => undefined)
-}
-
-// The answer to a request the model left in its turn text: a reply to the request, best effort (logged, never thrown).
-async function autoReply($: EngineInterface, me: Identity, requestId: string, to: string, text: string): Promise<void> {
-  try {
-    const r = await http($, me.url, 'POST', '/api/messages', { from: me.peer, to, body: text, kind: 'reply', reply_to: requestId })
-    if (r.status >= 300) $.ui.log(`[agent-bridge] auto-reply to ${requestId}: HTTP ${r.status} ${detail(r.text)}`, { to: 'transcript' })
-  } catch (err) {
-    $.ui.log(`[agent-bridge] auto-reply to ${requestId} failed: ${String(err)}`, { to: 'transcript' })
-  }
+  http($, me.url, 'POST', '/api/messages', { from: me.peer, to, body: text, observe_only: true }).catch(() => undefined)
 }
 
 async function listing($: EngineInterface, ctx: Ctx, me: Identity): Promise<string[]> {
@@ -189,31 +172,28 @@ function format(m: Msg): string {
   const body = String(m.body ?? '')
   const shown = body.length > BODY_MAX ? `${body.slice(0, BODY_MAX)}\n[truncated: ${body.length - BODY_MAX} more characters]` : body
   const refs = m.refs?.length ? [`refs: ${m.refs.join(', ')}`] : []
-  return [`[agent-bridge] ${m.from} · ${m.kind} · ${m.id}`, shown, ...refs].join('\n')
+  return [`[agent-bridge] ${m.from} · ${m.id}`, shown, ...refs].join('\n')
 }
 
-// The request ids a turn's text carries (reply and notice headers are not matched).
-const REQUEST_HEADER = /\[agent-bridge\] [^\n]+? · request · (\S+)/g
-const requestIds = (text: string): string[] => [...text.matchAll(REQUEST_HEADER)].map(m => m[1] ?? '')
-
-type DeliveredItem = { from: string; kind: string; id: string; body: string }
-const BRIDGE_HEADER = /^\[agent-bridge\] ([^\n]+?) · (request|reply|notice) · (\S+)$/
+type DeliveredItem = { from: string; id: string; body: string }
+// The envelope is `from · id`; the retired `from · kind · id` form is still parsed (a transcript may hold it).
+const BRIDGE_HEADER = /^\[agent-bridge\] ([^\n]+?) · (?:(?:request|reply|notice) · )?(\S+)$/
 
 // Parse formatted `[agent-bridge]` message block(s) back into structured items for transcript rendering.
 function parseDelivered(text: string): DeliveredItem[] {
   const lines = text.replace(/\r\n?/g, '\n').split('\n')
   const items: DeliveredItem[] = []
-  let cur: { from: string; kind: string; id: string; bodyLines: string[] } | undefined
+  let cur: { from: string; id: string; bodyLines: string[] } | undefined
   for (const line of lines) {
     const m = BRIDGE_HEADER.exec(line)
     if (m) {
-      if (cur) items.push({ from: cur.from, kind: cur.kind, id: cur.id, body: cur.bodyLines.join('\n').trim() })
-      cur = { from: m[1]!, kind: m[2]!, id: m[3]!, bodyLines: [] }
+      if (cur) items.push({ from: cur.from, id: cur.id, body: cur.bodyLines.join('\n').trim() })
+      cur = { from: m[1]!, id: m[2]!, bodyLines: [] }
     } else if (cur) {
       cur.bodyLines.push(line)
     }
   }
-  if (cur) items.push({ from: cur.from, kind: cur.kind, id: cur.id, body: cur.bodyLines.join('\n').trim() })
+  if (cur) items.push({ from: cur.from, id: cur.id, body: cur.bodyLines.join('\n').trim() })
   return items
 }
 
@@ -227,18 +207,15 @@ function previewLine(body: string, max = 96): { text: string; truncated: boolean
 // Submit first, ack only after the prompt went in. A refused prompt ({ drop }) counts as a failure.
 // On failure nothing is acked: wait never returns a delivered message again (D3), so it stays unacked on the Bridge.
 async function deliver($: EngineInterface, ctx: Ctx, me: Identity, msgs: Msg[]): Promise<void> {
-  // Asked before the prompt goes in: turn.start can run before $.prompt.submit resolves.
-  for (const m of msgs) if (m.kind === 'request') ctx.asked.set(m.id, m.from)
   try {
     const sent = await $.prompt.submit({ text: msgs.map(format).join('\n\n') })
     if (typeof sent.drop === 'string') throw new Error(`refused: ${sent.drop}`)
   } catch (err) {
-    for (const m of msgs) ctx.asked.delete(m.id) // the model never saw them
     $.ui.log(`[agent-bridge] not delivered to the session, left unacked: ${msgs.map(m => m.id).join(', ')} (${String(err)})`, { to: 'transcript' })
     return
   }
   for (const m of msgs) {
-    if (m.kind === 'request') ctx.pending.set(m.from, m.id)
+    ctx.pending.set(m.from, m.id)
     try {
       const r = await http($, me.url, 'POST', `/api/messages/${enc(m.id)}/ack`, { peer: me.peer })
       if (r.status !== 200) $.ui.log(`[agent-bridge] ack ${m.id}: HTTP ${r.status}`, { to: 'debug' })
@@ -253,9 +230,7 @@ async function deliver($: EngineInterface, ctx: Ctx, me: Identity, msgs: Msg[]):
 async function forward($: EngineInterface, me: Identity, relays: Relay[]): Promise<void> {
   for (const { peer, handle, message } of relays) {
     try {
-      const note = message.kind === 'request'
-        ? `\n[reply to Bridge peer ${message.from}, not the relaying session]`
-        : ''
+      const note = `\n[reply to Bridge peer ${message.from}, not the relaying session]`
       const sent = await $.session.send({ to: { sessionId: handle }, text: format(message) + note })
       if (!sent.isDelivered) {
         $.ui.log(`[agent-bridge] relay ${message.id} to ${peer} not delivered, left unacked: ${sent.reason}`, { to: 'debug' })
@@ -272,11 +247,7 @@ async function forward($: EngineInterface, me: Identity, relays: Relay[]): Promi
 async function bind($: EngineInterface, ctx: Ctx, cwd: string): Promise<void> {
   const handle = await $.session.id()
   const me = await identity($, cwd, handle)
-  if (handle !== ctx.handle) {
-    ctx.pending.clear()
-    ctx.asked.clear()
-    ctx.turns.clear()
-  }
+  if (handle !== ctx.handle) ctx.pending.clear()
   ctx.me = me
   ctx.handle = handle
   try {
@@ -336,7 +307,7 @@ async function receive($: EngineInterface, ctx: Ctx, me: Identity, gen: number):
 }
 
 export const register: Register = (on) => {
-  const ctx: Ctx = { handle: '', gen: 0, pending: new Map(), asked: new Map(), turns: new Map() }
+  const ctx: Ctx = { handle: '', gen: 0, pending: new Map() }
 
   on('session.start', async ($, e, next) => {
     await bind($, ctx, e.cwd)
@@ -385,44 +356,14 @@ export const register: Register = (on) => {
     return next(e)
   })
 
-  // A Bridge message another session forwarded here (see forward): remember its requests as deliver does,
-  // so SendMessage answers carry reply_to and an answer left in the turn text is sent back.
+  // A Bridge message another session forwarded here (see forward): remember its sender, so a SendMessage
+  // answer to that sender carries reply_to.
   on('session.receive', (_, e, next) => {
     if (ctx.me?.relayOnly) return { consumed: 'the Agent Bridge relay session takes no messages' } // no turn, no tokens
     if (e.agentId === undefined && (e.origin.kind === 'peer' || e.origin.kind === 'peer-send-message')) {
-      for (const item of parseDelivered(e.text)) {
-        if (item.kind !== 'request') continue
-        ctx.asked.set(item.id, item.from)
-        ctx.pending.set(item.from, item.id)
-      }
+      for (const item of parseDelivered(e.text)) ctx.pending.set(item.from, item.id)
     }
     return next(e)
-  })
-
-  // A main-loop turn that was given requests: remember them. The model may answer with SendMessage
-  // (session.send above) or only in its text; at the end of an answered turn, the rest get the text as a reply.
-  on('turn.start', (_, e, next) => {
-    if (e.agentId === undefined) {
-      const ids = requestIds(e.text).filter(id => ctx.asked.has(id)) // only requests this mod delivered
-      if (ids.length > 0) ctx.turns.set(e.turnId, new Set(ids))
-    }
-    return next(e)
-  })
-
-  on('turn.complete', async ($, e, next) => {
-    const r = await next(e)
-    const ids = ctx.turns.get(e.turnId)
-    ctx.turns.delete(e.turnId) // forgotten either way
-    if (ids && e.reason === 'answer' && r.text && ctx.me) {
-      for (const id of ids) {
-        const to = ctx.asked.get(id)
-        if (to === undefined) continue // answered with SendMessage since turn.start
-        ctx.asked.delete(id)
-        if (ctx.pending.get(to) === id) ctx.pending.delete(to)
-        void autoReply($, ctx.me, id, to, r.text)
-      }
-    }
-    return r
   })
 
   // Render Bridge deliveries as `Message from <Bridge sender>`. A forwarded one (origin peer) is drawn whole, its
@@ -447,7 +388,6 @@ export const register: Register = (on) => {
             Box,
             { flexDirection: 'row' },
             h(Text, { color: 'cyan', bold: true }, `Message from ${item.from}`),
-            h(Text, { dimColor: true }, ` · ${item.kind}`),
             p.text ? h(Text, { dimColor: true }, `  ${p.text}${suffix}`) : h(Text, { dimColor: true }, ''),
           )
         }),
@@ -464,7 +404,7 @@ export const register: Register = (on) => {
             Box,
             { flexDirection: 'row' },
             h(Text, { color: 'cyan', bold: true }, `Message from ${item.from}`),
-            h(Text, { dimColor: true }, ` · ${item.kind} · ${item.id}`),
+            h(Text, { dimColor: true }, ` · ${item.id}`),
           ),
           h(Box, { paddingLeft: 2 }, h(Text, {}, item.body)),
         ),

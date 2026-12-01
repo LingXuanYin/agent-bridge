@@ -1,6 +1,6 @@
 # Agent Bridge mod for Claude Code
 
-An in-process Claude Code mod that makes a Claude session an Agent Bridge peer. The model sends with the native `SendMessage` tool: a Bridge peer name, `bridge:<peer>`, or `*` goes to the Bridge, and a model-initiated send to a native Claude recipient is delivered as usual and reported to the Bridge (`observe_only`) for the dashboard. `ListAgents` also lists the online non-Claude peers. Messages that arrive for this session go in as a prompt, and each one is acked after the prompt is in. A request that the model answers only in its turn text (no `SendMessage`) gets that answer back as a reply when the turn ends. No shell hooks, no waiter process, no CLAUDE.md.
+An in-process Claude Code mod that makes a Claude session an Agent Bridge peer. The model sends with the native `SendMessage` tool: a Bridge peer name, `bridge:<peer>`, or `*` goes to the Bridge, and a model-initiated send to a native Claude recipient is delivered as usual and reported to the Bridge (`observe_only`) for the dashboard. `ListAgents` also lists the online non-Claude peers. Messages that arrive for this session go in as a prompt, and each one is acked after the prompt is in. No shell hooks, no waiter process, no CLAUDE.md.
 
 ## Install
 

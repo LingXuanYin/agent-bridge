@@ -1,6 +1,6 @@
 # 0002: Session Launch and Relay Boundaries
 
-Status: accepted by agy-lead on 2026-12-01, pending Iris's confirmation
+Status: accepted
 Amends: [0001](0001-no-cli-wrapping-or-cold-wakeup.md)
 
 ADR-0001 forbade the **Bridge** from spawning or wrapping host CLIs and from waking offline sessions. Three things have since needed a precise boundary: agents opening sessions for other agents, a session that only forwards messages, and new runtimes (Codex) whose only push channels are hooks or host APIs. These invariants replace the absolute wording of ADR-0001 where they differ:

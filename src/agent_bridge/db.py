@@ -54,7 +54,7 @@ CREATE TABLE IF NOT EXISTS wake_seq (
     seq   INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS threads (
-    thread             TEXT PRIMARY KEY,
+    thread             TEXT PRIMARY KEY,  -- pair key (peers sorted, joined by char 31); legacy rows: thr_ ids
     paused             INTEGER NOT NULL DEFAULT 0,
     paused_reason      TEXT,
     paused_at          TEXT,
@@ -188,9 +188,8 @@ class Store:
     def max_rowid(self) -> int:
         return int(self.conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM messages").fetchone()[0])
 
-    def select_message_ids(self, *, to: str | None, from_peer: str | None, thread: str | None,
-                           state: str | None, kind: str | None, limit: int,
-                           exclude_paused: bool) -> list[str]:
+    def select_message_ids(self, *, to: str | None, from_peer: str | None, peer: str | None,
+                           state: str | None, limit: int, exclude_paused: bool) -> list[str]:
         clauses: list[str] = []
         params: list[Any] = []
         if to is not None:
@@ -202,12 +201,10 @@ class Store:
         if from_peer is not None:
             clauses.append("m.from_peer = ?")
             params.append(from_peer)
-        if thread is not None:
-            clauses.append("m.thread = ?")
-            params.append(thread)
-        if kind is not None:
-            clauses.append("m.kind = ?")
-            params.append(kind)
+        if peer is not None:
+            clauses.append("(m.from_peer = ? OR EXISTS (SELECT 1 FROM deliveries d "
+                           "WHERE d.message_id = m.id AND d.peer = ?))")
+            params.extend([peer, peer])
         if exclude_paused:
             clauses.append("NOT EXISTS (SELECT 1 FROM threads t WHERE t.thread = m.thread AND t.paused = 1)")
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
@@ -246,67 +243,62 @@ class Store:
             (at, at, message_id, peer),
         )
 
-    def pending_message_ids(self, peer: str, kinds: Sequence[str] | None) -> list[str]:
-        sql = (
+    def pending_message_ids(self, peer: str) -> list[str]:
+        rows = self.conn.execute(
             "SELECT m.id FROM deliveries d "
             "JOIN messages m ON m.id = d.message_id "
             "JOIN threads t ON t.thread = m.thread "
-            "WHERE d.peer = ? AND d.delivered_at IS NULL AND t.paused = 0"
-        )
-        params: list[Any] = [peer]
-        if kinds:
-            sql += f" AND m.kind IN ({_marks(len(kinds))})"
-            params.extend(kinds)
-        rows = self.conn.execute(sql + " ORDER BY m.rowid", params).fetchall()
+            "WHERE d.peer = ? AND d.delivered_at IS NULL AND t.paused = 0 ORDER BY m.rowid",
+            (peer,),
+        ).fetchall()
         return [row[0] for row in rows]
 
-    def pending_on_thread(self, thread: str) -> list[sqlite3.Row]:
+    def pending_on_pair(self, pair: str) -> list[sqlite3.Row]:
         return self.conn.execute(
             "SELECT d.peer AS peer, m.id AS message_id FROM deliveries d "
             "JOIN messages m ON m.id = d.message_id "
             "WHERE m.thread = ? AND d.delivered_at IS NULL ORDER BY m.rowid",
-            (thread,),
+            (pair,),
         ).fetchall()
 
-    # --------------------------------------------------------------- threads
-    def ensure_thread(self, thread: str) -> None:
-        self.conn.execute("INSERT OR IGNORE INTO threads (thread) VALUES (?)", (thread,))
+    # ----------------------------------------------------------------- pauses
+    # The threads table is the pause table: its key is a pair key (service._pair_key), or a legacy thr_ id.
+    def ensure_thread(self, key: str) -> None:
+        self.conn.execute("INSERT OR IGNORE INTO threads (thread) VALUES (?)", (key,))
 
-    def thread_state(self, thread: str) -> sqlite3.Row | None:
-        return self.conn.execute("SELECT * FROM threads WHERE thread = ?", (thread,)).fetchone()
+    def thread_state(self, key: str) -> sqlite3.Row | None:
+        return self.conn.execute("SELECT * FROM threads WHERE thread = ?", (key,)).fetchone()
 
-    def thread_views(self, thread: str | None = None) -> list[sqlite3.Row]:
-        sql = (
-            "SELECT t.thread AS thread, t.paused AS paused, t.paused_reason AS paused_reason, "
-            "t.paused_at AS paused_at, COUNT(m.id) AS message_count, "
-            "MAX(m.created_at) AS last_message_at, MAX(m.rowid) AS last_rowid "
-            "FROM threads t LEFT JOIN messages m ON m.thread = t.thread"
+    def paused_pairs(self) -> list[sqlite3.Row]:
+        return self.conn.execute(
+            "SELECT * FROM threads WHERE paused = 1 ORDER BY paused_at, thread"
+        ).fetchall()
+
+    def unpause_legacy_threads(self) -> None:
+        """Un-pause the paused rows whose key is not a pair key (no char 31): pauses from before pair keys."""
+        self.conn.execute(
+            "UPDATE threads SET paused = 0, paused_reason = NULL, paused_at = NULL "
+            "WHERE paused = 1 AND instr(thread, char(31)) = 0"
         )
-        params: list[Any] = []
-        if thread is not None:
-            sql += " WHERE t.thread = ?"
-            params.append(thread)
-        sql += " GROUP BY t.thread ORDER BY last_message_at DESC, last_rowid DESC"
-        return self.conn.execute(sql, params).fetchall()
 
-    def set_paused(self, thread: str, at: str, reason: str) -> None:
+    def set_paused(self, key: str, at: str, reason: str) -> None:
         self.conn.execute(
             "UPDATE threads SET paused = 1, paused_reason = ?, paused_at = ? WHERE thread = ?",
-            (reason, at, thread),
+            (reason, at, key),
         )
 
-    def clear_pause(self, thread: str, at: str, reset_seq: int) -> None:
+    def clear_pause(self, key: str, at: str, reset_seq: int) -> None:
         self.conn.execute(
             "UPDATE threads SET paused = 0, paused_reason = NULL, paused_at = NULL, "
             "breaker_reset_at = ?, breaker_reset_seq = ? WHERE thread = ?",
-            (at, reset_seq, thread),
+            (at, reset_seq, key),
         )
 
-    def count_window(self, thread: str, after_seq: int, since: str) -> int:
+    def count_window(self, key: str, after_seq: int, since: str) -> int:
         row = self.conn.execute(
-            "SELECT COUNT(*) FROM messages WHERE thread = ? AND from_peer != 'human' "
+            "SELECT COUNT(*) FROM messages WHERE thread = ? AND from_peer != 'human' AND kind != 'observed' "
             "AND rowid > ? AND created_at >= ?",
-            (thread, after_seq, since),
+            (key, after_seq, since),
         ).fetchone()
         return int(row[0])
 
@@ -353,8 +345,7 @@ class Store:
 
         return {
             "total_messages": count("SELECT COUNT(*) FROM messages"),
-            "total_threads": count("SELECT COUNT(*) FROM threads"),
-            "paused_threads": count("SELECT COUNT(*) FROM threads WHERE paused = 1"),
+            "paused_pairs": count("SELECT COUNT(*) FROM threads WHERE paused = 1"),
             "deliveries": {
                 state: count(f"SELECT COUNT(*) FROM deliveries d WHERE {_STATE_SQL[state]}")
                 for state in ("pending", "delivered", "acked")

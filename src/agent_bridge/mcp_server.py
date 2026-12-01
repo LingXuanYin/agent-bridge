@@ -12,7 +12,7 @@ from collections.abc import Iterator
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
-from .service import Bridge, BridgeError, Kind, _invalid, _peer_name, _text
+from .service import Bridge, BridgeError, _invalid, _peer_name, _text
 
 COMMAND_RUNTIMES = ("claude", "codex")  # the caller runs agent-bridge-session in its own shell
 APP_RUNTIMES = ("antigravity", "agy")  # the Bridge opens an Antigravity App conversation itself
@@ -41,17 +41,16 @@ def build_mcp(bridge: Bridge) -> MCPServer:
         return data if include_sessions else {"peers": data["peers"]}
 
     @mcp.tool()
-    async def send_message(to: str, body: str, from_peer: str, kind: Kind = "request",
-                           thread: str | None = None, reply_to: str | None = None) -> dict:
-        """Send a message to one peer, or "*" for everyone else; only kind "request" expects a reply.
+    async def send_message(to: str, body: str, from_peer: str, reply_to: str | None = None) -> dict:
+        """Send a message to one peer, or "*" for everyone else. reply_to is the id of the message you answer.
         Returns a compact receipt: ids, routing, recipient count, and the body's MD5 and UTF-8 size
         (the body itself is not echoed back)."""
         with _tool_errors():
-            message, created = bridge.send_message(from_peer, to, body, kind=kind, thread=thread, reply_to=reply_to)
+            message, created = bridge.send_message(from_peer, to, body, reply_to=reply_to)
         stored = message["body"].encode("utf-8")
         return {
-            "id": message["id"], "thread": message["thread"], "reply_to": message["reply_to"],
-            "from": message["from"], "to": message["to"], "kind": message["kind"],
+            "id": message["id"], "reply_to": message["reply_to"],
+            "from": message["from"], "to": message["to"],
             "recipients": len(message["deliveries"]),
             "body_md5": hashlib.md5(stored).hexdigest(), "body_bytes": len(stored),
             "created": created, "created_at": message["created_at"],
@@ -104,7 +103,7 @@ def build_mcp(bridge: Bridge) -> MCPServer:
         result = {"status": "run_in_caller_shell", "peer": peer, "runtime": runtime, "command": shlex.join(argv)}
         if task:  # free text survives no shell's quoting reliably (PowerShell drops embedded quotes): send it after
             result["then"] = (f"once the command prints \"registered\": true, send the task to {peer!r} "
-                              "with send_message (kind request)")
+                              "with send_message")
         return result
 
     return mcp

@@ -343,7 +343,7 @@ def start(args: argparse.Namespace) -> int:
     task_id = None
     if args.task is not None:
         task = bridge.call("POST", "/api/messages",
-                           {"from": args.sender, "to": name, "body": args.task, "kind": "request"})
+                           {"from": args.sender, "to": name, "body": args.task})
         task_id = task["id"]
     fields: dict[str, Any] = {"opened_by": opener, "runtime": args.runtime, "peer": name, "cwd": cwd}
     if task_id is not None:

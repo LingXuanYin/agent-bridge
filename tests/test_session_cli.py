@@ -212,7 +212,6 @@ def test_task_is_pending_before_the_session_registers(live, tmp_path, fake_start
     task = seen["task"]
     assert seen["state"] == "pending"
     assert task["from"] == OPENER and task["to"] == NEW_PEER and task["body"] == "Review the diff in src/"
-    assert task["kind"] == "request"
     assert read_stdout_json(capsys)["task_message_id"] == task["id"]
 
 

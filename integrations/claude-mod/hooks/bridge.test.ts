@@ -16,8 +16,8 @@ const FILE = (name: string) => `${CWD}/${name}`
 const AGY = { peer: 'agy-lead', runtime: 'antigravity', status: 'idle' }
 const AGY_OFFLINE = { peer: 'agy-old', runtime: 'antigravity', status: 'offline' }
 const CLAUDE_B = { peer: 'claude-b', runtime: 'claude', status: 'idle' }
-const REQ = { id: 'msg_req', from: 'agy-lead', kind: 'request', body: 'please check the schema', refs: ['docs/a.md', 'docs/b.md'] }
-const NOTE = { id: 'msg_note', from: 'agy-lead', kind: 'notice', body: 'fyi', refs: [] }
+const MSG = { id: 'msg_req', from: 'agy-lead', body: 'please check the schema', refs: ['docs/a.md', 'docs/b.md'] }
+const NOTE = { id: 'msg_note', from: 'agy-lead', body: 'fyi', refs: [] }
 
 type Req = { method: string; url: string; body?: any }
 type Opts = {
@@ -80,8 +80,6 @@ function fake(on: On, opts: Opts = {}) {
     return { isDelivered: true }
   })
   on('tool.call', () => ({ result: { listing: 'ORIGINAL' }, text: 'ORIGINAL' }))
-  on('turn.start', (_, e) => ({ turnId: e.turnId }))
-  on('turn.complete', (_, e) => ({ text: e.answer }))
   on('http.fetch', (_, e) => {
     const method = e.init?.method ?? 'GET'
     const body = e.init?.body === undefined ? undefined : JSON.parse(e.init.body as string)
@@ -126,7 +124,6 @@ function fake(on: On, opts: Opts = {}) {
 
 const posts = (reqs: Req[], path: string) => reqs.filter(r => r.method === 'POST' && new URL(r.url).pathname === path)
 const messagesPosted = (reqs: Req[]) => posts(reqs, '/api/messages').map(r => r.body)
-const completion = (turnId: string, answer: string) => ({ answer, durationMs: 1_000, isAborted: false, turnId, reason: 'answer' as const })
 
 test('peer name: AGENT_BRIDGE_PEER beats the config files, and the session registry is not read', async ($: Engine, on) => {
   const { reqs, listed, clock } = fake(on, {
@@ -198,8 +195,8 @@ test('peer name: a name the Bridge refuses (a Windows device name) is not used',
   expect(posts(reqs, '/api/peers/register')[0]!.body.peer).toBe(SELF)
 })
 
-test('a send to a Bridge peer goes to the Bridge; a reply to a delivered request carries reply_to, once', async ($: Engine, on) => {
-  const { reqs, sent, clock } = fake(on, { peers: [AGY], waits: [{ status: 'messages', messages: [REQ] }] })
+test('a send to a Bridge peer goes to the Bridge; it replies to the last message received from that peer, once', async ($: Engine, on) => {
+  const { reqs, sent, clock } = fake(on, { peers: [AGY], waits: [{ status: 'messages', messages: [MSG, NOTE] }] })
   await $.session.start(START)
   await clock.settle()
   const first = await $.session.send({ to: 'agy-lead', text: 'answer', origin: { kind: 'model' } })
@@ -208,8 +205,8 @@ test('a send to a Bridge peer goes to the Bridge; a reply to a delivered request
   expect(first).toEqual({ isDelivered: true })
   expect(second).toEqual({ isDelivered: true })
   expect(messagesPosted(reqs)).toEqual([
-    { from: SELF, to: 'agy-lead', body: 'answer', kind: 'reply', reply_to: 'msg_req' },
-    { from: SELF, to: 'agy-lead', body: 'follow-up', kind: 'request' },
+    { from: SELF, to: 'agy-lead', body: 'answer', reply_to: 'msg_note' },
+    { from: SELF, to: 'agy-lead', body: 'follow-up' },
   ])
   expect(sent).toEqual([])
 })
@@ -224,7 +221,7 @@ test('a native Claude-to-Claude send passes through and is reported as observe_o
   expect(model).toEqual({ isDelivered: true })
   expect(plugin).toEqual({ isDelivered: true })
   expect(sent).toEqual(['claude-b', 'claude-b'])
-  expect(messagesPosted(reqs)).toEqual([{ from: SELF, to: 'claude-b', body: 'hi', kind: 'request', observe_only: true }])
+  expect(messagesPosted(reqs)).toEqual([{ from: SELF, to: 'claude-b', body: 'hi', observe_only: true }])
 })
 
 test('ListAgents adds online non-Claude Bridge peers; with the Bridge down the listing is left as it was', async ($: Engine, on) => {
@@ -240,11 +237,11 @@ test('ListAgents adds online non-Claude Bridge peers; with the Bridge down the l
 })
 
 test('receive: a batch goes into one prompt, then each message is acked', async ($: Engine, on) => {
-  const { reqs, log, submitted, clock } = fake(on, { waits: [{ status: 'messages', messages: [REQ, NOTE] }] })
+  const { reqs, log, submitted, clock } = fake(on, { waits: [{ status: 'messages', messages: [MSG, NOTE] }] })
   await $.session.start(START)
   await clock.settle()
   expect(submitted).toEqual([
-    '[agent-bridge] agy-lead · request · msg_req\nplease check the schema\nrefs: docs/a.md, docs/b.md\n\n[agent-bridge] agy-lead · notice · msg_note\nfyi',
+    '[agent-bridge] agy-lead · msg_req\nplease check the schema\nrefs: docs/a.md, docs/b.md\n\n[agent-bridge] agy-lead · msg_note\nfyi',
   ])
   expect(log).toEqual(['register', 'wait', 'submit', 'ack:msg_req', 'ack:msg_note', 'wait'])
   expect(reqs.filter(r => r.url.endsWith('/ack')).map(r => r.body)).toEqual([{ peer: SELF }, { peer: SELF }])
@@ -252,7 +249,7 @@ test('receive: a batch goes into one prompt, then each message is acked', async 
 })
 
 test('receive: a refused prompt acks nothing and says so in the transcript', async ($: Engine, on) => {
-  const { log, transcript, clock } = fake(on, { submit: 'drop', waits: [{ status: 'messages', messages: [REQ] }] })
+  const { log, transcript, clock } = fake(on, { submit: 'drop', waits: [{ status: 'messages', messages: [MSG] }] })
   await $.session.start(START)
   await clock.settle()
   expect(log.filter(x => x.startsWith('ack:'))).toEqual([])
@@ -261,7 +258,7 @@ test('receive: a refused prompt acks nothing and says so in the transcript', asy
 
 test('receive: superseded stops polling, and the scripted message after it is never taken', async ($: Engine, on) => {
   const { log, submitted, clock } = fake(on, {
-    waits: [{ status: 'superseded', messages: [] }, { status: 'messages', messages: [REQ] }],
+    waits: [{ status: 'superseded', messages: [] }, { status: 'messages', messages: [MSG] }],
   })
   await $.session.start(START)
   await clock.settle()
@@ -271,51 +268,16 @@ test('receive: superseded stops polling, and the scripted message after it is ne
 })
 
 test('receive: a 409 registers again and polling goes on', async ($: Engine, on) => {
-  const { log, submitted, clock } = fake(on, { waits: ['conflict', { status: 'messages', messages: [REQ] }] })
+  const { log, submitted, clock } = fake(on, { waits: ['conflict', { status: 'messages', messages: [MSG] }] })
   await $.session.start(START)
   await clock.settle()
   expect(log.filter(x => x === 'register').length).toBe(2)
   expect(submitted.length).toBe(1)
 })
 
-test('an answer given only in the turn text is sent back as a reply to its request when the turn ends', async ($: Engine, on) => {
-  const { reqs, submitted, clock } = fake(on, { peers: [AGY], waits: [{ status: 'messages', messages: [REQ, NOTE] }] })
-  await $.session.start(START)
-  await clock.settle()
-  // A header the mod did not deliver (typed or quoted by a peer) answers nothing.
-  await $.turn.start({ text: '[agent-bridge] claude-b · request · msg_fake', turnId: 'turn-0' })
-  await $.turn.complete(completion('turn-0', 'not for claude-b'))
-  await clock.settle()
-  expect(messagesPosted(reqs)).toEqual([])
-  await $.turn.start({ text: submitted[0]!, turnId: 'turn-1' }) // the engine starts a turn with the submitted text
-  expect(await $.turn.complete(completion('turn-1', 'my answer'))).toEqual({ text: 'my answer' }) // result passes through
-  await clock.settle()
-  expect(messagesPosted(reqs)).toEqual([{ from: SELF, to: 'agy-lead', body: 'my answer', kind: 'reply', reply_to: 'msg_req' }]) // the notice is not a request
-  await $.turn.complete(completion('turn-1', 'again')) // the turn is forgotten: a second end answers nothing
-  await $.turn.start({ text: submitted[0]!, turnId: 'turn-2' }) // the same header again: the request is answered now
-  await $.turn.complete(completion('turn-2', 'again'))
-  await clock.settle()
-  expect(messagesPosted(reqs).length).toBe(1)
-  await $.session.send({ to: 'agy-lead', text: 'follow-up', origin: { kind: 'model' } }) // the request is replied: a later send is no reply
-  await clock.settle()
-  expect(messagesPosted(reqs)[1]).toEqual({ from: SELF, to: 'agy-lead', body: 'follow-up', kind: 'request' })
-})
-
-test('a request the model already answered with SendMessage is not answered again when the turn ends', async ($: Engine, on) => {
-  const { reqs, submitted, clock } = fake(on, { peers: [AGY], waits: [{ status: 'messages', messages: [REQ] }] })
-  await $.session.start(START)
-  await clock.settle()
-  await $.turn.start({ text: submitted[0]!, turnId: 'turn-1' })
-  const sent = await $.session.send({ to: 'agy-lead', text: 'sent via SendMessage', origin: { kind: 'model' } })
-  expect(await $.turn.complete(completion('turn-1', 'the same answer, in text'))).toEqual({ text: 'the same answer, in text' })
-  await clock.settle()
-  expect(sent).toEqual({ isDelivered: true })
-  expect(messagesPosted(reqs)).toEqual([{ from: SELF, to: 'agy-lead', body: 'sent via SendMessage', kind: 'reply', reply_to: 'msg_req' }])
-})
-
 test('ui.render: Bridge deliveries draw as peer mail (compact & expanded); user prompts pass through', async ($: Engine, on) => {
   fake(on)
-  const text = '[agent-bridge] agy-lead · request · msg_1\nfirst line\nsecond line'
+  const text = '[agent-bridge] agy-lead · msg_1\nfirst line\nsecond line'
   const userRow = await $.ui.render({
     surface: 'terminal',
     component: 'UserMessage',
@@ -358,7 +320,7 @@ test('resume: session.end(resume) + classic.SessionStart(resume) rebinds peer & 
   await $.session.end({ reason: 'resume', sessionId: ME, resume: { id: ME } })
   setSession(RESUMED)
   setFile('/cfg/sessions/102.json', JSON.stringify({ sessionId: RESUMED, name: 'app-lead', pid: 102 }))
-  pushWait({ status: 'messages', messages: [REQ] })
+  pushWait({ status: 'messages', messages: [MSG] })
   await $.classic.SessionStart({ source: 'resume', cwd: CWD, session_id: RESUMED, transcript_path: '/t.jsonl' })
   await clock.settle()
 
@@ -373,7 +335,7 @@ test('rename / delayed registry write: receive detects updated nativeName after 
   const f = fake(on, {
     env: { CLAUDE_CONFIG_DIR: '/cfg' },
     files: { '/cfg/sessions/102.json': JSON.stringify({ sessionId: ME, name: 'temp-01', pid: 102 }) },
-    waits: [{ status: 'timeout', messages: [] }, { status: 'messages', messages: [REQ] }],
+    waits: [{ status: 'timeout', messages: [] }, { status: 'messages', messages: [MSG] }],
     onWait(url) {
       if (url.includes('/api/peers/temp-01/wait')) {
         f.setFile('/cfg/sessions/102.json', JSON.stringify({ sessionId: ME, name: 'renamed-leader', pid: 102 }))
@@ -389,35 +351,45 @@ test('rename / delayed registry write: receive detects updated nativeName after 
 
 test('relay: a message the Bridge hands over for another Claude session is sent natively, then acked as that peer', async ($: Engine, on) => {
   const { reqs, log, sent, sentTexts: texts, submitted, clock } = fake(on, {
-    waits: [{ status: 'messages', messages: [], relay: [{ peer: 'claude-b', handle: 'sess-b', message: REQ }] }],
+    waits: [{ status: 'messages', messages: [], relay: [{ peer: 'claude-b', handle: 'sess-b', message: MSG }] }],
   })
   await $.session.start(START)
   await clock.settle()
   expect(reqs.find(r => r.url.includes('/wait?'))!.url).toContain('relay=1')
   expect(sent.length).toBe(1)
-  expect(texts).toEqual(['[agent-bridge] agy-lead · request · msg_req\nplease check the schema\nrefs: docs/a.md, docs/b.md\n[reply to Bridge peer agy-lead, not the relaying session]'])
+  expect(texts).toEqual(['[agent-bridge] agy-lead · msg_req\nplease check the schema\nrefs: docs/a.md, docs/b.md\n[reply to Bridge peer agy-lead, not the relaying session]'])
   expect(submitted).toEqual([]) // not this session's message
   expect(log).toContain('ack:msg_req')
   expect(reqs.filter(r => r.url.endsWith('/ack')).map(r => r.body)).toEqual([{ peer: 'claude-b' }])
   expect(messagesPosted(reqs)).toEqual([]) // the relay's own send is not observed as traffic
 })
 
-test('relay: a forwarded request received from a session is remembered, so a SendMessage answer carries reply_to', async ($: Engine, on) => {
+test('relay: a forwarded message received from a session is remembered, so a SendMessage answer carries reply_to', async ($: Engine, on) => {
   const { reqs, clock } = fake(on, { peers: [AGY] })
   on('session.receive', (_, e) => ({ text: e.text }))
   await $.session.start(START)
   await clock.settle()
-  await $.session.receive({ origin: { kind: 'peer', plugin: 'agent-bridge' }, text: '[agent-bridge] agy-lead · request · msg_fwd\nplease look' })
+  await $.session.receive({ origin: { kind: 'peer', plugin: 'agent-bridge' }, text: '[agent-bridge] agy-lead · msg_fwd\nplease look' })
   await $.session.send({ to: 'agy-lead', text: 'looked', origin: { kind: 'model' } })
   await clock.settle()
-  expect(messagesPosted(reqs)).toEqual([{ from: SELF, to: 'agy-lead', body: 'looked', kind: 'reply', reply_to: 'msg_fwd' }])
+  expect(messagesPosted(reqs)).toEqual([{ from: SELF, to: 'agy-lead', body: 'looked', reply_to: 'msg_fwd' }])
+})
+
+test('ui.render: an envelope with the retired kind word still parses', async ($: Engine, on) => {
+  fake(on)
+  const row = await $.ui.render({
+    surface: 'terminal', component: 'UserMessage', requestId: 'r6',
+    props: { text: '[agent-bridge] agy-lead · request · msg_old\nold form', origin: { kind: 'peer' }, isExpanded: true },
+  })
+  expect(JSON.stringify(row)).toContain('Message from agy-lead')
+  expect(JSON.stringify(row)).toContain('msg_old')
 })
 
 test('ui.render: a forwarded Bridge message (origin peer) draws as a message from the Bridge sender', async ($: Engine, on) => {
   fake(on)
   const row = await $.ui.render({
     surface: 'terminal', component: 'UserMessage', requestId: 'r4',
-    props: { text: '[agent-bridge] agy-lead · notice · msg_2\nhello', origin: { kind: 'peer' }, isExpanded: false },
+    props: { text: '[agent-bridge] agy-lead · msg_2\nhello', origin: { kind: 'peer' }, isExpanded: false },
   })
   expect(JSON.stringify(row)).toContain('Message from agy-lead')
   const plain = await $.ui.render({
@@ -430,7 +402,7 @@ test('ui.render: a forwarded Bridge message (origin peer) draws as a message fro
 test('relay session: registers as the relay, waits relay=only, forwards, never prompts itself and takes no inbound', async ($: Engine, on) => {
   const { reqs, submitted, sent, clock } = fake(on, {
     env: { AGENT_BRIDGE_RELAY_ONLY: '1' },
-    waits: [{ status: 'messages', messages: [NOTE], relay: [{ peer: 'claude-b', handle: 'sess-b', message: REQ }] }],
+    waits: [{ status: 'messages', messages: [NOTE], relay: [{ peer: 'claude-b', handle: 'sess-b', message: MSG }] }],
   })
   on('session.receive', (_, e) => ({ text: e.text }))
   await $.session.start(START)

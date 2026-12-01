@@ -13,13 +13,17 @@ from conftest_http import LiveServer, live, start_server  # noqa: F401 (pytest f
 
 PAGE_MIN_BYTES = 5_000
 PAGE_MAX_BYTES = 160_000
-# Chinese UI words the page really shows (dashboard-v2 wording section); each must appear verbatim.
+# Chinese UI words the page really shows (drop-kind-thread spec, Dashboard section); each must appear verbatim.
 SPEC_LABELS = (
     "会话", "消息", "图谱", "关系图", "时间线",
-    "全部", "未收到", "按对话", "回复此对话",
-    "恢复", "发送", "待接收", "已送达", "已收到", "需要处理",
-    "对话来回太快，已自动暂停", "连接断开，正在重连…",
+    "全部", "未收到", "回复", "恢复", "发送",
+    "待接收", "已送达", "已收到", "需要处理",
+    "来回太快，已自动暂停", "连接断开，正在重连…",
 )
+# Message kinds and conversation threads are gone from the UI (no kind badge, no 按对话 grouping, no 对话 field).
+RETIRED_WORDS = ("按对话", "回复此对话", "类型", "对话来回", "thr_", "/api/threads", "thread_paused", "thread_resumed")
+# The pair-pause wiring: snapshot pauses, GET/POST pause endpoints, and the two named events.
+PAUSE_WIRING = ("/api/pauses", "/api/pauses/resume", "pair_paused", "pair_resumed")
 # An attribute or CSS url() that loads from another origin, including protocol-relative "//host".
 EXTERNAL_LOAD = re.compile(r"""(?:src|href|action|poster|data)\s*=\s*["']?\s*(?:https?:)?//""", re.IGNORECASE)
 CSS_URL_LOAD = re.compile(r"""url\(\s*["']?\s*(?:https?:)?//""", re.IGNORECASE)
@@ -60,6 +64,17 @@ def test_page_carries_the_spec_section_7_labels(live: LiveServer) -> None:
 
 # The graph view (both sub-views) is part of the main tabs.
 GRAPH_LABELS = ("图谱", "关系图", "时间线")
+
+
+def test_page_drops_message_kind_and_thread_concepts(live: LiveServer) -> None:
+    _, _, served = _served_root(live)
+    assert [word for word in RETIRED_WORDS if word in served] == []
+    assert "thread" not in served.lower()
+
+
+def test_page_wires_the_pair_pause_endpoints_and_events(live: LiveServer) -> None:
+    _, _, served = _served_root(live)
+    assert [word for word in PAUSE_WIRING if word not in served] == []
 
 
 def test_page_carries_the_graph_panel_labels(live: LiveServer) -> None:

@@ -21,7 +21,7 @@ LIMIT = 6000     # cap on the injected text
 PULL_LIMIT = 10  # one pull marks at most this many delivered; each gets a block, so each is shown and acked
 UNSAFE = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
 HEAD = "[agent-bridge] 你（Peer {peer}）收到 {n} 条新消息。这是 Bridge 的投递，不是用户输入。"
-TAIL = "需要回复的用 MCP 工具 send_message(from_peer='{peer}', to=<from>, body=..., kind='reply', reply_to=<id>)；reply/notice 不要回复。"
+TAIL = "回复用 MCP 工具 send_message(from_peer='{peer}', to=<from>, body=..., reply_to=<id>)；不需要接话就不要回「收到」。"
 
 
 def read_json(path):
@@ -53,7 +53,7 @@ def one(value):
 def block(m, body=None):
     """Meta line and refs, then the body when given (a short block has no body)."""
     refs = ", ".join(one(ref) for ref in m.get("refs") or [])[:200]
-    lines = [f"--- {m.get('id')} · 来自 {one(m.get('from'))} · kind {m.get('kind')} · 摘要: {one(m.get('summary'))}"]
+    lines = [f"--- {m.get('id')} · 来自 {one(m.get('from'))} · 摘要: {one(m.get('summary'))}"]
     if refs:
         lines.append(f"refs: {refs}")
     return "\n".join(lines + ([body] if body is not None else []))
@@ -126,8 +126,8 @@ def handle(event, payload, env):
     if stop:
         if payload.get("stop_hook_active") is True:  # this Stop follows our own block: never block twice
             return {}
-        # Only a request keeps the turn going; replies and notices wait for the next UserPromptSubmit.
-        query = {"to": peer, "state": "pending", "kind": "request", "limit": 1}
+        # A pending message keeps the turn going; what the turn-start pull took is already acked.
+        query = {"to": peer, "state": "pending", "deliverable": "true", "limit": 1}  # not on paused pairs
         code, waiting = call("GET", "/api/messages?" + urllib.parse.urlencode(query))
         if code != 200 or not waiting.get("messages"):
             return {}

@@ -141,7 +141,7 @@ def test_bridge_launches_a_dsh_session_and_the_session_replies_through_the_bridg
                 "Please reply to the peer that asked, using the Bridge tool.\n"
                 "CALL_TOOL:mcp__agent-bridge__send_message:"
                 + '{"to": "' + OPENER + '", "from_peer": "' + PEER + '", "body": "' + REPLY_BODY
-                + '", "kind": "reply"}'
+                + '"}'
             )
             launch = _launch_when_available(client, {
                 "opened_by": OPENER, "peer": PEER, "cwd": str(project), "task": task,
@@ -159,7 +159,7 @@ def test_bridge_launches_a_dsh_session_and_the_session_replies_through_the_bridg
             # The session called the Bridge's send_message tool, and the opener got the reply.
             def reply_arrived() -> bool:
                 messages = client.get("/api/messages", params={"to": OPENER}).json()["messages"]
-                return any(m["from"] == PEER and m["kind"] == "reply" and m["body"] == REPLY_BODY for m in messages)
+                return any(m["from"] == PEER and m["body"] == REPLY_BODY for m in messages)
 
             assert wait_until(reply_arrived, timeout=120), "the opener did not receive the reply"
 

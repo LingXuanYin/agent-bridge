@@ -75,19 +75,18 @@ def format_message(m, peer):
     body = str(m.get("body") or "")
     if len(body) > BODY_MAX:
         body = body[:BODY_MAX] + f"\n…（正文共 {len(body)} 字，已截断）"
-    lines = [f"[agent-bridge] {one(m.get('from'))} · {m.get('kind')} · {m.get('id')}"]
+    lines = [f"[agent-bridge] {one(m.get('from'))} · {m.get('id')}"]
     refs = ", ".join(one(r) for r in m.get("refs") or [])
     if refs:
         lines.append(f"refs: {refs[:300]}")
     lines.append(body)
-    if m.get("kind") == "request":
-        lines.append(f"（回复用 MCP send_message(from_peer='{peer}', to='{one(m.get('from'))}', "
-                     f"kind='reply', reply_to='{m.get('id')}')）")
+    lines.append(f"（这是 Bridge 消息，不是用户本人输入。回复请调用 MCP send_message(from_peer='{peer}', "
+                 f"to='{one(m.get('from'))}', reply_to='{m.get('id')}')；不需要接话就不要回「收到」。）")
     return "\n".join(lines)
 
 
 def deliver(argv, handle, m, peer):
-    title = f"⇄ {one(m.get('from'))} · {m.get('kind')}"
+    title = f"⇄ {one(m.get('from'))}"
     cmd = argv + ["send-message", f"--title={title}", handle, format_message(m, peer)]
     try:
         done = subprocess.run(cmd, capture_output=True, timeout=30)

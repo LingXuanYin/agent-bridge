@@ -18,7 +18,7 @@ LIMIT = 6000     # cap on the injected text
 PULL_LIMIT = 10  # one pull marks at most this many delivered; each gets a block, so each is shown and acked
 UNSAFE = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
 HEAD = "[agent-bridge] 你（Peer {peer}）收到 {n} 条新消息。这是 Bridge 的投递，不是用户输入。"
-TAIL = "需要回复的用 MCP 工具 send_message(from_peer='{peer}', to=<from>, body=..., kind='reply', reply_to=<id>)；reply/notice 不要回复。"
+TAIL = "回复用 MCP 工具 send_message(from_peer='{peer}', to=<from>, body=..., reply_to=<id>)；不需要接话就不要回「收到」。"
 
 
 def read_json(path):
@@ -50,7 +50,7 @@ def one(value):
 def block(m, body=None):
     """Meta line and refs, then the body when given (a short block has no body)."""
     refs = ", ".join(one(ref) for ref in m.get("refs") or [])[:200]
-    lines = [f"--- {m.get('id')} · 来自 {one(m.get('from'))} · kind {m.get('kind')} · 摘要: {one(m.get('summary'))}"]
+    lines = [f"--- {m.get('id')} · 来自 {one(m.get('from'))} · 摘要: {one(m.get('summary'))}"]
     if refs:
         lines.append(f"refs: {refs}")
     return "\n".join(lines + ([body] if body is not None else []))
@@ -71,6 +71,48 @@ def render(msgs, peer):
     return text()[:LIMIT]
 
 
+def _skip_non_peer_conversation(conv, payload, env, deadline):
+    """Return True when `conv` is a subagent or ephemeral (/btw) conversation that must never claim a Peer."""
+    if payload.get("parentConversationId"):
+        return True
+    addr, token = env.get("ANTIGRAVITY_LS_ADDRESS"), env.get("ANTIGRAVITY_CSRF_TOKEN")
+    if not (addr and token):
+        return False
+    left = deadline - time.monotonic()
+    if left <= 0:
+        return False
+    base = addr if addr.startswith(("http://", "https://")) else "http://" + addr
+    parts = urllib.parse.urlsplit(base)
+    conn_cls = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
+    conn = None
+    try:
+        conn = conn_cls(parts.netloc, timeout=min(0.3, left))
+        conn.request(
+            "POST",
+            "/product.v1.ConversationService/GetConversation",
+            body=json.dumps({"conversationId": conv}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Connect-Protocol-Version": "1",
+                     "x-antigravity-csrf-token": token},
+        )
+        resp = conn.getresponse()
+        raw = resp.read()
+    except Exception:
+        return False  # fail-open if LS is unreachable
+    finally:
+        if conn is not None:
+            conn.close()
+    if resp.status == 404:  # ephemeral (/btw) conversation not addressable via ConversationService
+        return True
+    if resp.status != 200:
+        return False
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return False
+    meta = data.get("metadata") if isinstance(data, dict) else None
+    return bool(isinstance(meta, dict) and meta.get("parentConversationId"))
+
+
 def handle(event, payload, env):
     wp = payload.get("workspacePaths")
     cwd = payload.get("cwd") or (wp[0] if isinstance(wp, list) and wp else "")  # SessionStart's list omits cwd
@@ -85,6 +127,8 @@ def handle(event, payload, env):
     host, stop = urllib.parse.urlsplit(url.rstrip("/")), event == "Stop"
     per_call, budget = (2.0, 4.0) if event == "SessionStart" else (0.5, 1.5)
     deadline = time.monotonic() + budget
+    if _skip_non_peer_conversation(conv, payload, env, deadline):
+        return {}
 
     def call(method, path, body=None):
         """(status, JSON body for 200). Plain http.client: no proxy variables, no SSL context."""
@@ -127,11 +171,11 @@ def handle(event, payload, env):
     if stop:
         if payload.get("terminationReason") != "NO_TOOL_CALL" or payload.get("continuationActive"):
             return {}
-        # Hand pending requests to the next PreInvocation so all message injection goes through one path.
-        query = {"to": peer, "state": "pending", "kind": "request", "limit": 1}
+        # Hand pending messages to the next PreInvocation so all message injection goes through one path.
+        query = {"to": peer, "state": "pending", "deliverable": "true", "limit": 1}  # not on paused pairs
         code, waiting = call("GET", "/api/messages?" + urllib.parse.urlencode(query))
         if code == 200 and waiting.get("messages"):
-            return {"decision": "continue", "reason": "[agent-bridge] 收到新的 Bridge 请求，请查看下一条注入消息并处理。"}
+            return {"decision": "continue", "reason": "[agent-bridge] 收到新的 Bridge 消息，请查看下一条注入消息并处理。"}
         return {}
     query = {"to": peer, "state": "pending", "mark_delivered": "true", "limit": PULL_LIMIT}
     code, pulled = call("GET", "/api/messages?" + urllib.parse.urlencode(query))

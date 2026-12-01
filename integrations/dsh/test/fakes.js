@@ -223,7 +223,7 @@ export async function startFakeBridge({ launcher = true, waitHoldMs = 300 } = {}
     send(message) {
       const queue = queues.get(message.to) ?? []
       queues.set(message.to, queue)
-      queue.push({ kind: 'request', thread: null, reply_to: null, ...message })
+      queue.push({ reply_to: null, ...message })
       deliverWaiting(message.to)
     },
     /** Queue a launch request for the next launcher long-poll. */

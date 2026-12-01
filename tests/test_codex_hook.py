@@ -70,8 +70,8 @@ def injected(data: dict, event: str) -> str:
     return data["hookSpecificOutput"]["additionalContext"]
 
 
-def send(client, to, body="hello", kind="request", summary=None) -> str:
-    fields = {"from": "human", "to": to, "body": body, "kind": kind}
+def send(client, to, body="hello", summary=None) -> str:
+    fields = {"from": "human", "to": to, "body": body}
     if summary is not None:
         fields["summary"] = summary
     response = client.post("/api/messages", json=fields)
@@ -114,9 +114,9 @@ def test_session_start_registers_the_session_and_injects_then_acks(live, workspa
 
 def test_user_prompt_submit_injects_a_reply_and_acks_it(live, workspace):
     with live.client() as client:
-        msg_id = send(client, PEER, "这是一条 reply", kind="reply")  # injected like any message, never answered
+        msg_id = send(client, PEER, "这是一条消息")
         text = injected(hook_json(run_hook("UserPromptSubmit", workspace, live.base_url)), "UserPromptSubmit")
-        assert msg_id in text and "kind reply" in text
+        assert msg_id in text and "来自 human" in text and "kind" not in text
         row = peer_row(client)
         assert (row["handle"], row["status"], row["runtime"]) == (SESSION, "busy", "codex")
         assert delivery_state(client, msg_id) == "acked"
@@ -140,15 +140,6 @@ def test_stop_with_stop_hook_active_never_blocks_twice(live, workspace):
         data = hook_json(run_hook("Stop", workspace, live.base_url, stop_hook_active=True))
         assert data == {}
         assert delivery_state(client, msg_id) == "pending"
-
-
-def test_stop_with_only_a_reply_pending_stays_quiet_and_the_next_prompt_gets_it(live, workspace):
-    with live.client() as client:
-        msg_id = send(client, PEER, "just a reply", kind="reply")
-        assert hook_json(run_hook("Stop", workspace, live.base_url)) == {}
-        assert delivery_state(client, msg_id) == "pending"
-        text = injected(hook_json(run_hook("UserPromptSubmit", workspace, live.base_url)), "UserPromptSubmit")
-        assert msg_id in text and delivery_state(client, msg_id) == "acked"
 
 
 @pytest.mark.parametrize("event", EVENTS)

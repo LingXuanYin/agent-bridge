@@ -53,22 +53,20 @@ describe('pure helpers', () => {
     assert.equal(defaultPeerName('abc', 'dsh'), 'dsh-abc')
   })
 
-  it('formats a request with a reply hint that names the peer, sender, thread and message', () => {
-    const text = formatBridgeMessage({ id: 'msg_1', from: 'agy-lead', kind: 'request', body: 'please check', thread: 't1' }, PEER_A)
-    assert.match(text, /^\[agent-bridge\] agy-lead · request · msg_1\nplease check\n\n/)
+  it('formats a message with a reply hint that names the peer, sender and message', () => {
+    const text = formatBridgeMessage({ id: 'msg_1', from: 'agy-lead', body: 'please check' }, PEER_A)
+    assert.match(text, /^\[agent-bridge\] agy-lead · msg_1\nplease check\n\n/)
     assert.match(text, /from_peer="dsh-abcdef12"/)
     assert.match(text, /to="agy-lead"/)
-    assert.match(text, /thread="t1"/)
     assert.match(text, /reply_to="msg_1"/)
-    assert.match(text, /kind="reply"/)
     assert.match(text, /mcp__agent-bridge__send_message/)
+    assert.doesNotMatch(text, /kind|thread/)
   })
 
-  it('omits the thread field and the reply hint when there is no reply to make', () => {
-    const plain = formatBridgeMessage({ id: 'msg_2', from: 'a', kind: 'request', body: 'x', thread: null }, PEER_A)
-    assert.doesNotMatch(plain, /thread=/)
-    const notice = formatBridgeMessage({ id: 'msg_3', from: 'bridge', kind: 'notice', body: 'peer went offline' }, PEER_A)
-    assert.equal(notice, '[agent-bridge] bridge · notice · msg_3\npeer went offline')
+  it('gives every message the same hint, which allows staying silent', () => {
+    const notice = formatBridgeMessage({ id: 'msg_3', from: 'bridge', body: 'peer went offline' }, PEER_A)
+    assert.match(notice, /^\[agent-bridge\] bridge · msg_3\npeer went offline\n\n/)
+    assert.match(notice, /不需要接话就不要回「收到」/)
   })
 
   it('names the Bridge MCP tools in the identity text', () => {
@@ -146,12 +144,12 @@ describe('plugin', () => {
     await setup()
     const agent = ctx.addAgent({ id: SESSION_A, cwd: '/tmp', status: 'running' })
     await waitFor(() => bridge.log.registers.length === 1)
-    bridge.send({ id: 'msg_42', from: 'agy-lead', to: PEER_A, kind: 'request', body: 'run the checks', thread: 'thr_1' })
+    bridge.send({ id: 'msg_42', from: 'agy-lead', to: PEER_A, body: 'run the checks' })
     await waitFor(() => agent.followups.length === 1, { message: 'message not delivered' })
     const message = agent.followups[0]
     assert.equal(message.role, 'user')
     assert.equal(message.content[0].type, 'text')
-    assert.match(message.content[0].text, /^\[agent-bridge\] agy-lead · request · msg_42\nrun the checks/)
+    assert.match(message.content[0].text, /^\[agent-bridge\] agy-lead · msg_42\nrun the checks/)
     assert.match(message.content[0].text, /from_peer="dsh-abcdef12"/)
     assert.deepEqual(message.source, { kind: 'agent-bridge', form: 'relay', from: 'agy-lead', messageId: 'msg_42' })
     await waitFor(() => bridge.log.acks.length === 1, { message: 'message not acked' })

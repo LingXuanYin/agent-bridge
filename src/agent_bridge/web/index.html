@@ -91,12 +91,6 @@ svg{display:block}
 .chip-b[aria-pressed="true"]{background:var(--raised);border-color:var(--line-strong);color:var(--text)}
 .check{display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:var(--text-2);white-space:nowrap;cursor:pointer;user-select:none}
 .check input{margin:0}
-.switch{display:inline-flex;align-items:center;gap:8px;height:28px;padding:0 4px;font-size:13px;color:var(--text-2);white-space:nowrap;flex:0 0 auto}
-.switch:hover{color:var(--text)}
-.track{position:relative;width:28px;height:16px;border-radius:999px;background:var(--line-strong);transition:background-color 140ms ease-out}
-.knob{position:absolute;top:2px;left:2px;width:12px;height:12px;border-radius:50%;background:var(--surface);transition:transform 140ms ease-out}
-.switch[aria-checked="true"] .track{background:var(--ink)}
-.switch[aria-checked="true"] .knob{transform:translateX(12px);background:var(--on-ink)}
 .search{position:relative;display:flex;align-items:center;min-width:0}
 .search > svg{position:absolute;left:9px;width:13px;height:13px;color:var(--text-3);pointer-events:none}
 .search input{width:100%;height:32px;padding:0 10px 0 30px;border:1px solid var(--line);border-radius:6px;background:var(--bg);font-size:13px;color:var(--text);transition:border-color 140ms ease-out}
@@ -113,7 +107,7 @@ svg{display:block}
 .side{min-height:0;display:flex;flex-direction:column;background:var(--surface);border-right:1px solid var(--line)}
 .side-pane{flex:1 1 auto;min-height:0;display:flex;flex-direction:column}
 .side-tools{display:flex;flex-direction:column;gap:8px;padding:12px 12px 8px}
-.chips{display:flex;align-items:center;gap:3px;min-width:0}
+.chips{display:flex;flex-wrap:wrap;align-items:center;gap:4px 3px;min-width:0}
 .chips .chip-b:last-child{margin-left:auto}
 .peers{flex:1 1 auto;min-height:0;overflow-y:auto;padding:0 8px 12px}
 .grp-head{display:flex;align-items:center;gap:6px;width:100%;height:30px;padding:0 8px;margin-top:4px;font-size:12px;font-weight:500;color:var(--text-3);text-align:left;white-space:nowrap}
@@ -131,7 +125,6 @@ svg{display:block}
 .dlv-sum{display:inline-flex;align-items:center;flex-wrap:wrap;gap:4px 6px;font-size:12px;color:var(--text-2)}
 .dlv-n{color:var(--text)}
 .dlv-sep{color:var(--text-3)}
-.tg-who{min-width:0;flex:0 1 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;color:var(--text-2)}
 .g-empty-state{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);display:flex;flex-direction:column;align-items:center;gap:12px;text-align:center;color:var(--text-2);font-size:14px;white-space:nowrap}
 .g-empty-state p{margin:0}
 .dot{width:8px;height:8px;border-radius:50%;flex:0 0 auto;background:var(--text-3)}
@@ -180,7 +173,6 @@ svg{display:block}
 .route .to{font-weight:500;color:var(--text-2)}
 .route .arr{color:var(--text-3);font-weight:400}
 .from-dot{width:8px;height:8px;border-radius:50%;flex:0 0 auto;background:var(--rt,var(--rt-other))}
-.kind{flex:0 0 auto;font-family:var(--mono);font-size:11px;line-height:18px;padding:0 6px;border-radius:4px;border:1px solid var(--line);color:var(--text-2);white-space:nowrap}
 .flag{flex:0 0 auto;font-size:11px;line-height:18px;padding:0 6px;border-radius:4px;color:var(--danger);background:color-mix(in srgb,var(--danger) 12%,transparent);white-space:nowrap}
 .time{margin-left:auto;flex:0 0 auto;font-family:var(--mono);font-size:12px;color:var(--text-3);white-space:nowrap}
 .summary{margin-top:8px;font-size:14px;font-weight:600;color:var(--text);overflow-wrap:anywhere}
@@ -223,17 +215,6 @@ svg{display:block}
 .reply-btn{height:24px;padding:0 8px;border-radius:5px;font-size:12px;color:var(--text-2);border:1px solid var(--line-strong);white-space:nowrap}
 .reply-btn:hover{color:var(--text);background:var(--hover)}
 
-/* thread grouping */
-.tgroup{display:flex;flex-direction:column;gap:12px;min-width:0}
-.tg-head{position:sticky;top:0;z-index:2;display:flex;align-items:center;gap:10px;min-width:0;padding:8px 0;background:var(--bg);border-bottom:1px solid var(--line)}
-.parts{display:inline-flex;align-items:center;flex:0 0 auto}
-.parts i{width:9px;height:9px;border-radius:50%;margin-left:-2px;box-shadow:0 0 0 2px var(--bg);background:var(--rt,var(--rt-other))}
-.parts i:first-child{margin-left:0}
-.tg-meta{font-size:12px;color:var(--text-3);white-space:nowrap}
-.tg-meta-r{margin-left:auto;display:flex;align-items:center;gap:8px;flex:0 0 auto}
-.flag.paused-tag{font-size:11px}
-.tg-body{display:flex;flex-direction:column;gap:12px}
-
 /* composer */
 .composer-wrap{flex:0 0 auto;padding:10px 16px 14px;background:var(--bg)}
 .composer{max-width:760px;margin:0 auto;display:flex;flex-direction:column;gap:8px;min-width:0;padding:10px 12px 8px;border:1px solid var(--line-strong);border-radius:12px;background:var(--surface)}
@@ -243,11 +224,7 @@ svg{display:block}
 .c-field select:hover,.c-field input:hover{border-color:var(--line-strong)}
 .c-field select:focus,.c-field input:focus{outline:none;border-color:var(--text-3)}
 .c-to select{width:150px}
-.c-kind select{width:108px}
-.c-thread{flex:1 1 0;min-width:96px}
-.c-thread input{flex:1 1 auto;width:100%;font-family:var(--mono);font-size:12px}
-.c-thread input::placeholder{font-family:var(--sans);color:var(--text-3)}
-.reply-chip{align-self:flex-start;display:inline-flex;align-items:center;gap:4px;max-width:100%;height:24px;padding:0 2px 0 9px;border-radius:6px;border:1px solid var(--line-strong);background:var(--raised);font-size:12px;color:var(--text-2)}
+.reply-chip{align-self:center;flex:0 1 auto;display:inline-flex;align-items:center;gap:4px;max-width:100%;height:24px;padding:0 2px 0 9px;border-radius:6px;border:1px solid var(--line-strong);background:var(--raised);font-size:12px;color:var(--text-2)}
 .reply-chip span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .reply-chip button{width:18px;height:18px;border-radius:4px;color:var(--text-3);font-size:13px;line-height:18px}
 .reply-chip button:hover{color:var(--text);background:var(--hover)}
@@ -280,9 +257,6 @@ svg{display:block}
 .swim-wrap{flex:1 1 auto;min-height:0;overflow:auto;margin:0 12px 12px;border:1px solid var(--line);border-radius:10px;background:var(--surface)}
 .swim-svg{display:block}
 .lg{display:inline-block;width:9px;height:9px;border-radius:50%}
-.lg.k-request{background:var(--text)}
-.lg.k-reply{background:var(--ok)}
-.lg.k-notice{background:var(--warn)}
 .lg.st-pending{border:1.5px solid var(--text-3);background:var(--surface);box-sizing:border-box}
 .lg.st-delivered{background:var(--warn)}
 .lg.st-acked{background:var(--ok)}
@@ -350,13 +324,7 @@ svg{display:block}
 .sw-col:hover .sw-col-hit{fill:var(--hover)}
 .sw-line{fill:none;stroke-width:1.6;stroke:var(--text-3)}
 .sw-arrow{fill:var(--text-3)}
-.sw-dot{stroke:var(--surface);stroke-width:1.5}
-.sw-dot.k-request{fill:var(--text)}
-.sw-dot.k-reply{fill:var(--ok)}
-.sw-dot.k-notice{fill:var(--warn)}
-.sw-line.k-reply,.sw-arrow.k-reply{stroke:var(--ok);fill:var(--ok)}
-.sw-line.k-notice,.sw-arrow.k-notice{stroke:var(--warn);fill:var(--warn)}
-.sw-line.k-request,.sw-arrow.k-request{stroke:var(--text);fill:var(--text)}
+.sw-dot{fill:var(--text-2);stroke:var(--surface);stroke-width:1.5}
 .sw-state{stroke-width:1.5}
 .sw-state.st-pending{fill:var(--surface);stroke:var(--text-3)}
 .sw-state.st-delivered{fill:var(--warn);stroke:var(--warn)}
@@ -390,23 +358,18 @@ svg{display:block}
 .dr-card .card{border:1px solid var(--line)}
 .dr-card .card-extra{opacity:1}
 .dr-empty{font-size:12.5px;color:var(--text-3)}
-.dr-paused{margin-top:12px;padding:12px;border:1px solid color-mix(in srgb,var(--danger) 40%,transparent);border-radius:10px;background:color-mix(in srgb,var(--danger) 7%,transparent);display:flex;align-items:center;gap:10px;font-size:12.5px;color:var(--text-2)}
-.dr-paused .btn{margin-left:auto}
 .dr-err{margin-top:8px;font-size:12px;color:var(--danger)}
 .side-head{display:flex;align-items:baseline;justify-content:space-between;gap:8px;padding:14px 16px 8px;border-bottom:1px solid var(--line)}
 .side-title{font-size:14px;font-weight:600;color:var(--text)}
 .side-count{font-size:12px;color:var(--text-3);white-space:nowrap}
 .pause-banner{display:flex;align-items:center;gap:12px;max-width:760px;margin:0 auto;padding:10px 12px;border:1px solid color-mix(in srgb,var(--danger) 40%,transparent);border-radius:10px;background:color-mix(in srgb,var(--danger) 7%,transparent);font-size:13px;color:var(--text);min-width:0}
-.pause-text{font-weight:600;white-space:nowrap}
-.pause-sum{min-width:0;flex:1 1 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text-2)}
+.pause-text{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;font-weight:600;white-space:nowrap}
 .pause-banner .btn{flex:0 0 auto}
-.tg-sum{min-width:0;flex:0 1 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;font-weight:600;color:var(--text);cursor:pointer}
-.tg-sum:hover{text-decoration:underline;text-underline-offset:3px}
+.pause-stack{position:sticky;top:-20px;z-index:3;margin:-20px -24px 12px;padding:20px 24px 10px;background:var(--bg);border-bottom:1px solid var(--line)}
+.pause-stack .pause-banner + .pause-banner{margin-top:8px}
 .dlv.stale{color:var(--warn)}
 .dlv.stale i{background:var(--warn)}
 .copy-id{font-family:var(--mono);font-size:11.5px;max-width:100%;overflow-wrap:anywhere;text-align:left}
-.parts i{margin-left:-2px}
-.parts i:first-child{margin-left:0}
 </style>
 </head>
 <body>
@@ -425,7 +388,7 @@ svg{display:block}
     </div>
     <div class="tb-right">
       <span class="tb-stats" id="tb-stats"></span>
-      <button type="button" class="attn" id="attn" hidden title="卡住的对话和等待过久的消息，点击只看这些">需要处理 <span id="attn-n">0</span></button>
+      <button type="button" class="attn" id="attn" hidden title="暂停的来回和等待过久的消息，点击只看这些">需要处理 <span id="attn-n">0</span></button>
       <button type="button" class="icon-btn" id="theme-toggle" aria-label="切换主题" title="切换主题"><svg id="theme-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true"></svg></button>
     </div>
   </header>
@@ -462,7 +425,6 @@ svg{display:block}
             <button type="button" data-scope="all" aria-pressed="true">全部</button>
             <button type="button" data-scope="unacked" aria-pressed="false">未收到</button>
           </div>
-          <button type="button" class="switch" id="grouped" role="switch" aria-checked="false"><span class="track"><span class="knob"></span></span><span>按对话</span></button>
           <label class="search search-sm">
             <svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="7" cy="7" r="4.5" stroke="currentColor" stroke-width="1.5"/><path d="M10.5 10.5L14 14" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
             <input type="search" id="msg-q" placeholder="搜索内容或会话" aria-label="搜索消息" autocomplete="off">
@@ -478,10 +440,8 @@ svg{display:block}
           <form class="composer" id="send" autocomplete="off">
             <div class="c-row">
               <label class="c-field c-to">发给<select id="to" aria-label="发给"></select></label>
-              <label class="c-field c-kind">类型<select id="kind" aria-label="类型"><option value="request">请求</option><option value="reply">回复</option><option value="notice">通知</option></select></label>
-              <label class="c-field c-thread">对话<input id="thread" type="text" placeholder="新对话" aria-label="对话"></label>
-            </div>
             <div class="reply-chip" id="reply-chip" hidden><span id="reply-text"></span><button type="button" id="reply-clear" aria-label="取消回复" title="取消回复">×</button></div>
+            </div>
             <div class="c-input">
               <textarea id="body" rows="2" aria-label="内容" placeholder="输入内容"></textarea>
               <button type="submit" class="btn-ink" id="send-btn">发送</button>
@@ -524,13 +484,10 @@ svg{display:block}
           </div>
           <div class="swim-view" id="swim-view" hidden>
             <div class="swim-legend">
-              <span><i class="lg k-request"></i>请求</span>
-              <span><i class="lg k-reply"></i>回复</span>
-              <span><i class="lg k-notice"></i>通知</span>
               <span><i class="lg st-pending"></i>待接收</span>
               <span><i class="lg st-delivered"></i>已送达</span>
               <span><i class="lg st-acked"></i>已收到</span>
-              <span><i class="lg paused"></i>已暂停的对话</span>
+              <span><i class="lg paused"></i>已暂停的来回</span>
               <span><i class="lg reply-line"></i>回复关系</span>
             </div>
             <div class="swim-wrap" id="swim-wrap">
@@ -564,28 +521,26 @@ svg{display:block}
  
  var Q = new URLSearchParams(window.location.search);
  var EVENT_NAMES = ['snapshot', 'peer_updated', 'peer_rebound', 'message_created',
-  'message_delivered', 'message_acked', 'thread_paused', 'thread_resumed', 'launch_updated'];
+  'message_delivered', 'message_acked', 'pair_paused', 'pair_resumed', 'launch_updated'];
  var STATUS_WORD = { busy: '活跃', idle: '空闲', offline: '离线' };
  var DELIVERY_LABEL = { pending: '待接收', delivered: '已送达', acked: '已收到' };
- var KIND_WORD = { request: '请求', reply: '回复', notice: '通知' };
- var KIND_SHORT = { request: '请求', reply: '回复', notice: '通知' };
  var LAUNCH_WORD = { launched: '已启动', registered: '已注册', timeout: '超时', failed: '失败' };
  var RUNTIME_KEYS = ['antigravity', 'claude', 'codex', 'dsh', 'human'];
- var STREAM_LIMIT = 200, SWIM_LATEST = 24, SWIM_THREAD_MAX = 60, TICK_MS = 30000;
+ var STREAM_LIMIT = 200, SWIM_LATEST = 24, SWIM_FILTER_MAX = 60, TICK_MS = 30000;
  var PEER_DEBOUNCE_MS = 200, RECONNECT_MS = 3000, PULSE_MS = 1400, FLASH_MS = 1800;
  var STALE_MS = 5 * 60 * 1000, DAY_MS = 24 * 60 * 60 * 1000;
  var KEY_VIEW = 'agentBridge.view', KEY_ONLINE = 'agentBridge.peers.onlineOnly';
- var KEY_THEME = 'agentBridge.theme', KEY_GROUPED = 'agentBridge.grouped', KEY_GVIEW = 'agentBridge.graph.view';
+ var KEY_THEME = 'agentBridge.theme', KEY_GVIEW = 'agentBridge.graph.view';
  var KEY_WIN = 'agentBridge.graph.window24h', KEY_OFF = 'agentBridge.graph.offline';
  var G = { R_MIN: 15, R_MAX: 26 };
  var SUN_ICON = '<circle cx="8" cy="8" r="3" stroke="currentColor" stroke-width="1.4"/><path d="M8 1.6v1.5M8 12.9v1.5M1.6 8h1.5M12.9 8h1.5M3.5 3.5l1 1M11.5 11.5l1 1M12.5 3.5l-1 1M4.5 11.5l-1 1" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>';
  var MOON_ICON = '<path d="M12.8 10.2A5.5 5.5 0 0 1 5.8 3.2a5.5 5.5 0 1 0 7 7z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>';
  var state = {
-  peers: [], sessions: [], launches: [], threads: new Map(), messages: [], byId: new Map(),
+  peers: [], sessions: [], launches: [], pauses: new Map(), messages: [], byId: new Map(),
   stats: null, statsOff: false, model: null, gmodel: null, layout: null, xf: null,
   view: storedText(KEY_VIEW) === 'graph' ? 'graph' : 'messages',
   rt: 'all', query: '', mq: '', onlineOnly: storedFlag(KEY_ONLINE, false),
-  groupOpen: { on: true, off: false }, scope: 'all', grouped: storedFlag(KEY_GROUPED, false),
+  groupOpen: { on: true, off: false }, scope: 'all',
   filter: null, drawer: null, drawerKey: '', reply: null, expanded: new Set(), dlvOpen: new Set(), gwinCount: 0,
   follow: true, newSinceFollow: 0, notice: '', noticeTimer: null,
   flashId: null, flashUntil: 0, flashTimer: null,
@@ -604,11 +559,11 @@ svg{display:block}
   peerQ: document.getElementById('peer-q'), onlineOnly: document.getElementById('online-only'),
   peers: document.getElementById('peers'), sideCount: document.getElementById('side-count'),
   viewMessages: document.getElementById('view-messages'), viewGraphBody: document.getElementById('view-graph-section'),
-  scopeBtns: document.querySelectorAll('[data-scope]'), grouped: document.getElementById('grouped'),
+  scopeBtns: document.querySelectorAll('[data-scope]'),
   msgQ: document.getElementById('msg-q'), filters: document.getElementById('filters'),
   wsCount: document.getElementById('ws-count'), stream: document.getElementById('stream'),
   jump: document.getElementById('jump'), form: document.getElementById('send'),
-  to: document.getElementById('to'), kind: document.getElementById('kind'), thread: document.getElementById('thread'),
+  to: document.getElementById('to'),
   body: document.getElementById('body'), sendBtn: document.getElementById('send-btn'),
   sendStatus: document.getElementById('send-status'), replyChip: document.getElementById('reply-chip'),
   replyText: document.getElementById('reply-text'),
@@ -682,26 +637,19 @@ svg{display:block}
   return d.state === 'delivered' && !!d.delivered_at && Date.now() - Date.parse(d.delivered_at) > STALE_MS;
  }
  function isStale(m) { return (m.deliveries || []).some(function (d) { return isStaleDelivery(m, d); }); }
- function pausedThreadIds() { var out = []; state.threads.forEach(function (t) { if (t.paused) out.push(t.thread); }); return out; }
- function attentionCount() { return pausedThreadIds().length + state.messages.filter(isStale).length; }
- function threadSummary(thread) {
-  var first = null;
-  state.messages.some(function (m) { if (m.thread === thread) { first = m; return true; } return false; });
-  if (!first) return '对话';
-  return first.summary || firstLine(first.body) || '（无正文）';
+ function pairKey(a, b) { return a < b ? a + '\u0001' + b : b + '\u0001' + a; }
+function pairOf(m) { return pairKey(m.from, m.to); }
+function isPairPaused(m) {
+  return state.pauses.has(pairOf(m)) && (m.deliveries || []).some(function (d) { return d.state === 'pending'; });
  }
- function participantsOf(list) {
-  var names = [];
-  list.forEach(function (m) { [m.from].concat(recipientsOf(m)).forEach(function (n) { if (n !== '*' && names.indexOf(n) === -1) names.push(n); }); });
-  return names;
- }
+function pairLabel(p) { return displayName(p.a) + ' ↔ ' + displayName(p.b); }
+function attentionCount() { return state.pauses.size + state.messages.filter(isStale).length; }
  function matchesFilter(m) {
   var f = state.filter;
   if (!f) return true;
   if (f.type === 'node') return involves(m, f.name);
   if (f.type === 'edge') return m.from === f.from && recipientsOf(m).indexOf(f.to) !== -1;
-  if (f.type === 'thread') return m.thread === f.thread;
-  if (f.type === 'attention') return isThreadPaused(m.thread) || isStale(m);
+  if (f.type === 'attention') return isPairPaused(m) || isStale(m);
   return true;
  }
  function visibleMessages() {
@@ -790,19 +738,19 @@ svg{display:block}
   var key = names.join('\u0001');
   if (els.to.getAttribute('data-key') === key) return;
   var current = els.to.value;
-  var options = names.map(function (n) { return h('option', { value: n, text: n }); });
+  // No default recipient: a broadcast reaches every session, so it must be an explicit choice.
+  var options = [h('option', { value: '', text: '选择会话…', disabled: 'disabled' })];
+  names.forEach(function (n) { options.push(h('option', { value: n, text: n })); });
   options.push(h('option', { value: '*', text: '所有会话（广播）' }));
   els.to.replaceChildren.apply(els.to, options);
   els.to.setAttribute('data-key', key);
-  els.to.value = (current && (current === '*' || names.indexOf(current) !== -1)) ? current : (names.length ? names[0] : '*');
+  els.to.value = (current && (current === '*' || names.indexOf(current) !== -1)) ? current : '';
  }
  // ---- toolbar, stream
  function renderFilters() {
   var f = state.filter, nodes = [];
   if (f) {
-   var text = f.type === 'node' ? '会话：' + f.name
-    : (f.type === 'edge' ? '会话：' + f.from + ' → ' + f.to
-    : (f.type === 'thread' ? '对话：' + threadSummary(f.thread) : '需要处理'));
+   var text = f.type === 'node' ? '会话：' + f.name : (f.type === 'edge' ? '会话：' + f.from + ' → ' + f.to : '需要处理');
    nodes.push(h('span', { class: 'fchip' }, [h('span', { text: text }), h('button', { type: 'button', 'data-action': 'clear-filter', 'aria-label': '清除筛选', title: '清除筛选', text: '×' })]));
   }
   if (state.notice) nodes.push(h('span', { class: 'count', text: state.notice }));
@@ -816,7 +764,6 @@ svg{display:block}
   setHidden(els.viewMessages, !msgView);
   setHidden(els.viewGraphBody, msgView);
   els.scopeBtns.forEach(function (b) { b.setAttribute('aria-pressed', String(b.getAttribute('data-scope') === state.scope)); });
-  els.grouped.setAttribute('aria-checked', String(state.grouped));
  }
  function setView(v) {
   state.view = v === 'graph' ? 'graph' : 'messages';
@@ -826,7 +773,7 @@ svg{display:block}
  function renderComposerReply() {
   var r = state.reply;
   setHidden(els.replyChip, !r);
-  if (r) els.replyText.textContent = '回复 ' + (r.to ? displayName(r.to) : '（未选定收件人）') + ' · ' + threadSummary(r.thread);
+  if (r) els.replyText.textContent = '回复 ' + displayName(r.target || r.from);
  }
  function emptyBlock() {
   var msg = '还没有消息', sub = '在下方输入框直接发给会话，或发送给所有会话';
@@ -835,11 +782,10 @@ svg{display:block}
   else if (state.scope === 'unacked') { msg = '所有消息都已收到'; sub = ''; }
   return h('div', { class: 'empty-block' }, [h('p', { text: msg }), sub ? h('small', { text: sub }) : null]);
  }
- function pauseBanner(thread) {
+ function pauseBanner(p) {
   return h('div', { class: 'pause-banner', role: 'status' }, [
-   h('span', { class: 'pause-text', text: '对话来回太快，已自动暂停' }),
-   h('span', { class: 'pause-sum', text: threadSummary(thread) }),
-   h('button', { type: 'button', class: 'btn', 'data-action': 'resume', 'data-thread': thread, text: '恢复' })
+   h('span', { class: 'pause-text', text: pairLabel(p) + ' 来回太快，已自动暂停' }),
+   h('button', { type: 'button', class: 'btn', 'data-action': 'resume', 'data-a': p.a, 'data-b': p.b, text: '恢复' })
   ]);
  }
  function deliveryNode(m, d) {
@@ -865,13 +811,12 @@ svg{display:block}
   if (open) list.forEach(function (d) { nodes.push(deliveryNode(m, d)); });
   return nodes;
  }
- function messageCard(m, showThread) {
-  var paused = isThreadPaused(m.thread), flashing = state.flashId === m.id && Date.now() < state.flashUntil;
+ function messageCard(m) {
+  var paused = isPairPaused(m), flashing = state.flashId === m.id && Date.now() < state.flashUntil;
   var fromRt = m.from === 'human' ? 'human' : actorRuntime(m.from);
   var head = h('div', { class: 'card-head' }, [
    h('span', { class: 'from-dot', style: rtStyle(fromRt) }),
    h('span', { class: 'route' }, [h('span', { text: m.from }), h('span', { class: 'arr', text: '→' }), h('span', { class: 'to', text: displayName(m.to) })]),
-   h('span', { class: 'kind', text: KIND_WORD[m.kind] || m.kind }),
    m.priority === 'urgent' ? h('span', { class: 'flag', text: '紧急' }) : null,
    paused ? h('span', { class: 'flag', text: '已暂停' }) : null,
    h('time', { class: 'time', datetime: m.created_at, title: stampTitle(m.created_at), text: msgTime(m.created_at) })
@@ -895,29 +840,11 @@ svg{display:block}
     disabled: parent ? null : 'disabled', text: '↩ 回复的消息'
    }));
   }
-  if (showThread) extra.push(h('button', { type: 'button', class: 'lnk', 'data-action': 'thread', 'data-thread': m.thread, title: '只看这个对话', text: '只看此对话' }));
-  extra.push(h('button', { type: 'button', class: 'reply-btn', 'data-action': 'reply', 'data-id': m.id, text: '回复此对话' }));
+  extra.push(h('button', { type: 'button', class: 'reply-btn', 'data-action': 'reply', 'data-id': m.id, text: '回复' }));
   var foot = deliveryFoot(m, m.deliveries || []);
   foot.push(h('span', { class: 'card-extra' }, extra));
   children.push(h('div', { class: 'card-foot' }, foot));
-  return h('article', { class: 'card' + (paused ? ' paused' : '') + (flashing ? ' flash' : ''), 'data-id': m.id, 'data-thread': m.thread }, children);
- }
- function threadGroup(group) {
-  var info = state.threads.get(group.thread), paused = !!(info && info.paused);
-  var total = info && info.message_count ? info.message_count : group.list.length;
-  var last = group.list[group.list.length - 1];
-  var names = participantsOf(group.list);
-  var who = names.slice(0, 3).map(displayName).join('、') + (names.length > 3 ? ' 等 ' + names.length + ' 个' : '');
-  var head = h('div', { class: 'tg-head' }, [
-   h('span', { class: 'tg-sum', title: '查看对话详情', 'data-action': 'thread-open', 'data-thread': group.thread, text: threadSummary(group.thread) }),
-   h('span', { class: 'tg-who', title: names.map(displayName).join('、'), text: who }),
-   h('span', { class: 'tg-meta', text: '共 ' + total + ' 条 · 最近 ' + hm(last.created_at) }),
-   h('span', { class: 'tg-meta-r' }, [
-    paused ? h('span', { class: 'flag', text: '已暂停' }) : null,
-    paused ? h('button', { type: 'button', class: 'btn', 'data-action': 'resume', 'data-thread': group.thread, text: '恢复' }) : null
-   ])
-  ]);
-  return h('section', { class: 'tgroup' + (paused ? ' paused' : '') }, [head, h('div', { class: 'tg-body' }, group.list.map(function (m) { return messageCard(m, false); }))]);
+  return h('article', { class: 'card' + (paused ? ' paused' : '') + (flashing ? ' flash' : ''), 'data-id': m.id }, children);
  }
  function clampCards(root) {
   root.querySelectorAll('.md[data-id]').forEach(function (el) {
@@ -935,12 +862,11 @@ svg{display:block}
   var msgs = visibleMessages();
   els.wsCount.textContent = msgs.length === state.messages.length ? state.messages.length + ' 条消息' : msgs.length + ' / ' + state.messages.length + ' 条';
   var col = h('div', { class: 'stream-col' });
-  var shown = new Set(msgs.map(function (m) { return m.thread; }));
-  pausedThreadIds().forEach(function (t) { if (shown.has(t)) col.appendChild(pauseBanner(t)); });
+  var banners = []; // every paused pair, even one whose messages left the loaded window: its 恢复 must stay reachable
+  state.pauses.forEach(function (p) { banners.push(pauseBanner(p)); });
   if (!msgs.length) col.appendChild(emptyBlock());
-  else if (state.grouped) groupByThread(msgs).forEach(function (g) { col.appendChild(threadGroup(g)); });
-  else msgs.forEach(function (m) { col.appendChild(messageCard(m, true)); });
-  s.replaceChildren(col);
+  else msgs.forEach(function (m) { col.appendChild(messageCard(m)); });
+  s.replaceChildren.apply(s, banners.length ? [h('div', { class: 'pause-stack' }, banners), col] : [col]);
   clampCards(col);
   s.scrollTop = follow ? s.scrollHeight : top;
   if (follow) state.newSinceFollow = 0;
@@ -1025,34 +951,15 @@ svg{display:block}
    sec
   ];
  }
- function threadDrawer(thread) {
-  var info = state.threads.get(thread), msgs = state.messages.filter(function (m) { return m.thread === thread; });
-  var paused = !!(info && info.paused);
-  var parts = h('span', { class: 'parts' }, participantsOf(msgs).map(function (n) { return h('i', { style: rtStyle(actorRuntime(n)), title: displayName(n) }); }));
-  var wrap = [h('dl', { class: 'kv' }, kvRows([
-   ['参与者', parts],
-   ['消息', msgs.length + ' 条' + (info && info.message_count ? '（共 ' + info.message_count + ' 条）' : '')],
-   ['状态', paused ? '已自动暂停' : '正常'],
-   ['编号', copyValue(thread), 'mono']
-  ]))];
-  if (paused) {
-   wrap.push(h('div', { class: 'dr-paused' }, [
-    h('span', { text: '对话来回太快，已自动暂停' + (info.paused_at ? ' · ' + msgTime(info.paused_at) : '') }),
-    h('button', { type: 'button', class: 'btn', 'data-action': 'resume', 'data-thread': thread, text: '恢复' })
-   ]));
-  }
-  wrap.push(h('div', { class: 'dr-sec' }, [h('h4', { text: '消息' }), msgList(msgs.slice(-30).reverse(), '这个对话里没有消息')]));
-  return wrap;
- }
  function messageDrawer(id) {
   var m = state.byId.get(id);
   if (!m) return [h('div', { class: 'dr-empty', text: '这条消息不在当前窗口内' })];
   return [
-   h('div', { class: 'dr-card' }, [messageCard(m, false)]),
+   h('div', { class: 'dr-card' }, [messageCard(m)]),
    h('dl', { class: 'kv', style: 'margin-top:16px' }, kvRows([
-    ['对话', threadSummary(m.thread)], ['发出', stampTitle(m.created_at)], ['编号', copyValue(m.id), 'mono']
+    ['发出', stampTitle(m.created_at)], ['编号', copyValue(m.id), 'mono']
    ])),
-   h('div', { class: 'dr-actions' }, [h('button', { type: 'button', class: 'btn-ink', 'data-action': 'reply', 'data-id': m.id, text: '回复此对话' })])
+   h('div', { class: 'dr-actions' }, [h('button', { type: 'button', class: 'btn-ink', 'data-action': 'reply', 'data-id': m.id, text: '回复' })])
   ];
  }
  function edgeDrawer(d) {
@@ -1069,7 +976,6 @@ svg{display:block}
   if (!d) { state.drawerKey = ''; return; }
   var kind, title, body;
   if (d.kind === 'peer') { kind = '会话'; title = d.name; body = peerDrawer(d.name); }
-  else if (d.kind === 'thread') { kind = '对话'; title = threadSummary(d.thread); body = threadDrawer(d.thread); }
   else if (d.kind === 'edge') { kind = '连线'; title = d.from + ' → ' + d.to; body = edgeDrawer(d); }
   else {
    var m = state.byId.get(d.id);
@@ -1091,15 +997,13 @@ svg{display:block}
   if (m.from !== 'human' && names.indexOf(m.from) !== -1) target = m.from;
   else if (m.to !== '*' && names.indexOf(m.to) !== -1) target = m.to;
   if (target) els.to.value = target;
-  els.thread.value = '';
-  state.reply = { thread: m.thread, to: target };
-  els.kind.value = 'request';
+  state.reply = { id: m.id, from: m.from, target: target };
   renderComposerReply();
   setSendStatus(target ? '' : '该对象不在会话列表里，请手动选择收件人', !target);
   els.body.focus();
  }
  function targetPeerInComposer(name) {
-  els.to.value = name; els.thread.value = ''; els.kind.value = 'request';
+  els.to.value = name;
   state.reply = null; renderComposerReply();
   setSendStatus('准备发给 ' + name, false);
   els.body.focus();
@@ -1116,18 +1020,19 @@ svg{display:block}
   button.textContent = ok ? '已复制' : '复制失败';
   setTimeout(function () { button.textContent = '复制'; }, 1500);
  }
- async function resumeThread(thread, button) {
+ async function resumePair(a, b, button) {
   if (button) button.disabled = true;
   var err = '';
   try {
-   var res = await fetch('/api/threads/' + encodeURIComponent(thread) + '/resume', { method: 'POST' });
+   var res = await fetch('/api/pauses/resume', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ a: a, b: b }) });
    var data = await readJson(res);
-   if (!res.ok) err = errorText(res, data); else applyThread(data);
+   if (!res.ok) err = errorText(res, data); else applyPause({ a: a, b: b }, false);
   } catch (e) { err = '无法连接 Bridge'; }
   if (err) flashNotice('恢复失败：' + err);
   scheduleRender();
  }
  // ---- filters and selection
+// ---- filters and selection
  function setFilter(next) {
   var same = state.filter && next && JSON.stringify(state.filter) === JSON.stringify(next);
   state.filter = same ? null : next;
@@ -1210,7 +1115,8 @@ svg{display:block}
   else if (name === 'message_created') { if (applyCreated(data)) { if (!state.follow) state.newSinceFollow += 1; scheduleRender(); } schedulePeers(); }
   else if (name === 'message_delivered') { applyDelivered(data); scheduleRender(); }
   else if (name === 'message_acked') { applyAcked(data); scheduleRender(); schedulePeers(); }
-  else if (name === 'thread_paused' || name === 'thread_resumed') { applyThread(data); scheduleRender(); }
+  else if (name === 'pair_paused') { applyPause(data, true); scheduleRender(); }
+  else if (name === 'pair_resumed') { applyPause(data, false); scheduleRender(); }
   else if (name === 'launch_updated') { applyLaunch(data); scheduleRender(); }
  }
  function connect() {
@@ -1234,10 +1140,8 @@ svg{display:block}
   else if (act === 'copy-code') copyCode(t);
   else if (act === 'reply') replyTo(t.getAttribute('data-id'));
   else if (act === 'jump') focusMessage(t.getAttribute('data-id'));
-  else if (act === 'thread') setFilter({ type: 'thread', thread: t.getAttribute('data-thread') });
-  else if (act === 'thread-open') openDrawer({ kind: 'thread', thread: t.getAttribute('data-thread') });
   else if (act === 'expand') { state.expanded.add(t.getAttribute('data-id')); renderStream(); }
-  else if (act === 'resume') resumeThread(t.getAttribute('data-thread'), t);
+  else if (act === 'resume') resumePair(t.getAttribute('data-a'), t.getAttribute('data-b'), t);
   else if (act === 'open-msg') openDrawer({ kind: 'message', id: t.getAttribute('data-id') });
   else if (act === 'dm') targetPeerInComposer(t.getAttribute('data-peer'));
   else if (act === 'clear-filter') clearFilter();
@@ -1335,7 +1239,7 @@ svg{display:block}
   labels.sort(function (x, y) { return (x.sel ? 1 : 0) - (y.sel ? 1 : 0); });
   labels.forEach(function (l) { labelG.appendChild(l.node); });
   active.forEach(function (node) {
-   var related = !filter || filter.type === 'thread' || filter.type === 'attention' ||
+   var related = !filter || filter.type === 'attention' ||
     (filter.type === 'node' && (node.name === filter.name || visEdges.some(function (e) { return (e.from === filter.name && e.to === node.name) || (e.to === filter.name && e.from === node.name); }))) ||
     (filter.type === 'edge' && (node.name === filter.from || node.name === filter.to));
    nodeG.appendChild(nodeGroupPx(node, px.get(node.name), radii.get(node.name), filter, !related));
@@ -1365,15 +1269,12 @@ svg{display:block}
  }
  function edgeLabelLines(e, compact) {
   if (compact) return [{ text: String(e.count) + (e.unacked > 0 ? ' · 未收到 ' + e.unacked : ''), cls: 'g-label-main' + (e.pending > 0 ? ' danger' : (e.unacked > 0 ? ' warn' : '')), px: 10 }];
-  var lines = [{ text: e.count + ' 条' + (kindsText(e) ? ' · ' + kindsText(e) : ''), cls: 'g-label-main', px: 10 }];
+  var lines = [{ text: e.count + ' 条', cls: 'g-label-main', px: 10 }];
   if (e.unacked > 0) lines.push({ text: '未收到 ' + e.unacked, cls: 'g-label-sub' + (e.pending > 0 ? ' danger' : ' warn'), px: 9.5 });
   return lines;
  }
- function kindsText(e) {
-  return ['request', 'reply', 'notice'].filter(function (k) { return e.kinds[k]; }).map(function (k) { return e.kinds[k] + ' ' + KIND_SHORT[k]; }).join(' · ');
- }
  function edgeTitle(e) {
-  var lines = [e.from + ' → ' + e.to, e.count + ' 条消息' + (kindsText(e) ? '（' + kindsText(e) + '）' : '')];
+  var lines = [e.from + ' → ' + e.to, e.count + ' 条消息'];
   if (e.unacked) lines.push('未收到 ' + e.unacked + '（待接收 ' + e.pending + '）');
   lines.push('点击：只看这条连线上的消息');
   return lines.join('\n');
@@ -1389,8 +1290,7 @@ svg{display:block}
  function renderSwimlane() {
   var model = state.model, filter = state.filter;
   var base = state.messages, msgs;
-  if (filter && filter.type === 'thread') msgs = base.filter(function (m) { return m.thread === filter.thread; }).slice(-SWIM_THREAD_MAX);
-  else if (filter) msgs = base.filter(matchesFilter).slice(-SWIM_THREAD_MAX);
+  if (filter) msgs = base.filter(matchesFilter).slice(-SWIM_FILTER_MAX);
   else msgs = base.slice(-SWIM_LATEST);
   var present = new Set();
   msgs.forEach(function (m) { present.add(m.from); recipientsOf(m).forEach(function (r) { present.add(r); }); });
@@ -1422,7 +1322,7 @@ svg{display:block}
   var step = Math.max(1, Math.ceil(56 / colW));
   msgs.forEach(function (m, i) {
    if (i % step === 0) out.push(sv('text', { class: 'sw-time', x: round1(colX(i)), y: TOP - 14, 'text-anchor': 'middle' }, hm(m.created_at)));
-   if (isThreadPaused(m.thread)) out.push(sv('rect', { class: 'sw-paused-band', x: round1(colX(i) - colW / 2 + 1), y: TOP - 4, width: colW - 2, height: bottom - TOP + 8 }));
+   if (isPairPaused(m)) out.push(sv('rect', { class: 'sw-paused-band', x: round1(colX(i) - colW / 2 + 1), y: TOP - 4, width: colW - 2, height: bottom - TOP + 8 }));
   });
   var index = new Map();
   msgs.forEach(function (m, i) { index.set(m.id, i); });
@@ -1438,19 +1338,20 @@ svg{display:block}
    recipientsOf(m).forEach(function (r) {
     if (r === m.from || !laneAt.has(r)) return;
     var yr = laneY(r), dir = yr > ys ? 1 : -1, tip = yr - dir * 6, base = tip - dir * 8;
-    g.appendChild(sv('line', { class: 'sw-line k-' + m.kind, x1: x, y1: ys, x2: x, y2: base }));
-    g.appendChild(sv('polygon', { class: 'sw-arrow k-' + m.kind, points: round1(x) + ',' + round1(tip) + ' ' + round1(x - 4) + ',' + round1(base) + ' ' + round1(x + 4) + ',' + round1(base) }));
+    g.appendChild(sv('line', { class: 'sw-line', x1: x, y1: ys, x2: x, y2: base }));
+    g.appendChild(sv('polygon', { class: 'sw-arrow', points: round1(x) + ',' + round1(tip) + ' ' + round1(x - 4) + ',' + round1(base) + ' ' + round1(x + 4) + ',' + round1(base) }));
     var d = deliveryFor(m, r);
     g.appendChild(sv('circle', { class: 'sw-state st-' + (d ? d.state : 'pending'), cx: round1(x), cy: yr, r: 4.5 }));
    });
-   g.appendChild(sv('circle', { class: 'sw-dot k-' + m.kind, cx: round1(x), cy: ys, r: 5.5 }));
+   g.appendChild(sv('circle', { class: 'sw-dot', cx: round1(x), cy: ys, r: 5.5 }));
    g.appendChild(sv('title', {}, hm(m.created_at) + '  ' + m.from + ' → ' + displayName(m.to) + '\n' + (m.summary || firstLine(m.body)) + '\n点击查看消息'));
    out.push(g);
   });
   var pausedSeen = new Set();
   msgs.forEach(function (m, i) {
-   if (!isThreadPaused(m.thread) || pausedSeen.has(m.thread)) return;
-   pausedSeen.add(m.thread);
+   var pk = pairOf(m);
+   if (!state.pauses.has(pk) || pausedSeen.has(pk)) return;
+   pausedSeen.add(pk);
    out.push(sv('text', { class: 'sw-paused', x: round1(colX(i)), y: bottom + 20, 'text-anchor': 'middle' }, '已暂停'));
   });
   els.swimLayer.replaceChildren.apply(els.swimLayer, out);
@@ -1632,16 +1533,9 @@ svg{display:block}
  }
  function submitComposer(e) {
   e.preventDefault();
-  // The conversation id travels with a reply but is never shown: it is filled in only for the send.
-  var pending = state.reply && !els.thread.value.trim() ? state.reply.thread : null;
-  if (pending) els.thread.value = pending;
-  sendHuman().then(function () {
-   if (pending && els.thread.value === pending) els.thread.value = '';
-   if (!els.body.value && state.reply) { state.reply = null; renderComposerReply(); }
-   autosize();
-  });
+  sendHuman().then(autosize);
  }
- function init() {
+function init() {
   applyTheme(state.theme);
   if (window.matchMedia) {
    var mq = window.matchMedia('(prefers-color-scheme: dark)');
@@ -1666,16 +1560,17 @@ svg{display:block}
   els.scopeBtns.forEach(function (b) {
    b.addEventListener('click', function () { state.scope = b.getAttribute('data-scope'); renderViewSwitch(); showLatest(); });
   });
-  els.grouped.addEventListener('click', function () {
-   state.grouped = !state.grouped;
-   storeText(KEY_GROUPED, state.grouped ? '1' : '0');
-   renderViewSwitch(); renderStream();
-  });
   els.msgQ.addEventListener('input', function () { state.mq = els.msgQ.value; renderStream(); });
   els.stream.addEventListener('scroll', onStreamScroll);
   els.jump.addEventListener('click', showLatest);
+  els.to.addEventListener('change', function () {
+   var r = state.reply;
+   if (!r) return;
+   if (!r.target) { r.target = els.to.value; renderComposerReply(); setSendStatus('', false); }
+   else if (els.to.value !== r.target) { state.reply = null; renderComposerReply(); }
+  });
   document.getElementById('reply-clear').addEventListener('click', function () {
-   state.reply = null; els.thread.value = ''; renderComposerReply(); setSendStatus('', false);
+   state.reply = null; renderComposerReply(); setSendStatus('', false);
   });
   els.form.addEventListener('submit', submitComposer);
   els.body.addEventListener('keydown', function (e) {
@@ -1716,6 +1611,7 @@ svg{display:block}
   renderAll();
   connect();
   refreshLaunches();
+  refreshPauses();
   setInterval(function () { tickSeen(); refreshPeers(); refreshStats(); refreshLaunches(); scheduleRender(); }, TICK_MS);
  }
  function escapeHtml(v) { return String(v).replace(/[&<>"']/g, function (ch) { return ESCAPES[ch]; }); }
@@ -1820,21 +1716,12 @@ svg{display:block}
  }
  function involves(m, name) { return m.from === name || recipientsOf(m).indexOf(name) !== -1; }
  function isUnacked(m) { return (m.deliveries || []).some(function (d) { return d.state !== 'acked'; }); }
- function isThreadPaused(thread) { var t = state.threads.get(thread); return !!(t && t.paused); }
  function summaryIsRedundant(m) {
   var summary = String(m.summary || '').trim();
   if (!summary) return true;
   var body = String(m.body || '').trim();
   var first = body.split('\n').map(function (s) { return s.trim(); }).filter(Boolean)[0] || '';
   return summary === body || summary === first.slice(0, 120);
- }
- function groupByThread(msgs) {
-  var byT = new Map(), lastIdx = new Map();
-  msgs.forEach(function (m, i) { if (!byT.has(m.thread)) byT.set(m.thread, []); byT.get(m.thread).push(m); lastIdx.set(m.thread, i); });
-  var groups = [];
-  byT.forEach(function (list, thread) { groups.push({ thread: thread, list: list, last: lastIdx.get(thread) }); });
-  groups.sort(function (a, b) { return a.last - b.last; });
-  return groups;
  }
  function buildModel(msgs) {
   var peerByName = new Map();
@@ -1857,9 +1744,8 @@ svg{display:block}
    rs.forEach(function (r) {
     if (counts.has(r)) counts.get(r).recv += 1;
     var key = m.from + '\u0001' + r, e = edges.get(key);
-    if (!e) { e = { from: m.from, to: r, count: 0, kinds: {}, pending: 0, unacked: 0, lat: 0, latN: 0 }; edges.set(key, e); }
+    if (!e) { e = { from: m.from, to: r, count: 0, pending: 0, unacked: 0, lat: 0, latN: 0 }; edges.set(key, e); }
     e.count += 1;
-    e.kinds[m.kind] = (e.kinds[m.kind] || 0) + 1;
     var d = deliveryFor(m, r), st = d ? d.state : 'pending';
     if (st === 'pending') e.pending += 1;
     if (st !== 'acked') { e.unacked += 1; unacked += 1; }
@@ -2093,7 +1979,7 @@ svg{display:block}
  function applySnapshot(snap) {
   peerEpoch += 1;
   state.peers = snap.peers || []; state.sessions = snap.claude_sessions || [];
-  state.threads = new Map((snap.threads || []).map(function (t) { return [t.thread, t]; }));
+  state.pauses = pauseMap(snap.pauses);
   state.byId = new Map(); state.messages = [];
   (snap.messages || []).forEach(function (m) { if (m && m.id && !state.byId.has(m.id)) { state.byId.set(m.id, m); state.messages.push(m); } });
   state.stats = snap.stats && typeof snap.stats === 'object' ? snap.stats : null;
@@ -2103,9 +1989,6 @@ svg{display:block}
   if (!m || !m.id || state.byId.has(m.id)) return false;
   state.byId.set(m.id, m); state.messages.push(m);
   while (state.messages.length > STREAM_LIMIT) state.byId.delete(state.messages.shift().id);
-  var t = state.threads.get(m.thread);
-  if (t) { t.message_count = (t.message_count || 0) + 1; t.last_message_at = m.created_at; }
-  else state.threads.set(m.thread, { thread: m.thread, message_count: 1, last_message_at: m.created_at, paused: false, paused_reason: null, paused_at: null });
   var rs = recipientsOf(m), now = Date.now();
   prunePulse(now);
   rs.forEach(function (r) { state.pulse.set(m.from + '\u0001' + r, now + PULSE_MS); });
@@ -2128,7 +2011,27 @@ svg{display:block}
   if (i === -1) state.peers.push(p); else state.peers[i] = p;
   schedulePanels(); scheduleStats();
  }
- function applyThread(t) { if (t && t.thread) state.threads.set(t.thread, t); }
+ function pauseMap(list) {
+  var out = new Map();
+  (list || []).forEach(function (p) {
+   if (p && p.a && p.b) out.set(pairKey(p.a, p.b), { a: p.a, b: p.b, paused_at: p.paused_at || null, paused_reason: p.paused_reason || null });
+  });
+  return out;
+ }
+ function applyPause(p, paused) {
+  if (!p || !p.a || !p.b) return;
+  if (paused) state.pauses.set(pairKey(p.a, p.b), { a: p.a, b: p.b, paused_at: p.paused_at || null, paused_reason: p.paused_reason || null });
+  else state.pauses.delete(pairKey(p.a, p.b));
+ }
+ async function refreshPauses() {
+  try {
+   var res = await fetch('/api/pauses', { cache: 'no-store' });
+   if (!res.ok) return;
+   var data = await readJson(res);
+   if (data && Array.isArray(data.pauses)) { state.pauses = pauseMap(data.pauses); scheduleRender(); }
+  } catch (e) {}
+ }
+
  function scheduleStats() { if (state.statsOff) return; clearTimeout(statsTimer); statsTimer = setTimeout(refreshStats, PEER_DEBOUNCE_MS); }
  async function refreshStats() {
   if (state.statsOff) return;
@@ -2160,9 +2063,9 @@ svg{display:block}
  async function sendHuman() {
   var body = els.body.value;
   if (!body.trim()) { setSendStatus('内容为空，未发送', true); els.body.focus(); return; }
-  var payload = { from: 'human', to: els.to.value, body: body, kind: els.kind.value };
-  var thread = els.thread.value.trim();
-  if (thread) payload.thread = thread;
+  if (!els.to.value) { setSendStatus('先选择发给哪个会话', true); els.to.focus(); return; }
+  var payload = { from: 'human', to: els.to.value, body: body };
+  if (state.reply) payload.reply_to = state.reply.id;
   els.sendBtn.disabled = true; setSendStatus('发送中…', false);
   try {
    var res = await fetch('/api/messages', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
@@ -2170,6 +2073,7 @@ svg{display:block}
    if (!res.ok) { setSendStatus(errorText(res, data), true); return; }
    if (applyCreated(data)) { state.follow = true; state.newSinceFollow = 0; }
    els.body.value = '';
+   state.reply = null; renderComposerReply();
    setSendStatus('已发送给 ' + (payload.to === '*' ? '全体（广播）' : payload.to), false);
    scheduleRender(); schedulePeers();
   } catch (err) { setSendStatus('发送失败：无法连接 Bridge', true); }

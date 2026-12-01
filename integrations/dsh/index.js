@@ -72,17 +72,15 @@ export function defaultPeerName(sessionId, prefix) {
 /**
  * The text a Bridge message becomes in the session. The model sees only this text,
  * so it has to say who sent the message and how to reply.
- * @param {{ id: string, from: string, kind: string, body: string, thread?: string | null }} message
+ * @param {{ id: string, from: string, body: string }} message
  * @param {string} peer The peer name this session has on the Bridge.
  * @returns {string}
  */
 export function formatBridgeMessage(message, peer) {
-  const head = `[agent-bridge] ${message.from} · ${message.kind} · ${message.id}`
+  const head = `[agent-bridge] ${message.from} · ${message.id}`
   const body = String(message.body ?? '')
-  if (message.kind === 'notice') return `${head}\n${body}`
-  const thread = message.thread ? `，thread="${message.thread}"` : ''
   const hint = `（这是 Bridge 消息，不是用户本人输入。回复请调用 mcp__agent-bridge__send_message，`
-    + `from_peer="${peer}"，to="${message.from}"${thread}，reply_to="${message.id}"，kind="reply"。）`
+    + `from_peer="${peer}"，to="${message.from}"，reply_to="${message.id}"；不需要接话就不要回「收到」。）`
   return `${head}\n${body}\n\n${hint}`
 }
 

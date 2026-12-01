@@ -26,7 +26,7 @@ CONV = "conv-main"
 EVENTS = ("SessionStart", "PreInvocation", "Stop")
 
 
-def run_hook(event, workspace, base_url, conv=CONV, **fields):
+def run_hook(event, workspace, base_url, conv=CONV, env_extra=None, **fields):
     """Run the hook the way Antigravity does: payload on stdin (docs' camelCase fields), plugin root as cwd."""
     payload = {
         "conversationId": conv, "workspacePaths": [str(workspace)], "transcriptPath": "",
@@ -41,6 +41,8 @@ def run_hook(event, workspace, base_url, conv=CONV, **fields):
     payload |= fields
     # A bare environment on purpose: the hook must not depend on what the shell exports (proxies, SSL, ...).
     env = {"PATH": os.environ.get("PATH", ""), "AGENT_BRIDGE_URL": base_url}
+    if env_extra:
+        env.update(env_extra)
     return subprocess.run([PYTHON, str(HOOK), event], input=json.dumps(payload).encode("utf-8"),
                           cwd=str(PLUGIN), env=env, capture_output=True, timeout=30)
 
@@ -55,8 +57,8 @@ def injected_text(data: dict) -> str:
     return data["injectSteps"][0]["systemMessage"]["systemMessage"]
 
 
-def send(client, to, body="hello", kind="request", summary=None) -> str:
-    fields = {"from": "human", "to": to, "body": body, "kind": kind}
+def send(client, to, body="hello", summary=None) -> str:
+    fields = {"from": "human", "to": to, "body": body}
     if summary is not None:
         fields["summary"] = summary
     response = client.post("/api/messages", json=fields)
@@ -97,15 +99,15 @@ def test_session_start_registers_injects_nested_and_auto_acks(live, workspace):
         assert delivery_state(client, msg_id) == "acked"
 
 
-def test_pre_invocation_injects_a_reply_and_auto_acks(live, workspace):
+def test_pre_invocation_injects_a_message_and_auto_acks(live, workspace):
     with live.client() as client:
-        msg_id = send(client, PEER, "这是一条 reply", kind="reply")  # injected like any message, never answered
+        msg_id = send(client, PEER, "这是一条消息")
         text = injected_text(hook_json(run_hook("PreInvocation", workspace, live.base_url)))
-        assert msg_id in text and "kind reply" in text
+        assert msg_id in text and "来自 human" in text and "kind" not in text
         assert delivery_state(client, msg_id) == "acked" and peer_row(client)["status"] == "busy"
 
 
-def test_stop_continues_for_a_request_and_the_next_invocation_shows_it(live, workspace):
+def test_stop_continues_for_a_pending_message_and_the_next_invocation_shows_it(live, workspace):
     with live.client() as client:
         register_peer(client, CONV, "busy")
         msg_id = send(client, PEER, "请跑一下测试")
@@ -155,7 +157,7 @@ def test_relay_delivers_app_messages_with_agentapi_and_acks_only_on_success(live
                                                   "workspace": "ws", "meta": {"surface": "app"}})
         assert relay.app_peers(client.get("/api/peers").json()) == {PEER: CONV}
         good = send(client, PEER, "a & b | %PATH% \"quoted\"\nline 2")
-        bad = send(client, PEER, "fail-me", kind="notice")
+        bad = send(client, PEER, "fail-me")
         worker = relay.Worker(PEER, CONV, ["agentapi-exe", "agentapi"])
         worker.start()
         for _ in range(100):
@@ -166,8 +168,8 @@ def test_relay_delivers_app_messages_with_agentapi_and_acks_only_on_success(live
         assert delivery_state(client, good) == "acked"
         assert delivery_state(client, bad) == "delivered"  # agentapi failed: taken but not acked
     cmd = sent[0]
-    assert cmd[:4] == ["agentapi-exe", "agentapi", "send-message", "--title=⇄ human · request"]
-    assert cmd[4] == CONV and cmd[5].startswith(f"[agent-bridge] human · request · {good}")
+    assert cmd[:4] == ["agentapi-exe", "agentapi", "send-message", "--title=⇄ human"]
+    assert cmd[4] == CONV and cmd[5].startswith(f"[agent-bridge] human · {good}")
     assert "a & b | %PATH%" in cmd[5] and "send_message(from_peer='agy-test'" in cmd[5]
 
 
@@ -188,18 +190,15 @@ def test_nothing_new_prints_exactly_an_empty_object(live, workspace, event):
     assert (proc.returncode, proc.stdout, proc.stderr) == (0, b"{}", b"")
 
 
-@pytest.mark.parametrize(("kind", "guard"), [
-    ("request", {"continuationActive": True}),
-    ("request", {"terminationReason": "MAX_INVOCATIONS"}),
-    ("reply", {}),
+@pytest.mark.parametrize("guard", [
+    {"continuationActive": True},
+    {"terminationReason": "MAX_INVOCATIONS"},
 ])
-def test_stop_never_continues_on_a_guard_or_for_a_reply(live, workspace, kind, guard):
+def test_stop_never_continues_on_a_guard(live, workspace, guard):
     with live.client() as client:
-        msg_id = send(client, PEER, "x", kind=kind)
+        msg_id = send(client, PEER, "x")
         assert hook_json(run_hook("Stop", workspace, live.base_url, **guard)) == {}
         assert delivery_state(client, msg_id) == "pending"
-        if kind == "reply":  # the next PreInvocation picks it up instead
-            assert msg_id in injected_text(hook_json(run_hook("PreInvocation", workspace, live.base_url)))
 
 
 @pytest.mark.parametrize("event", EVENTS)
@@ -291,7 +290,7 @@ def test_plugin_files_have_the_documented_shapes():
         assert hooks[event] == [{"type": "command", "command": f"python scripts/agy_hook.py {event}", "timeout": 5}]
     rules = (PLUGIN / "rules" / "AGENTS.md").read_bytes()
     assert len(rules) < 24_000  # Antigravity's per-file rule cap (rules.md)
-    for needle in ("list_peers", "send_message", "from_peer", "reply", "notice"):
+    for needle in ("list_peers", "send_message", "from_peer", "reply_to"):
         assert needle.encode() in rules
 
 
@@ -309,7 +308,7 @@ def test_a_conversation_registered_in_advance_keeps_its_name_without_a_workspace
             "peer": "agy-child", "runtime": "antigravity", "handle": "conv-child", "workspace": "K:/proj",
             "meta": {"surface": "app"}})
         assert response.status_code == 200, response.text
-        msg = client.post("/api/messages", json={"from": "human", "to": "agy-child", "body": "task", "kind": "request"}).json()["id"]
+        msg = client.post("/api/messages", json={"from": "human", "to": "agy-child", "body": "task"}).json()["id"]
         data = hook_json(run_hook("PreInvocation", workspace, live.base_url, conv="conv-child", cwd="", workspacePaths=[]))
         assert msg in injected_text(data)
         row = next(p for p in client.get("/api/peers").json()["peers"] if p["peer"] == "agy-child")
@@ -320,3 +319,45 @@ def test_a_conversation_registered_in_advance_keeps_its_name_without_a_workspace
 def test_no_workspace_and_no_registration_in_advance_does_nothing(live, workspace):
     proc = run_hook("PreInvocation", workspace, live.base_url, conv="conv-x", cwd="", workspacePaths=[])
     assert (proc.returncode, proc.stdout) == (0, b"{}")
+
+
+def test_subagent_and_ephemeral_btw_conversations_never_hijack_an_idle_peer(live, workspace):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+
+    responses = {
+        "conv-sub": (200, {"id": "conv-sub", "metadata": {"parentConversationId": "conv-main"}}),
+        "conv-btw": (404, {"code": "not_found"}),
+        "conv-main": (200, {"id": "conv-main", "metadata": {"rootConversationId": "conv-main"}}),
+    }
+
+    class Stub(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            status, data = responses.get(body.get("conversationId"), (404, {}))
+            raw = json.dumps(data).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, *args):
+            pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Stub)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    ls_env = {"ANTIGRAVITY_LS_ADDRESS": f"127.0.0.1:{srv.server_address[1]}", "ANTIGRAVITY_CSRF_TOKEN": "tok"}
+    try:
+        with live.client() as client:
+            assert hook_json(run_hook("SessionStart", workspace, live.base_url, conv="conv-main", env_extra=ls_env)) == {}
+            assert hook_json(run_hook("Stop", workspace, live.base_url, conv="conv-main", env_extra=ls_env)) == {}
+            # Both a subagent (parentConversationId) and an ephemeral /btw (404) must skip without hijacking idle conv-main
+            assert hook_json(run_hook("PreInvocation", workspace, live.base_url, conv="conv-sub", env_extra=ls_env)) == {}
+            assert hook_json(run_hook("PreInvocation", workspace, live.base_url, conv="conv-btw", env_extra=ls_env)) == {}
+            assert hook_json(run_hook("PreInvocation", workspace, live.base_url, conv="conv-inline", parentConversationId="conv-main")) == {}
+            row = next(p for p in client.get("/api/peers").json()["peers"] if p["peer"] == PEER)
+            assert row["handle"] == "conv-main"
+    finally:
+        srv.shutdown()
+        srv.server_close()

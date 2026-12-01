@@ -68,12 +68,12 @@ def test_stats_endpoint_and_health_body_carry_the_same_stats(live):
         health = client.get("/api/health")
     assert fresh.status_code == 200
     assert fresh.json() == {
-        "total_messages": 0, "total_threads": 0, "paused_threads": 0,
+        "total_messages": 0, "paused_pairs": 0,
         "deliveries": {"pending": 0, "delivered": 0, "acked": 0},
         "active_waiters": 0, "sse_clients": 0,
     }
     assert stats.json() == {
-        "total_messages": 1, "total_threads": 1, "paused_threads": 0,
+        "total_messages": 1, "paused_pairs": 0,
         "deliveries": {"pending": 1, "delivered": 0, "acked": 0},
         "active_waiters": 0, "sse_clients": 0,
     }
@@ -140,8 +140,11 @@ def test_unknown_message_is_404(live):
 def test_get_messages_filters_and_mark_delivered(live):
     with live.client() as client:
         register(client, CLAUDE, "h-claude", runtime="claude")
-        first = send(client, AGY, CLAUDE, body="one", thread="thr_a").json()
-        second = send(client, AGY, CLAUDE, body="two", kind="notice", thread="thr_b").json()
+        first = send(client, AGY, CLAUDE, body="one").json()
+        # An old client still sends kind and thread: they are accepted and ignored.
+        second = send(client, AGY, CLAUDE, body="two", kind="notice", thread="thr_b")
+        assert second.status_code == 201 and "kind" not in second.json() and "thread" not in second.json()
+        second = second.json()
         reply = send(client, CLAUDE, AGY, body="three").json()
 
         def ids(params: dict) -> list[str]:
@@ -150,8 +153,8 @@ def test_get_messages_filters_and_mark_delivered(live):
             return [m["id"] for m in response.json()["messages"]]
 
         assert ids({"to": CLAUDE, "from": AGY}) == [first["id"], second["id"]]
-        assert ids({"to": CLAUDE, "kind": "notice"}) == [second["id"]]
-        assert ids({"to": CLAUDE, "thread": "thr_a"}) == [first["id"]]
+        assert ids({"to": CLAUDE, "kind": "notice", "thread": "thr_a"}) == [first["id"], second["id"]]
+        assert ids({"peer": CLAUDE}) == [first["id"], second["id"], reply["id"]]
         assert ids({"to": AGY, "state": "pending"}) == [reply["id"]]
         assert ids({"to": CLAUDE, "state": "pending", "mark_delivered": "false"}) == [first["id"], second["id"]]
 
@@ -247,22 +250,19 @@ def test_wait_unregistered_peer_is_409_and_bad_parameters_are_400(live):
         no_handle = client.get(f"/api/peers/{CLAUDE}/wait", params={"timeout": 0.1})
         not_a_number = client.get(f"/api/peers/{CLAUDE}/wait", params={"handle": "h-claude", "timeout": "soon"})
         not_finite = client.get(f"/api/peers/{CLAUDE}/wait", params={"handle": "h-claude", "timeout": "nan"})
-        bad_kind = client.get(f"/api/peers/{CLAUDE}/wait",
-                              params={"handle": "h-claude", "timeout": 0.1, "kinds": "bogus"})
     assert unknown.status_code == 409 and unknown.json()["error"] == "peer_not_registered"
-    for response in (no_handle, not_a_number, not_finite, bad_kind):
+    for response in (no_handle, not_a_number, not_finite):
         assert response.status_code == 400 and response.json()["error"] == "invalid_argument"
 
 
-def test_wait_kinds_filter_returns_only_the_listed_kinds(live):
+def test_wait_ignores_the_retired_kinds_parameter(live):
     with live.client() as client:
         register(client, CLAUDE, "h-claude", runtime="claude")
-        request_msg = send(client, AGY, CLAUDE, body="do it", kind="request").json()
-        notice_msg = send(client, AGY, CLAUDE, body="fyi", kind="notice").json()
-    only_notices = wait_call(live, CLAUDE, "h-claude", timeout=0.5, kinds="notice").json()
-    assert [m["id"] for m in only_notices["messages"]] == [notice_msg["id"]]
-    rest = wait_call(live, CLAUDE, "h-claude", timeout=0.5).json()
-    assert [m["id"] for m in rest["messages"]] == [request_msg["id"]]
+        first = send(client, AGY, CLAUDE, body="do it", kind="request").json()
+        second = send(client, AGY, CLAUDE, body="fyi", kind="notice").json()
+    old_client = wait_call(live, CLAUDE, "h-claude", timeout=0.5, kinds="notice")
+    assert old_client.status_code == 200
+    assert [m["id"] for m in old_client.json()["messages"]] == [first["id"], second["id"]]
 
 
 def test_waiter_that_disconnects_before_a_send_leaves_the_message_pending(live):
@@ -284,20 +284,25 @@ def test_waiter_that_disconnects_before_a_send_leaves_the_message_pending(live):
     assert body["status"] == "messages" and [m["id"] for m in body["messages"]] == [sent["id"]]
 
 
-def test_breaker_pauses_a_thread_and_resume_clears_it(start_server):
+def test_breaker_pauses_a_pair_and_resume_clears_it(start_server):
     live = start_server(thread_max_msgs=2)
     with live.client() as client:
         register(client, AGY, "h-agy")
         register(client, CLAUDE, "h-claude", runtime="claude")
-        statuses = [send(client, AGY, CLAUDE, body=f"loop {i}", thread="thr_loop").status_code for i in range(3)]
-        threads = client.get("/api/threads").json()["threads"]
-        resumed = client.post("/api/threads/thr_loop/resume")
-        missing = client.post("/api/threads/thr_nope/resume")
+        statuses = [send(client, AGY, CLAUDE, body=f"loop {i}").status_code for i in range(3)]
+        pauses = client.get("/api/pauses").json()["pauses"]
+        resumed = client.post("/api/pauses/resume", json={"a": CLAUDE, "b": AGY})  # order-free
+        again = client.post("/api/pauses/resume", json={"a": AGY, "b": CLAUDE})  # not paused: no-op
+        missing = client.post("/api/pauses/resume", json={"a": AGY})
+        after = client.get("/api/pauses").json()
     assert statuses == [201, 201, 201]
-    [loop] = [t for t in threads if t["thread"] == "thr_loop"]
-    assert loop["paused"] is True and loop["paused_reason"] == "rate_limit_exceeded"
+    [pause] = pauses
+    assert set(pause) == {"a", "b", "paused_at", "paused_reason"}
+    assert {pause["a"], pause["b"]} == {AGY, CLAUDE} and pause["paused_reason"] == "rate_limit_exceeded"
     assert resumed.status_code == 200 and resumed.json()["paused"] is False
-    assert missing.status_code == 404 and missing.json()["error"] == "thread_not_found"
+    assert again.status_code == 200 and again.json()["paused"] is False
+    assert missing.status_code == 400 and missing.json()["error"] == "invalid_argument"
+    assert after == {"pauses": []}
 
 
 def test_events_stream_opens_with_a_snapshot_then_pushes_live_events(live):
@@ -310,7 +315,7 @@ def test_events_stream_opens_with_a_snapshot_then_pushes_live_events(live):
         events = read_sse(response)
         name, snapshot = next(events)
         assert name == "snapshot"
-        assert {"peers", "claude_sessions", "threads", "messages"} <= set(snapshot)
+        assert {"peers", "claude_sessions", "pauses", "messages"} <= set(snapshot)
         assert [p["peer"] for p in snapshot["peers"]] == [CLAUDE]
         with live.client() as client:
             sent = send(client, AGY, CLAUDE, body="pushed live").json()
