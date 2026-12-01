@@ -26,6 +26,7 @@ test = ["pytest", "httpx", "anyio"]
 [project.scripts]
 agent-bridge = "agent_bridge.__main__:main"
 agent-bridge-wake = "agent_bridge.wake_wait:main"
+agent-bridge-session = "agent_bridge.session_cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

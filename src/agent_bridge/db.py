@@ -62,6 +62,18 @@ CREATE TABLE IF NOT EXISTS threads (
     -- rowid high-water mark at the last resume (D6); messages with a larger rowid are new
     breaker_reset_seq  INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS launches (
+    id               TEXT PRIMARY KEY,
+    opened_at        TEXT NOT NULL,
+    opened_by        TEXT NOT NULL,
+    runtime          TEXT NOT NULL,
+    peer             TEXT NOT NULL,
+    cwd              TEXT NOT NULL,
+    handle           TEXT,
+    pid              INTEGER,
+    status           TEXT NOT NULL,
+    task_message_id  TEXT
+);
 """
 
 _STATE_SQL = {
@@ -297,6 +309,40 @@ class Store:
             (thread, after_seq, since),
         ).fetchone()
         return int(row[0])
+
+    # -------------------------------------------------------------- launches
+    def insert_launch(self, row: dict[str, Any]) -> None:
+        self.conn.execute(
+            "INSERT INTO launches (id, opened_at, opened_by, runtime, peer, cwd, handle, pid, status, "
+            "task_message_id) VALUES (:id, :opened_at, :opened_by, :runtime, :peer, :cwd, :handle, :pid, "
+            ":status, :task_message_id)",
+            row,
+        )
+
+    def get_launch(self, launch_id: str) -> sqlite3.Row | None:
+        return self.conn.execute("SELECT * FROM launches WHERE id = ?", (launch_id,)).fetchone()
+
+    def update_launch(self, launch_id: str, *, handle: str | None, pid: int | None,
+                      status: str | None) -> None:
+        """A None argument leaves that column as it is."""
+        self.conn.execute(
+            "UPDATE launches SET handle = COALESCE(?, handle), pid = COALESCE(?, pid), "
+            "status = COALESCE(?, status) WHERE id = ?",
+            (handle, pid, status, launch_id),
+        )
+
+    def list_launches(self, opened_by: str | None, runtime: str | None) -> list[sqlite3.Row]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if opened_by is not None:
+            clauses.append("opened_by = ?")
+            params.append(opened_by)
+        if runtime is not None:
+            clauses.append("runtime = ?")
+            params.append(runtime)
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        # rowid, not opened_at: timestamps only have whole seconds, so two launches can share one
+        return self.conn.execute(f"SELECT * FROM launches{where} ORDER BY rowid DESC", params).fetchall()
 
     # ----------------------------------------------------------------- stats
     def stats_counts(self) -> dict[str, Any]:

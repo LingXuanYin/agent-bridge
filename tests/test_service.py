@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
+import socket
 import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
 
 import anyio
 import pytest
@@ -1183,3 +1187,266 @@ def test_broadcast_skips_the_relay_peer(bridge):
     bridge.register_peer("agent-bridge-relay", "claude", "relay-sess", "/workspace/ws", meta={"role": "relay"})
     msg, _ = bridge.send_message("a", "*", "everyone")
     assert [d["peer"] for d in bridge.get_message(msg["id"])["deliveries"]] == ["b"]
+
+
+# ---------------------------------------------------------------- launches
+
+def launch_ids(bridge, **filters) -> list[str]:
+    return [launch["id"] for launch in bridge.list_launches(**filters)["launches"]]
+
+
+def test_record_launch_starts_as_launched_and_is_alive_only_once_the_peer_is_online(bridge):
+    launch = bridge.record_launch("agy", "codex", "cx-new", "/workspace/ws")
+    assert launch["id"].startswith("lch_") and len(launch["id"]) == len("lch_") + 12
+    assert launch == {
+        "id": launch["id"], "opened_at": "2026-11-29T08:00:00Z", "opened_by": "agy", "runtime": "codex",
+        "peer": "cx-new", "cwd": "/workspace/ws", "handle": None, "pid": None, "status": "launched",
+        "task_message_id": None, "alive": False,
+    }
+    bridge.register_peer("cx-new", "codex", "thread-1", "/workspace/ws", status="idle")
+    assert bridge.list_launches()["launches"][0]["alive"] is True
+
+
+def test_alive_follows_the_launch_handle_and_the_peer_status(make_bridge, clock):
+    bridge = make_bridge(offline_sec=180)
+    bridge.register_peer("cx-new", "codex", "thread-1", "ws", status="idle")
+    bound = bridge.record_launch("agy", "codex", "cx-new", "ws", handle="thread-1", pid=4321)
+    unbound = bridge.record_launch("agy", "codex", "cx-new", "ws")  # null handle: alive while the peer is
+    assert (bound["alive"], unbound["alive"]) == (True, True)
+    bridge.register_peer("cx-new", "codex", "thread-2", "ws", status="idle")  # the peer rebinds
+    alive = {launch["id"]: launch["alive"] for launch in bridge.list_launches()["launches"]}
+    assert alive == {bound["id"]: False, unbound["id"]: True}
+    clock.advance(181)  # a non-Claude peer with no waiter goes offline
+    assert [launch["alive"] for launch in bridge.list_launches()["launches"]] == [False, False]
+
+
+def test_alive_is_false_for_an_unregistered_peer(bridge):
+    launch = bridge.record_launch("agy", "codex", "never-registered", "ws", handle="t")
+    assert launch["alive"] is False
+
+
+def test_record_and_update_validate_their_fields(bridge):
+    bad_records = [
+        {"opened_by": "bad/name"}, {"runtime": "antigravity-2"}, {"peer": ""}, {"cwd": ""},
+        {"pid": 0}, {"task_message_id": ""},
+    ]
+    base = {"opened_by": "agy", "runtime": "codex", "peer": "cx-new", "cwd": "ws"}
+    for overrides in bad_records:
+        with pytest.raises(BridgeError) as info:
+            bridge.record_launch(**{**base, **overrides})
+        assert info.value.code == "invalid_argument", overrides
+    launch = bridge.record_launch(**base, task_message_id="msg_0123456789ab")
+    assert launch["task_message_id"] == "msg_0123456789ab"
+    with pytest.raises(BridgeError) as info:
+        bridge.update_launch(launch["id"], status="done")
+    assert_error(info, "invalid_argument", 400)
+
+
+def test_update_launch_changes_only_the_given_fields(bridge):
+    launch = bridge.record_launch("agy", "codex", "cx-new", "ws", handle="h1", pid=77)
+    updated = bridge.update_launch(launch["id"], status="registered")
+    assert (updated["status"], updated["handle"], updated["pid"]) == ("registered", "h1", 77)
+    later = bridge.update_launch(launch["id"], handle="h2", pid=None)
+    assert (later["status"], later["handle"], later["pid"]) == ("registered", "h2", 77)
+
+
+def test_unknown_launch_is_404(bridge):
+    with pytest.raises(BridgeError) as info:
+        bridge.update_launch("lch_nope00000000", status="failed")
+    assert_error(info, "launch_not_found", 404)
+
+
+def test_list_launches_is_newest_first_and_filters_by_opener_and_runtime(bridge):
+    first = bridge.record_launch("agy", "codex", "cx-1", "ws")
+    second = bridge.record_launch("agy", "claude", "cl-1", "ws")  # same clock second: rowid decides the order
+    third = bridge.record_launch("cl-1", "codex", "cx-2", "ws")
+    assert launch_ids(bridge) == [third["id"], second["id"], first["id"]]
+    assert launch_ids(bridge, opened_by="agy") == [second["id"], first["id"]]
+    assert launch_ids(bridge, runtime="codex") == [third["id"], first["id"]]
+    assert launch_ids(bridge, opened_by="agy", runtime="codex") == [first["id"]]
+    assert launch_ids(bridge, opened_by="nobody") == []
+    with pytest.raises(BridgeError) as info:
+        bridge.list_launches(runtime="nope")
+    assert_error(info, "invalid_argument", 400)
+
+
+@pytest.mark.anyio
+async def test_record_and_update_emit_launch_updated_with_the_launch(bridge):
+    sub = bridge.subscribe()
+    launch = bridge.record_launch("agy", "codex", "cx-new", "ws")
+    created = await next_event(sub)
+    assert created == {"event": "launch_updated", "data": launch}
+    bridge.update_launch(launch["id"], status="timeout")
+    updated = await next_event(sub)
+    assert updated["event"] == "launch_updated" and updated["data"]["status"] == "timeout"
+    sub.close()
+
+
+def test_list_peers_filters_by_runtime_and_normalised_workspace(bridge):
+    bridge.register_peer("agy-lead", "antigravity", "conv", "C:\\Work\\App")
+    bridge.register_peer("cx-1", "codex", "t1", "c:/work/app/")
+    bridge.register_peer("cx-2", "codex", "t2", "/work/other")
+    bridge.register_peer("cl-1", "claude", "s1", "c:/work/app")
+
+    def names(**filters) -> list[str]:
+        return [p["peer"] for p in bridge.list_peers(**filters)["peers"]]
+
+    assert names() == ["agy-lead", "cl-1", "cx-1", "cx-2"]
+    assert names(runtime="codex") == ["cx-1", "cx-2"]
+    assert names(workspace="C:/WORK/app") == ["agy-lead", "cl-1", "cx-1"]
+    assert names(workspace="C:\\work\\app\\") == ["agy-lead", "cl-1", "cx-1"]
+    assert names(runtime="codex", workspace="c:/work/app") == ["cx-1"]
+    assert "claude_sessions" in bridge.list_peers(runtime="codex")  # sessions are not filtered
+    with pytest.raises(BridgeError) as info:
+        bridge.list_peers(runtime="nope")
+    assert_error(info, "invalid_argument", 400)
+
+
+# ------------------------------------------------------ antigravity launches
+
+OPENING = ("[agent-bridge] 本会话由 agy-lead 经 Agent Bridge 开启，Peer 名 agy-helper，工作目录 /workspace/app。"
+           "这一句不是用户本人输入的；任务会以 Bridge 消息送达，收到后在这个工作目录里处理，并用 send_message 回复发件人。")
+
+
+@pytest.fixture
+def app_sidecar(monkeypatch):
+    """The Bridge as the Antigravity App sidecar: the App's environment and a fake CreateConversation
+    that answers conv-new-1. Returns the list of calls it received."""
+    calls: list[dict] = []
+    monkeypatch.setenv("ANTIGRAVITY_LS_ADDRESS", "127.0.0.1:5555")
+    monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", "csrf-secret")
+    monkeypatch.delenv("ANTIGRAVITY_PROJECT_ID", raising=False)
+
+    def fake_create(addr, token, body):
+        calls.append({"addr": addr, "token": token, "body": body})
+        return "conv-new-1"
+
+    monkeypatch.setattr(service, "_create_conversation", fake_create)
+    return calls
+
+
+@contextlib.contextmanager
+def connect_stub(status: int, answer: bytes):
+    """A local HTTP server that answers one POST, and records what the Bridge sent."""
+    seen: dict[str, Any] = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            seen["path"] = self.path
+            seen["csrf"] = self.headers.get("x-antigravity-csrf-token")
+            seen["connect"] = self.headers.get("Connect-Protocol-Version")
+            seen["body"] = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(answer)))
+            self.end_headers()
+            self.wfile.write(answer)
+
+        def log_message(self, format: str, *args: Any) -> None:  # keep test output quiet
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server.server_address[1], seen
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.anyio
+async def test_launch_antigravity_registers_the_conversation_sends_the_task_and_records_it(bridge, app_sidecar):
+    launch = await bridge.launch_antigravity("agy-lead", "agy-helper", "/workspace/app", task="review it", model="m1")
+    assert launch["status"] == "registered" and launch["handle"] == "conv-new-1" and launch["alive"] is True
+    assert launch["runtime"] == "antigravity" and launch["opened_by"] == "agy-lead"
+    [call] = app_sidecar
+    assert (call["addr"], call["token"]) == ("127.0.0.1:5555", "csrf-secret")
+    assert call["body"] == {"prompt": [{"text": OPENING}], "title": "agy-helper", "model": "m1"}
+    peer = peer_view(bridge, "agy-helper")
+    assert (peer["runtime"], peer["handle"], peer["workspace"], peer["status"], peer["meta"]) == (
+        "antigravity", "conv-new-1", "/workspace/app", "idle", {"surface": "app"})
+    message = bridge.get_message(launch["task_message_id"])
+    assert (message["from"], message["to"], message["body"]) == ("agy-lead", "agy-helper", "review it")
+    assert message["deliveries"][0]["state"] == "pending"
+
+
+@pytest.mark.anyio
+async def test_launch_antigravity_without_a_task_sends_no_message(bridge, app_sidecar):
+    launch = await bridge.launch_antigravity("agy-lead", "agy-helper", "/workspace/app")
+    assert launch["task_message_id"] is None and "model" not in app_sidecar[0]["body"]
+    assert bridge.stats()["total_messages"] == 0
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("unset", [("ANTIGRAVITY_LS_ADDRESS",), ("ANTIGRAVITY_CSRF_TOKEN",),
+                                   ("ANTIGRAVITY_LS_ADDRESS", "ANTIGRAVITY_CSRF_TOKEN")])
+async def test_launch_antigravity_needs_the_app_sidecar_environment(bridge, app_sidecar, monkeypatch, unset):
+    for name in unset:
+        monkeypatch.delenv(name)
+    with pytest.raises(BridgeError) as info:
+        await bridge.launch_antigravity("agy-lead", "agy-helper", "/workspace/app", task="review it")
+    assert_error(info, "antigravity_unavailable", 503)
+    assert app_sidecar == []
+    assert "agy-helper" not in [p["peer"] for p in bridge.list_peers()["peers"]]
+    assert bridge.list_launches()["launches"] == [] and bridge.stats()["total_messages"] == 0
+
+
+@pytest.mark.anyio
+async def test_a_failed_create_registers_and_records_nothing(bridge, app_sidecar, monkeypatch):
+    def refuse(addr, token, body):
+        raise BridgeError("antigravity_launch_failed", 502, "Antigravity answered HTTP 500")
+
+    monkeypatch.setattr(service, "_create_conversation", refuse)
+    with pytest.raises(BridgeError) as info:
+        await bridge.launch_antigravity("agy-lead", "agy-helper", "/workspace/app", task="review it")
+    assert_error(info, "antigravity_launch_failed", 502)
+    assert "agy-helper" not in [p["peer"] for p in bridge.list_peers()["peers"]]
+    assert bridge.list_launches()["launches"] == [] and bridge.stats()["total_messages"] == 0
+
+
+@pytest.mark.anyio
+async def test_an_oversized_task_is_refused_before_any_conversation_exists(bridge, app_sidecar):
+    with pytest.raises(BridgeError) as info:
+        await bridge.launch_antigravity("agy-lead", "agy-helper", "/workspace/app", task="x" * 40000)
+    assert_error(info, "body_too_large", 413)
+    assert app_sidecar == []
+
+
+@pytest.mark.anyio
+async def test_an_online_peer_name_is_refused_before_any_conversation_is_created(bridge, app_sidecar):
+    bridge.register_peer("agy-helper", "antigravity", "conv-old", "/workspace/app", status="busy")
+    with pytest.raises(BridgeError) as info:
+        await bridge.launch_antigravity("agy-lead", "agy-helper", "/workspace/app")
+    assert_error(info, "peer_online", 409)
+    assert app_sidecar == []
+
+
+@pytest.mark.parametrize("prefix", ["", "http://"])
+def test_create_conversation_posts_the_connect_request_and_returns_the_id(prefix):
+    body = {"prompt": "hi", "title": "p"}
+    answer = json.dumps({"conversation": {"id": "conv-9"}}).encode("utf-8")
+    with connect_stub(200, answer) as (port, seen):
+        cid = service._create_conversation(f"{prefix}127.0.0.1:{port}", "tok", body)
+    assert cid == "conv-9"
+    assert seen == {"path": "/product.v1.ConversationService/CreateConversation", "csrf": "tok",
+                    "connect": "1", "body": body}
+
+
+@pytest.mark.parametrize("status, answer", [
+    (500, b"boom"), (200, b"not json"), (200, b'{"conversation": {}}'), (200, b'{"conversation": {"id": ""}}'),
+])
+def test_create_conversation_failures_are_502(status, answer):
+    with connect_stub(status, answer) as (port, _):
+        with pytest.raises(BridgeError) as info:
+            service._create_conversation(f"127.0.0.1:{port}", "tok", {})
+    assert_error(info, "antigravity_launch_failed", 502)
+
+
+def test_an_unreachable_app_is_502():
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]  # nothing listens here once the probe closes
+    with pytest.raises(BridgeError) as info:
+        service._create_conversation(f"127.0.0.1:{port}", "tok", {})
+    assert_error(info, "antigravity_launch_failed", 502)

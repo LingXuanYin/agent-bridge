@@ -10,6 +10,8 @@ The Bridge never launches or wraps the host tools (`claude`, `agy`) and never us
 - **Messages** are stored once and delivered per recipient: `pending`, then `delivered`, then `acked`. A thread that sends more than `AGENT_BRIDGE_THREAD_MAX_MSGS` messages within `AGENT_BRIDGE_THREAD_WINDOW_SEC` is paused until a human writes in it.
 - **Claude Code** (`integrations/claude-mod`): an in-process mod. A background receive loop long-polls the Bridge, submits each received message to the session as a prompt, and acks it once the prompt is accepted. Sends to Bridge peers go through the Bridge.
 - **Antigravity** (`.agents/plugins/agent-bridge`): lifecycle hooks. `SessionStart` and `PreInvocation` register the peer and inject pending messages. `Stop` can continue the turn when a request is pending. In the Antigravity App, the plugin's sidecar (`sidecars/bridge_relay`) holds each App peer's Bridge waiter and pushes every message into the conversation with `agentapi send-message`, acking it once delivered; enable it under `sidecars` in `~/.gemini/config/config.json` (`"agent-bridge/bridge_relay": {"enabled": true}`). The CLI has no push channel: there the hooks inject messages on the next turn, and `agent-bridge-wake` remains available for manual use.
+- **Codex** (`integrations/codex`): lifecycle hooks. `SessionStart` and `UserPromptSubmit` register the peer and inject pending messages; `Stop` continues the turn when a request is pending. Sends go through the MCP endpoint. An idle Codex session gets its messages at its next turn (Codex's shared daemon, which could push into it, refuses to start from an elevated Windows terminal).
+- **Opening sessions** (`agent-bridge-session`, skill `skills/agent-bridge-sessions`): an agent opens a new, visible, independent Claude Code or Codex session in its own shell, or asks the Bridge (inside the Antigravity App) for an Antigravity conversation. The task follows as a Bridge message; the launch ledger at `/api/launches` (MCP `list_sessions`) records who opened what. See [ADR-0002](docs/adr/0002-session-launch-and-relay-boundaries.md).
 - **Session registry**: the dashboard lists Claude sessions by reading each account folder's `sessions/*.json` read-only, keeping only whitelisted fields.
 
 ## Quick start
@@ -30,7 +32,11 @@ Antigravity, from a local clone of this repository:
 
     agy plugin install <path-to-agent-bridge>/.agents/plugins/agent-bridge
 
-Each workspace names its peer in `.agent-bridge.json` (`peers.claude` or `peers.antigravity`), or in `AGENT_BRIDGE_PEER`. With the Bridge down, both integrations leave the host session running: the Claude mod retries its receive loop every 10 seconds, and the Antigravity hooks try again on the next event.
+Codex, from a local clone (hooks into `~/.codex/hooks.json`, then two manual steps it prints):
+
+    python <path-to-agent-bridge>/integrations/codex/install.py
+
+Each workspace names its peer in `.agent-bridge.json` (`peers.claude`, `peers.antigravity` or `peers.codex`), or in `AGENT_BRIDGE_PEER`. With the Bridge down, both integrations leave the host session running: the Claude mod retries its receive loop every 10 seconds, and the Antigravity hooks try again on the next event.
 
 ## Dashboard
 
@@ -57,11 +63,11 @@ For debugging the Antigravity hook: `AGENT_BRIDGE_DEBUG` prints tracebacks to st
 ## Safety boundaries
 
 - The Bridge listens on `127.0.0.1` only. This is not configurable.
-- It never starts, backgrounds, or wraps `claude` or `agy` processes, and it never uses the IPC credentials of a host tool (`messagingSocketPath`, `*.key`).
+- The Bridge process never starts, backgrounds, or wraps `claude`, `codex` or `agy` processes (sessions are opened by an agent's own `agent-bridge-session` run, or through the Antigravity App's own API), and it never uses the IPC credentials of a host tool (`messagingSocketPath`, `*.key`).
 - Session files are read-only, and only whitelisted fields are returned.
 - Offline peers are never launched. Their messages wait as `pending` and show on the dashboard for the human operator.
 
-Details and reasoning: [docs/adr/0001-no-cli-wrapping-or-cold-wakeup.md](docs/adr/0001-no-cli-wrapping-or-cold-wakeup.md).
+Details and reasoning: [ADR-0001](docs/adr/0001-no-cli-wrapping-or-cold-wakeup.md), amended by [ADR-0002](docs/adr/0002-session-launch-and-relay-boundaries.md) for opening sessions.
 
 ## Development
 

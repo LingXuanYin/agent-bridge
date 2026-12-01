@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 import httpx
 import pytest
 
-from agent_bridge import api
+from agent_bridge import api, service
 from conftest_http import LiveServer, live, parked, start_server, wait_until  # noqa: F401 (pytest fixtures)
 
 AGY = "agy-lead"
@@ -362,3 +362,62 @@ def test_observe_only_message_is_stored_acked(live):
     assert r.status_code == 201
     assert [(d["peer"], d["state"]) for d in r.json()["deliveries"]] == [("claude-other", "acked")]
     assert bad.status_code == 400
+
+
+def test_launch_routes_create_update_and_list(live):
+    with live.client() as client:
+        register(client, "cx-new", "thread-1", runtime="codex")
+        created = client.post("/api/launches", json={
+            "opened_by": AGY, "runtime": "codex", "peer": "cx-new", "cwd": "/workspace/app",
+            "handle": "thread-1", "pid": 4321,
+        })
+        launch = created.json()
+        patched = client.patch(f"/api/launches/{launch['id']}", json={"status": "registered"})
+        missing = client.patch("/api/launches/lch_nope00000000", json={"status": "failed"})
+        listing = client.get("/api/launches", params={"opened_by": AGY, "runtime": "codex"})
+        empty = client.get("/api/launches", params={"opened_by": "nobody"})
+        unfiltered = client.get("/api/launches?opened_by=&runtime=")
+    assert unfiltered.status_code == 200 and len(unfiltered.json()["launches"]) == 1
+    assert created.status_code == 201
+    assert launch["status"] == "launched" and launch["pid"] == 4321 and launch["alive"] is True
+    assert patched.status_code == 200 and patched.json()["status"] == "registered"
+    assert patched.json()["handle"] == "thread-1"  # only status was sent
+    assert missing.status_code == 404 and missing.json()["error"] == "launch_not_found"
+    assert listing.status_code == 200 and [item["id"] for item in listing.json()["launches"]] == [launch["id"]]
+    assert empty.status_code == 200 and empty.json() == {"launches": []}
+
+
+def test_antigravity_launch_route_is_201_and_503_without_the_sidecar(live, monkeypatch):
+    monkeypatch.setenv("ANTIGRAVITY_LS_ADDRESS", "127.0.0.1:5555")
+    monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", "csrf-secret")
+    monkeypatch.setattr(service, "_create_conversation", lambda addr, token, body: "conv-rest-1")
+    with live.client() as client:
+        created = client.post("/api/launches/antigravity", json={
+            "opened_by": AGY, "peer": "agy-helper", "cwd": "/workspace/app", "task": "hello"})
+        monkeypatch.delenv("ANTIGRAVITY_LS_ADDRESS")
+        unavailable = client.post("/api/launches/antigravity", json={
+            "opened_by": AGY, "peer": "agy-two", "cwd": "/workspace/app"})
+        bad = client.post("/api/launches/antigravity", json={"opened_by": AGY, "peer": "agy-three"})
+    assert created.status_code == 201
+    launch = created.json()
+    assert launch["status"] == "registered" and launch["handle"] == "conv-rest-1"
+    assert launch["task_message_id"] is not None and launch["alive"] is True
+    assert unavailable.status_code == 503 and unavailable.json()["error"] == "antigravity_unavailable"
+    assert bad.status_code == 400 and bad.json()["error"] == "invalid_argument"
+
+
+def test_launch_routes_reject_bad_input_with_400(live):
+    with live.client() as client:
+        register(client, "cx-new", "thread-1", runtime="codex")
+        launch = client.post("/api/launches", json={
+            "opened_by": AGY, "runtime": "codex", "peer": "cx-new", "cwd": "/workspace/app"}).json()
+        responses = [
+            client.post("/api/launches", json={"opened_by": AGY, "peer": "cx-new", "cwd": "/workspace/app"}),
+            client.post("/api/launches", json=[]),
+            client.patch(f"/api/launches/{launch['id']}", json={"status": "done"}),
+            client.patch(f"/api/launches/{launch['id']}", json={"pid": 0}),
+            client.get("/api/launches", params={"runtime": "nope"}),
+        ]
+    for response in responses:
+        assert response.status_code == 400, response.text
+        assert response.json()["error"] == "invalid_argument"

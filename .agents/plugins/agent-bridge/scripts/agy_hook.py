@@ -75,12 +75,14 @@ def handle(event, payload, env):
     wp = payload.get("workspacePaths")
     cwd = payload.get("cwd") or (wp[0] if isinstance(wp, list) and wp else "")  # SessionStart's list omits cwd
     conv = payload.get("conversationId")
-    if not (isinstance(cwd, str) and cwd and isinstance(conv, str) and conv):
+    if not (isinstance(conv, str) and conv):
         return {}
-    configs = [read_json(os.path.join(cwd, name)) for name in (".agent-bridge.local.json", ".agent-bridge.json")]
+    cwd = cwd if isinstance(cwd, str) else ""
+    names = (".agent-bridge.local.json", ".agent-bridge.json")
+    configs = [read_json(os.path.join(cwd, name)) for name in names] if cwd else []
     urls = [env.get("AGENT_BRIDGE_URL"), *(cfg.get("bridge_url") for cfg in configs)]
     url = next((u.strip() for u in urls if isinstance(u, str) and u.strip()), "http://127.0.0.1:7788")
-    host, peer, stop = urllib.parse.urlsplit(url.rstrip("/")), resolve_peer(cwd, env, configs), event == "Stop"
+    host, stop = urllib.parse.urlsplit(url.rstrip("/")), event == "Stop"
     per_call, budget = (2.0, 4.0) if event == "SessionStart" else (0.5, 1.5)
     deadline = time.monotonic() + budget
 
@@ -101,6 +103,16 @@ def handle(event, payload, env):
     # Isolation: a peer held busy by another conversation (a subagent, or a parent mid-turn) is not ours to touch.
     code, board = call("GET", "/api/peers")
     if code != 200:
+        return {}
+    # A session opened by agent-bridge-session was registered in advance under its chosen name, bound to this
+    # conversation; it may have no workspace of its own (an App conversation outside any project).
+    bound = next((r for r in board.get("peers", [])
+                  if r.get("handle") == conv and r.get("runtime") == "antigravity"), None)
+    if bound is not None:
+        peer, cwd = bound["peer"], cwd or str(bound.get("workspace") or "")
+    elif cwd:
+        peer = resolve_peer(cwd, env, configs)
+    else:
         return {}
     mine = next((r for r in board.get("peers", []) if r.get("peer") == peer), None)
     if mine and mine.get("handle") != conv and mine.get("status") == "busy":

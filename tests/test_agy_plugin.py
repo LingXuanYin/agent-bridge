@@ -301,3 +301,22 @@ def test_injection_stays_under_6000_chars_and_acks_every_message(live, workspace
         text = injected_text(hook_json(run_hook("PreInvocation", workspace, live.base_url)))
         assert len(text) <= 6000 and all(msg_id in text for msg_id in ids)
         assert all(delivery_state(client, msg_id) == "acked" for msg_id in ids)
+
+
+def test_a_conversation_registered_in_advance_keeps_its_name_without_a_workspace(live, workspace):
+    with live.client() as client:
+        response = client.post("/api/peers/register", json={
+            "peer": "agy-child", "runtime": "antigravity", "handle": "conv-child", "workspace": "K:/proj",
+            "meta": {"surface": "app"}})
+        assert response.status_code == 200, response.text
+        msg = client.post("/api/messages", json={"from": "human", "to": "agy-child", "body": "task", "kind": "request"}).json()["id"]
+        data = hook_json(run_hook("PreInvocation", workspace, live.base_url, conv="conv-child", cwd="", workspacePaths=[]))
+        assert msg in injected_text(data)
+        row = next(p for p in client.get("/api/peers").json()["peers"] if p["peer"] == "agy-child")
+        assert (row["handle"], row["workspace"], row["status"]) == ("conv-child", "K:/proj", "busy")
+        assert PEER not in [p["peer"] for p in client.get("/api/peers").json()["peers"]]  # the workspace's name is not taken
+
+
+def test_no_workspace_and_no_registration_in_advance_does_nothing(live, workspace):
+    proc = run_hook("PreInvocation", workspace, live.base_url, conv="conv-x", cwd="", workspacePaths=[])
+    assert (proc.returncode, proc.stdout) == (0, b"{}")

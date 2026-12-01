@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import http.client
 import inspect
 import json
 import logging
@@ -29,14 +30,16 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Literal, get_args
+from urllib.parse import urlsplit
 
 from . import claude_sessions, db
 
-Runtime = Literal["antigravity", "claude", "human", "other"]
+Runtime = Literal["antigravity", "claude", "codex", "human", "other"]
 Status = Literal["busy", "idle", "offline"]
 Kind = Literal["request", "reply", "notice"]
 Priority = Literal["normal", "urgent"]
 StateFilter = Literal["pending", "delivered", "acked", "unacked"]
+LaunchStatus = Literal["launched", "registered", "timeout", "failed"]
 
 BODY_MAX_BYTES = 32768
 SUMMARY_MAX = 200
@@ -47,6 +50,7 @@ STATUSES: tuple[str, ...] = get_args(Status)
 KINDS: tuple[str, ...] = get_args(Kind)
 PRIORITIES: tuple[str, ...] = get_args(Priority)
 STATE_FILTERS: tuple[str, ...] = get_args(StateFilter)
+LAUNCH_STATUSES: tuple[str, ...] = get_args(LaunchStatus)
 PAUSE_REASON = "rate_limit_exceeded"
 TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 _UNSAFE_PEER_CHARS = frozenset('\\/:*?"<>|')
@@ -60,6 +64,10 @@ _WINDOWS_DEVICE_NAMES = frozenset(
 # makes os.replace fail with WinError 5). 25 x 20 ms is about half a second.
 WAKE_REPLACE_ATTEMPTS = 25
 WAKE_REPLACE_DELAY = 0.02
+# Antigravity App conversation service (ADR 0002): the App's public ConnectRPC endpoint, reached with the
+# address and CSRF token the App injected into this sidecar's environment.
+ANTIGRAVITY_CREATE_PATH = "/product.v1.ConversationService/CreateConversation"
+ANTIGRAVITY_CONNECT_TIMEOUT = 15
 _log = logging.getLogger(__name__)
 
 
@@ -81,6 +89,10 @@ class BridgeError(Exception):
 #   message_not_found       404
 #   peer_not_registered     409  wait() on a peer that never registered
 #   thread_not_found        404
+#   launch_not_found        404  update_launch() on an unknown launch id
+#   peer_online             409  launch_antigravity() / launch_session (MCP) for a peer name that is online now
+#   antigravity_unavailable 503  launch_antigravity() when the Bridge is not the Antigravity App sidecar
+#   antigravity_launch_failed 502  CreateConversation failed, or its answer had no conversation id
 
 
 @dataclass
@@ -163,6 +175,13 @@ def _workspace(value: Any) -> str:
         raise _invalid("workspace must be a string")
     _utf8_len(value, "workspace")
     return value
+
+
+def _workspace_key(value: str) -> str:
+    """Workspace folders compare equal after normalising: backslashes become slashes, a trailing
+    slash is dropped (a bare "/" stays), and case is ignored (casefold)."""
+    key = value.replace("\\", "/")
+    return (key.rstrip("/") or key).casefold()
 
 
 def _pid(value: Any) -> None:
@@ -290,6 +309,46 @@ def _write_wake_file(wake_dir: str, peer: str, seq: int, message_id: str, now: s
                 os.remove(tmp)
 
 
+def _antigravity_failure(detail: str) -> BridgeError:
+    return BridgeError("antigravity_launch_failed", 502, detail)
+
+
+def _create_conversation(addr: str, token: str, body: dict) -> str:
+    """POST one CreateConversation to the Antigravity App and return the new conversation id.
+
+    Blocking: Bridge.launch_antigravity runs it in a worker thread. Plain http.client, so no proxy
+    is used. The token is sent in a header only and never logged or put in an error.
+    """
+    base = addr if addr.startswith(("http://", "https://")) else "http://" + addr
+    parts = urlsplit(base)
+    connect = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
+    conn = connect(parts.netloc, timeout=ANTIGRAVITY_CONNECT_TIMEOUT)
+    try:
+        conn.request(
+            "POST", ANTIGRAVITY_CREATE_PATH,
+            body=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Connect-Protocol-Version": "1",
+                     "x-antigravity-csrf-token": token},
+        )
+        response = conn.getresponse()
+        raw = response.read()
+    except (OSError, http.client.HTTPException) as exc:
+        raise _antigravity_failure(f"Antigravity did not answer: {type(exc).__name__}") from None
+    finally:
+        conn.close()
+    if response.status != 200:
+        raise _antigravity_failure(f"Antigravity answered HTTP {response.status}")
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        raise _antigravity_failure("Antigravity answer is not JSON") from None
+    conversation = data.get("conversation") if isinstance(data, dict) else None
+    cid = conversation.get("id") if isinstance(conversation, dict) else None
+    if not isinstance(cid, str) or not cid:
+        raise _antigravity_failure("Antigravity answer has no conversation id")
+    return cid
+
+
 class _Waiter:
     """The single active waiter of a peer: a wake event plus a superseded flag."""
 
@@ -333,7 +392,7 @@ class Bridge:
         """Register an SSE subscriber. Returns an object with `async get() -> dict`
         (next event) and `close()`. Each event is {"event": <name>, "data": <dict>}.
         Event names: peer_updated, peer_rebound, message_created, message_delivered,
-        message_acked, thread_paused, thread_resumed. (`snapshot` is built by the
+        message_acked, thread_paused, thread_resumed, launch_updated. (`snapshot` is built by the
         SSE route from `snapshot()` below, not pushed through here.)"""
         subscription = Subscription(self._unsubscribe)
         self._subscriptions.append(subscription)
@@ -432,16 +491,27 @@ class Bridge:
         self._emit("peer_updated", view)
         return view
 
-    def list_peers(self) -> dict:
+    def list_peers(self, runtime: str | None = None, workspace: str | None = None) -> dict:
         """{"peers": [<Peer §3.1, computed status/pid/unread_count>],
             "claude_sessions": [<claude_sessions.scan() rows>]}
         Status computation (spec §3.1): for runtime "claude", a live session row
         whose sessionId == handle gives status and pid, and a matching row whose
         process is gone gives "offline" at once; otherwise a stored "busy" older
-        than offline_sec -> "offline"; a stored "idle" never degrades."""
+        than offline_sec -> "offline"; a stored "idle" never degrades.
+        runtime and workspace (both optional) filter "peers" only; a workspace matches
+        after _workspace_key normalising. "claude_sessions" is never filtered."""
+        if runtime is not None:
+            _choice(runtime, "runtime", RUNTIMES)
+        if workspace is not None:
+            _workspace(workspace)
         now = _stamp(self._clock())
         sessions = claude_sessions.scan(self.settings.claude_dirs)
         peers = [self._compute_peer(row, now, sessions) for row in self._db.list_peers()]
+        if runtime is not None:
+            peers = [p for p in peers if p["runtime"] == runtime]
+        if workspace is not None:
+            wanted = _workspace_key(workspace)
+            peers = [p for p in peers if _workspace_key(p["workspace"]) == wanted]
         return {"peers": peers, "claude_sessions": sessions}
 
     def _compute_peer(self, row: Any, now: str, sessions: list[dict] | None = None) -> dict:
@@ -486,6 +556,151 @@ class Bridge:
                 self._emit("peer_updated", self._compute_peer(row, _stamp(self._clock())))
         except Exception:
             _log.exception("peer_updated for %r not emitted", peer)
+
+    # -------------------------------------------------------------- launches
+    # The launch ledger (ADR 0002): who opened which session. The Bridge never starts a
+    # session itself; `agent-bridge-session` (run in the opener's shell) records the launch.
+    def record_launch(self, opened_by: str, runtime: Runtime, peer: str, cwd: str,
+                      handle: str | None = None, pid: int | None = None,
+                      task_message_id: str | None = None) -> dict:
+        """Add a Launch with status "launched" (spec ADR 0002). Returns the Launch dict.
+        Emits launch_updated with the Launch dict."""
+        _peer_name(opened_by, "opened_by")
+        _peer_name(peer, "peer")
+        _choice(runtime, "runtime", RUNTIMES)
+        _text(cwd, "cwd")
+        if handle is not None:
+            _text(handle, "handle")
+        _pid(pid)
+        if task_message_id is not None:
+            _text(task_message_id, "task_message_id")
+        row = {
+            "id": "lch_" + secrets.token_hex(6),
+            "opened_at": _stamp(self._clock()),
+            "opened_by": opened_by,
+            "runtime": runtime,
+            "peer": peer,
+            "cwd": cwd,
+            "handle": handle,
+            "pid": pid,
+            "status": "launched",
+            "task_message_id": task_message_id,
+        }
+        self._db.insert_launch(row)
+        view = self._launch_views([self._db.get_launch(row["id"])])[0]
+        self._emit("launch_updated", view)
+        return view
+
+    def update_launch(self, launch_id: str, handle: str | None = None, pid: int | None = None,
+                      status: LaunchStatus | None = None) -> dict:
+        """Change only the given fields of a Launch. Unknown id -> launch_not_found (404).
+        Emits launch_updated with the Launch dict and returns it."""
+        _text(launch_id, "launch_id")
+        if handle is not None:
+            _text(handle, "handle")
+        _pid(pid)
+        if status is not None:
+            _choice(status, "status", LAUNCH_STATUSES)
+        if self._db.get_launch(launch_id) is None:
+            raise BridgeError("launch_not_found", 404, f"launch {launch_id!r} not found")
+        self._db.update_launch(launch_id, handle=handle, pid=pid, status=status)
+        view = self._launch_views([self._db.get_launch(launch_id)])[0]
+        self._emit("launch_updated", view)
+        return view
+
+    def list_launches(self, opened_by: str | None = None, runtime: str | None = None) -> dict:
+        """{"launches": [<Launch dict>]}, newest first; both filters optional."""
+        if opened_by is not None:
+            _peer_name(opened_by, "opened_by")
+        if runtime is not None:
+            _choice(runtime, "runtime", RUNTIMES)
+        rows = self._db.list_launches(opened_by, runtime)
+        return {"launches": self._launch_views(rows)}
+
+    async def launch_antigravity(self, opened_by: str, peer: str, cwd: str, task: str | None = None,
+                                 model: str | None = None) -> dict:
+        """Open an Antigravity App conversation for `peer` and return its Launch (status "registered").
+
+        Only possible when the Bridge runs as the App's sidecar: the App injects ANTIGRAVITY_LS_ADDRESS
+        and ANTIGRAVITY_CSRF_TOKEN. The conversation is created with a fixed opening line, because one
+        created without a first prompt never runs a turn. The peer is then registered with handle = the
+        conversation id (the App's new conversations have no workspace), the task goes as a Bridge message
+        from opened_by, and the launch is recorded.
+
+        Errors: peer_online 409 (checked first), antigravity_unavailable 503, antigravity_launch_failed 502,
+        body_too_large 413 (checked before any conversation is created). On a 502 nothing is registered or
+        recorded. The HTTP call runs in a worker thread; every database access stays on the loop thread.
+        """
+        _peer_name(opened_by, "opened_by")
+        _peer_name(peer, "peer")
+        _text(cwd, "cwd")
+        if model is not None:
+            _text(model, "model")
+        if task is not None:
+            size = _utf8_len(_text(task, "task"), "task")
+            if size > BODY_MAX_BYTES:
+                raise BridgeError("body_too_large", 413,
+                                  f"task is {size} UTF-8 bytes; the limit is {BODY_MAX_BYTES}")
+        self._refuse_if_online(peer)
+        addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS")
+        token = os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
+        if not addr or not token:
+            raise BridgeError("antigravity_unavailable", 503,
+                              "Antigravity sessions can be opened only when the Bridge runs as the Antigravity App sidecar")
+        body: dict[str, Any] = {
+            "prompt": [{"text": (
+                f"[agent-bridge] 本会话由 {opened_by} 经 Agent Bridge 开启，Peer 名 {peer}，工作目录 {cwd}。"
+                "这一句不是用户本人输入的；任务会以 Bridge 消息送达，收到后在这个工作目录里处理，"
+                "并用 send_message 回复发件人。"
+            )}],
+            "title": peer,
+        }
+        project_id = os.environ.get("ANTIGRAVITY_PROJECT_ID")
+        if project_id:
+            body["projectId"] = project_id
+        if model is not None:
+            body["model"] = model
+        cid = await asyncio.to_thread(_create_conversation, addr, token, body)
+        self.register_peer(peer, "antigravity", cid, cwd, status="idle", meta={"surface": "app"})
+        task_id = None
+        if task is not None:
+            message, _ = self.send_message(opened_by, peer, task, kind="request")
+            task_id = message["id"]
+        launch = self.record_launch(opened_by, "antigravity", peer, cwd, handle=cid, task_message_id=task_id)
+        return self.update_launch(launch["id"], status="registered")
+
+    def _refuse_if_online(self, peer: str) -> None:
+        row = self._db.get_peer(peer)
+        if row is not None and self._compute_peer(row, _stamp(self._clock()))["status"] != "offline":
+            raise BridgeError("peer_online", 409, f"peer {peer!r} is online; message it with send_message instead")
+
+    def _launch_views(self, rows: list[Any]) -> list[dict]:
+        """Launch dicts. `alive` is true when the launch's peer is registered, its computed status is
+        not offline, and the launch handle is null or equals the peer's current handle."""
+        now = _stamp(self._clock())
+        sessions = claude_sessions.scan(self.settings.claude_dirs)
+        out = []
+        for row in rows:
+            peer_row = self._db.get_peer(row["peer"])
+            alive = False
+            if peer_row is not None:
+                peer_view = self._compute_peer(peer_row, now, sessions)
+                alive = (peer_view["status"] != "offline"
+                         and (row["handle"] is None or row["handle"] == peer_row["handle"]))
+            out.append({
+                "id": row["id"],
+                "opened_at": row["opened_at"],
+                "opened_by": row["opened_by"],
+                "runtime": row["runtime"],
+                "peer": row["peer"],
+                "cwd": row["cwd"],
+                "handle": row["handle"],
+                "pid": row["pid"],
+                "status": row["status"],
+                "task_message_id": row["task_message_id"],
+                "alive": alive,
+            })
+        return out
 
     # -------------------------------------------------------------- messages
     def send_message(self, from_peer: str, to: str, body: str, kind: Kind = "request",

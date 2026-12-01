@@ -193,6 +193,51 @@ async def resume_thread(request: Request) -> JSONResponse:
     return JSONResponse(_bridge(request).resume_thread(request.path_params["thread"]))
 
 
+async def create_launch(request: Request) -> JSONResponse:
+    payload = await _json_object(request)
+    view = _bridge(request).record_launch(
+        opened_by=payload.get("opened_by"),
+        runtime=payload.get("runtime"),
+        peer=payload.get("peer"),
+        cwd=payload.get("cwd"),
+        handle=payload.get("handle"),
+        pid=payload.get("pid"),
+        task_message_id=payload.get("task_message_id"),
+    )
+    return JSONResponse(view, status_code=201)
+
+
+async def create_antigravity_launch(request: Request) -> JSONResponse:
+    payload = await _json_object(request)
+    # The service runs the blocking CreateConversation call in a worker thread and keeps DB work on the loop.
+    view = await _bridge(request).launch_antigravity(
+        opened_by=payload.get("opened_by"),
+        peer=payload.get("peer"),
+        cwd=payload.get("cwd"),
+        task=payload.get("task"),
+        model=payload.get("model"),
+    )
+    return JSONResponse(view, status_code=201)
+
+
+async def update_launch(request: Request) -> JSONResponse:
+    payload = await _json_object(request)
+    view = _bridge(request).update_launch(
+        request.path_params["launch_id"],
+        handle=payload.get("handle"),
+        pid=payload.get("pid"),
+        status=payload.get("status"),
+    )
+    return JSONResponse(view)
+
+
+async def list_launches(request: Request) -> JSONResponse:
+    params = request.query_params
+    # An empty filter (?opened_by=&runtime=) means no filter.
+    return JSONResponse(_bridge(request).list_launches(opened_by=params.get("opened_by") or None,
+                                                       runtime=params.get("runtime") or None))
+
+
 async def event_stream(request: Request) -> EventSourceResponse:
     bridge = _bridge(request)
 
@@ -248,6 +293,10 @@ def create_app(settings: Settings | None = None) -> Starlette:
         Route("/api/messages/{message_id}/ack", ack_message, methods=["POST"]),
         Route("/api/threads", list_threads),
         Route("/api/threads/{thread}/resume", resume_thread, methods=["POST"]),
+        Route("/api/launches", create_launch, methods=["POST"]),
+        Route("/api/launches", list_launches),
+        Route("/api/launches/antigravity", create_antigravity_launch, methods=["POST"]),
+        Route("/api/launches/{launch_id}", update_launch, methods=["PATCH"]),
         Route("/api/events", event_stream),
         Mount("/", app=mcp_app),  # last: everything not matched above, /mcp included
     ]

@@ -1,11 +1,12 @@
 """The /mcp facade driven by the real mcp Client over Streamable HTTP (spec §5.2, decision D11).
 
-The Antigravity plugin needs only two tools, so /mcp exposes exactly list_peers and send_message.
+/mcp exposes exactly list_peers, send_message, list_sessions and launch_session.
 """
 
 from __future__ import annotations
 
 import json
+import shlex
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -14,9 +15,10 @@ import httpx2
 from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 
+from agent_bridge import service
 from conftest_http import LiveServer, live, start_server  # noqa: F401 (live needs start_server)
 
-EXPECTED_TOOLS = ["list_peers", "send_message"]
+EXPECTED_TOOLS = ["launch_session", "list_peers", "list_sessions", "send_message"]
 
 
 def run_mcp(live_server: LiveServer, scenario: Callable[[Client], Awaitable[Any]]) -> Any:
@@ -39,7 +41,7 @@ def payload(result: Any) -> Any:
     return json.loads(result.content[0].text)
 
 
-def test_lists_exactly_the_two_tools_with_their_parameters(live):
+def test_lists_exactly_the_four_tools_with_their_parameters(live):
     async def scenario(client: Client):
         return await client.list_tools()
 
@@ -79,3 +81,126 @@ def test_bridge_error_is_a_tool_error_that_carries_the_code(live):
     result = run_mcp(live, scenario)
     assert result.is_error is True
     assert "body_too_large" in result.content[0].text
+
+
+LAUNCH = {"runtime": "codex", "cwd": "C:/work/app", "name": "cx-helper", "from_peer": "agy-lead"}
+
+
+def register_peer(live, peer: str, runtime: str, handle: str, workspace: str = "/workspace/app") -> None:
+    with live.client() as client:
+        response = client.post("/api/peers/register", json={
+            "peer": peer, "runtime": runtime, "handle": handle, "workspace": workspace})
+    assert response.status_code == 200, response.text
+
+
+def test_list_peers_takes_runtime_and_workspace_filters(live):
+    register_peer(live, "cx-1", "codex", "t1", "C:\\work\\app")
+    register_peer(live, "agy-lead", "antigravity", "conv", "c:/work/app/")
+    register_peer(live, "cx-2", "codex", "t2", "/work/other")
+
+    async def scenario(client: Client):
+        return await client.call_tool("list_peers", {"runtime": "codex", "workspace": "C:/work/app"})
+
+    assert [p["peer"] for p in payload(run_mcp(live, scenario))["peers"]] == ["cx-1"]
+
+
+def test_list_sessions_shows_the_recorded_launches(live):
+    with live.client() as client:
+        launch = client.post("/api/launches", json={
+            "opened_by": "agy-lead", "runtime": "codex", "peer": "cx-helper", "cwd": "C:/work/app"}).json()
+
+    async def scenario(client: Client):
+        return await client.call_tool("list_sessions", {"opened_by": "agy-lead", "runtime": "codex"})
+
+    listing = payload(run_mcp(live, scenario))
+    assert [item["id"] for item in listing["launches"]] == [launch["id"]]
+    assert listing["launches"][0]["alive"] is False  # cx-helper is not registered
+
+
+def test_launch_session_returns_the_command_and_records_nothing(live):
+    async def scenario(client: Client):
+        result = payload(await client.call_tool(
+            "launch_session", {**LAUNCH, "task": "review the diff", "model": "gpt-5", "effort": "high"}))
+        ledger = payload(await client.call_tool("list_sessions", {}))
+        return result, ledger
+
+    result, ledger = run_mcp(live, scenario)
+    expected = shlex.join(["agent-bridge-session", "start", "--runtime", "codex", "--cwd", "C:/work/app",
+                           "--name", "cx-helper", "--from", "agy-lead",
+                           "--model", "gpt-5", "--effort", "high"])
+    assert result["command"] == expected and "review the diff" not in expected  # the task goes by send_message
+    assert (result["status"], result["peer"], result["runtime"]) == ("run_in_caller_shell", "cx-helper", "codex")
+    assert "send_message" in result["then"]
+    assert ledger == {"launches": []}
+
+
+def test_launch_session_command_has_only_the_optional_flags_given(live):
+    async def scenario(client: Client):
+        return await client.call_tool("launch_session", {**LAUNCH, "runtime": "claude", "effort": "low"})
+
+    command = payload(run_mcp(live, scenario))["command"]
+    assert command == shlex.join(["agent-bridge-session", "start", "--runtime", "claude", "--cwd", "C:/work/app",
+                                  "--name", "cx-helper", "--from", "agy-lead", "--effort", "low"])
+
+
+def test_launch_session_refuses_a_name_that_is_online(live):
+    register_peer(live, "cx-helper", "codex", "thread-1")
+
+    async def scenario(client: Client):
+        return await client.call_tool("launch_session", LAUNCH)
+
+    result = run_mcp(live, scenario)
+    assert result.is_error is True
+    assert "peer_online" in result.content[0].text and "send_message" in result.content[0].text
+
+
+def test_launch_session_antigravity_without_the_sidecar_is_unavailable(live, monkeypatch):
+    monkeypatch.delenv("ANTIGRAVITY_LS_ADDRESS", raising=False)
+    monkeypatch.delenv("ANTIGRAVITY_CSRF_TOKEN", raising=False)
+
+    async def scenario(client: Client):
+        return await client.call_tool("launch_session", {**LAUNCH, "runtime": "antigravity"})
+
+    result = run_mcp(live, scenario)
+    assert result.is_error is True
+    assert "antigravity_unavailable" in result.content[0].text
+    assert "can be opened only when the Bridge runs as the Antigravity App sidecar" in result.content[0].text
+
+
+def test_launch_session_opens_an_antigravity_conversation_under_the_alias_agy(live, monkeypatch):
+    monkeypatch.setenv("ANTIGRAVITY_LS_ADDRESS", "127.0.0.1:5555")
+    monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", "csrf-secret")
+    monkeypatch.setattr(service, "_create_conversation", lambda addr, token, body: "conv-mcp-1")
+
+    async def scenario(client: Client):
+        result = payload(await client.call_tool(
+            "launch_session", {**LAUNCH, "runtime": "agy", "name": "agy-helper", "task": "look at it"}))
+        ledger = payload(await client.call_tool("list_sessions", {"runtime": "antigravity"}))
+        return result, ledger
+
+    result, ledger = run_mcp(live, scenario)
+    assert result["status"] == "launched" and result["runtime"] == "antigravity"
+    assert result["peer"] == "agy-helper" and result["handle"] == "conv-mcp-1" and result["alive"] is True
+    [recorded] = ledger["launches"]
+    assert recorded["status"] == "registered" and recorded["opened_by"] == "agy-lead"
+
+
+def test_launch_session_refuses_an_online_antigravity_name(live):
+    register_peer(live, "agy-helper", "antigravity", "conv-old")
+
+    async def scenario(client: Client):
+        return await client.call_tool("launch_session", {**LAUNCH, "runtime": "antigravity", "name": "agy-helper"})
+
+    result = run_mcp(live, scenario)
+    assert result.is_error is True and "peer_online" in result.content[0].text
+
+
+def test_launch_session_rejects_a_bad_name_and_an_unknown_runtime(live):
+    async def scenario(client: Client):
+        bad_name = await client.call_tool("launch_session", {**LAUNCH, "name": "bad/name"})
+        bad_runtime = await client.call_tool("launch_session", {**LAUNCH, "runtime": "human"})
+        return bad_name, bad_runtime
+
+    bad_name, bad_runtime = run_mcp(live, scenario)
+    assert bad_name.is_error is True and "invalid_argument" in bad_name.content[0].text
+    assert bad_runtime.is_error is True and "invalid_argument" in bad_runtime.content[0].text
