@@ -1086,6 +1086,7 @@ code{font-family:var(--mono);font-size:12px}
    h('span', { class: 'peer-name', title: p.peer, text: p.peer }),
    h('span', { class: 'rt-tag rt-' + p.runtime, title: '运行时：' + p.runtime, text: runtimeShort(p.runtime) })
   ];
+  if (p.meta && p.meta.role === 'relay') topChildren.push(h('span', { class: 'rt-tag', title: '专用转发会话：只转发 Bridge 消息，不接活', text: '邮差' }));
   if (p.unread_count > 0) {
    topChildren.push(h('span', { class: 'unread-badge', title: '未确认消息 ' + p.unread_count + ' 条', text: String(p.unread_count) }));
   }

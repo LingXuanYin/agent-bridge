@@ -1149,3 +1149,37 @@ async def test_a_lone_claude_peer_takes_its_own_messages(bridge):
     with anyio.fail_after(1):
         result = await bridge.wait("cb", "cb-sess", timeout=5, relay=True)
     assert [m["id"] for m in result["messages"]] == [msg["id"]] and "relay" not in result
+
+
+@pytest.mark.anyio
+async def test_the_dedicated_relay_is_preferred_and_takes_nothing_of_its_own(bridge):
+    pair(bridge, "agy")
+    for name in ("ca", "cb"):
+        bridge.register_peer(name, "claude", f"{name}-sess", "/workspace/ws")
+    bridge.register_peer("agent-bridge-relay", "claude", "relay-sess", "/workspace/ws", meta={"role": "relay"})
+    results: dict[str, dict] = {}
+
+    async def waiter(name, relay):
+        results[name] = await bridge.wait(name, f"{name}-sess" if name != "agent-bridge-relay" else "relay-sess",
+                                          timeout=5, relay=relay)
+
+    async with anyio.create_task_group() as tg:
+        for name, relay in (("cb", True), ("ca", True), ("agent-bridge-relay", "only")):
+            tg.start_soon(waiter, name, relay)
+            await until(lambda name=name: name in bridge._waiters)
+        direct, _ = bridge.send_message("agy", "agent-bridge-relay", "to the relay itself")
+        msg, _ = bridge.send_message("agy", "cb", "for cb")
+        await until(lambda: "agent-bridge-relay" in results)
+        for name in ("ca", "cb"):
+            bridge._waiters[name].supersede()
+    relay = results["agent-bridge-relay"]
+    assert relay["messages"] == [] and [f["message"]["id"] for f in relay["relay"]] == [msg["id"]]
+    assert results["ca"]["status"] == "superseded"  # the ordinary relay was not used
+    assert bridge.get_message(direct["id"])["deliveries"][0]["state"] == "pending"
+
+
+def test_broadcast_skips_the_relay_peer(bridge):
+    pair(bridge, "a", "b")
+    bridge.register_peer("agent-bridge-relay", "claude", "relay-sess", "/workspace/ws", meta={"role": "relay"})
+    msg, _ = bridge.send_message("a", "*", "everyone")
+    assert [d["peer"] for d in bridge.get_message(msg["id"])["deliveries"]] == ["b"]

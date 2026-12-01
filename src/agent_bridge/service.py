@@ -293,10 +293,11 @@ def _write_wake_file(wake_dir: str, peer: str, seq: int, message_id: str, now: s
 class _Waiter:
     """The single active waiter of a peer: a wake event plus a superseded flag."""
 
-    def __init__(self, relay: bool = False) -> None:
+    def __init__(self, relay: bool = False, only: bool = False) -> None:
         self.event = asyncio.Event()
         self.superseded = False
         self.relay = relay  # a Claude waiter that also forwards messages to other online Claude peers
+        self.only = only  # the dedicated relay session: forwards only, never takes messages of its own
 
     def wake(self) -> None:
         self.event.set()
@@ -556,7 +557,8 @@ class Bridge:
         if thread is None:
             thread = reply_row["thread"] if reply_row is not None else "thr_" + secrets.token_hex(6)
         if to == "*":
-            recipients = [row["peer"] for row in self._db.list_peers() if row["peer"] != from_peer]
+            recipients = [row["peer"] for row in self._db.list_peers()
+                          if row["peer"] != from_peer and json.loads(row["meta"]).get("role") != "relay"]
         else:
             _peer_name(to, "to")
             recipients = [to]
@@ -691,7 +693,7 @@ class Bridge:
     async def wait(self, peer: str, handle: str, timeout: float = 60,
                    kinds: list[str] | None = None,
                    is_disconnected: Callable[[], Any] | None = None,
-                   peek: bool = False, relay: bool = False) -> dict:
+                   peek: bool = False, relay: bool | str = False) -> dict:
         """Blocking long-poll (spec §5.1, decisions D1-D3).
         Returns {"status": "messages"|"superseded"|"timeout", "messages": [...]}.
         - peek=True: when eligible messages exist, return {"status": "pending", "messages": []}
@@ -713,6 +715,8 @@ class Bridge:
           "relay": [{"peer", "handle", "message"}]; the caller forwards each to that session
           and acks it as that peer. A Claude peer's own waiter leaves its messages to such a
           relay while one is waiting, and takes them itself otherwise.
+        - relay="only" (the dedicated relay session): forwards as above, takes nothing of its own, and
+          while it waits the other Claude waiters forward nothing.
         - waiter_active is announced (peer_updated) only when the waiter actually blocks, and
           announced off when that blocking waiter ends; waits that return at once emit nothing.
         """
@@ -734,8 +738,9 @@ class Bridge:
         budget = min(max(requested, 0.0), float(self.settings.wait_max_sec))
         loop = asyncio.get_running_loop()  # the deadline runs on loop time, not on the injected clock
         deadline = loop.time() + budget
-        relay = relay and row["runtime"] == "claude"
-        waiter = _Waiter(relay)
+        only = relay == "only"
+        relay = bool(relay) and row["runtime"] == "claude"
+        waiter = _Waiter(relay, only and relay)
         previous = self._waiters.get(peer)
         self._waiters[peer] = waiter
         if previous is not None:
@@ -747,7 +752,7 @@ class Bridge:
                 if waiter.superseded:
                     return {"status": "superseded", "messages": []}
                 relayed = self._relayable(peer) if relay else []
-                mine = self._db.pending_message_ids(peer, kinds)
+                mine = [] if waiter.only else self._db.pending_message_ids(peer, kinds)
                 if mine and not peek:
                     relay_peer = self._relay_for(peer)
                     if relay_peer is not None:
@@ -791,15 +796,20 @@ class Bridge:
     def _relay_for(self, peer: str) -> str | None:
         """Another Claude peer whose relay waiter is active, when `peer` is a Claude peer waiting now."""
         own = self._waiters.get(peer)
-        if own is None or not own.relay:
+        if own is None or not own.relay or own.only:
             return None
-        return next((other for other, w in self._waiters.items() if other != peer and w.relay), None)
+        relays = [other for other, w in self._waiters.items() if other != peer and w.relay]
+        return next((o for o in relays if self._waiters[o].only), relays[0] if relays else None)
 
     def _relayable(self, relay_peer: str) -> list[tuple[str, str]]:
-        """(peer, handle) of the other waiting Claude peers that have pending messages."""
+        """(peer, handle) of the other waiting Claude peers that have pending messages: none for an
+        ordinary relay while the dedicated one waits."""
+        mine = self._waiters.get(relay_peer)
+        if mine is not None and not mine.only and any(w.only for w in self._waiters.values()):
+            return []
         out = []
         for other, w in list(self._waiters.items()):
-            if other == relay_peer or not w.relay or not self._db.pending_message_ids(other, None):
+            if other == relay_peer or not w.relay or w.only or not self._db.pending_message_ids(other, None):
                 continue
             row = self._db.get_peer(other)
             if row is not None and row["handle"]:
@@ -859,10 +869,10 @@ class Bridge:
         waiter = self._waiters.get(peer)
         if waiter is not None:
             waiter.wake()
-            if waiter.relay:  # any other Claude relay may take it
-                for other, w in self._waiters.items():
-                    if other != peer and w.relay:
-                        w.wake()
+            if waiter.relay:  # the dedicated relay takes it, else any other Claude relay
+                relays = [w for other, w in self._waiters.items() if other != peer and w.relay]
+                for w in [w for w in relays if w.only] or relays:
+                    w.wake()
 
     def _notify_pending(self, thread: str, now: str) -> None:
         """Notify every peer with a pending delivery on `thread`, once each, naming its newest pending message."""

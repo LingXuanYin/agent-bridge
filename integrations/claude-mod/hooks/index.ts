@@ -9,8 +9,9 @@ const WAIT_SECONDS = 25 // long-poll length; $.http.fetch gives up after 30 s, s
 const RETRY_MS = 10_000
 const PEERS_TTL_MS = 5_000
 const BODY_MAX = 20_000 // characters of one body that go into the prompt
+const RELAY_NAME = 'agent-bridge-relay' // the dedicated relay session's name and peer name
 
-type Identity = { peer: string; url: string; workspace: string; explicitPeer: boolean }
+type Identity = { peer: string; url: string; workspace: string; explicitPeer: boolean; relayOnly: boolean }
 type Msg = { id: string; from: string; kind: string; body: string; refs?: string[] }
 type Relay = { peer: string; handle: string; message: Msg }
 type Peer = { peer: string; runtime: string; status: string }
@@ -85,9 +86,16 @@ async function identity($: EngineInterface, cwd: string, sessionId: string): Pro
   const fallback = `claude-${base.replace(UNSAFE, '-').trim() || 'workspace'}`
   const explicit = str(await $.env.get('AGENT_BRIDGE_PEER'))
     ?? files.map(c => str(c?.peers?.claude) ?? str(c?.peer)).find(Boolean)
-  const peer = explicit ?? (await nativeName($, sessionId)) ?? fallback
   const url = files.map(c => str(c?.bridge_url)).find(Boolean) ?? DEFAULT_URL
-  return { peer, url, workspace: cwd, explicitPeer: explicit !== undefined }
+  // The dedicated relay: AGENT_BRIDGE_RELAY_ONLY=1, or a session named agent-bridge-relay (a --bg session may not
+  // carry the launcher's environment). It forwards Bridge messages to other sessions and never starts a turn.
+  // The registry is read only when no explicit name is set, so start the relay outside a configured workspace.
+  const native = explicit === undefined ? await nativeName($, sessionId) : undefined
+  if ((await $.env.get('AGENT_BRIDGE_RELAY_ONLY')) === '1' || native === RELAY_NAME) {
+    return { peer: RELAY_NAME, url, workspace: cwd, explicitPeer: true, relayOnly: true }
+  }
+  const peer = explicit ?? native ?? fallback
+  return { peer, url, workspace: cwd, explicitPeer: explicit !== undefined, relayOnly: false }
 }
 
 async function http($: EngineInterface, base: string, method: string, path: string, body?: unknown): Promise<{ status: number; text: string }> {
@@ -97,7 +105,9 @@ async function http($: EngineInterface, base: string, method: string, path: stri
 }
 
 async function registerPeer($: EngineInterface, ctx: Ctx, me: Identity): Promise<number> {
-  const r = await http($, me.url, 'POST', '/api/peers/register', { peer: me.peer, runtime: 'claude', handle: ctx.handle, workspace: me.workspace })
+  const r = await http($, me.url, 'POST', '/api/peers/register', {
+    peer: me.peer, runtime: 'claude', handle: ctx.handle, workspace: me.workspace, ...(me.relayOnly ? { meta: { role: 'relay' } } : {}),
+  })
   if (r.status !== 200) $.ui.log(`[agent-bridge] register ${me.peer}: HTTP ${r.status}`, { to: 'debug' })
   return r.status
 }
@@ -286,7 +296,7 @@ async function receive($: EngineInterface, ctx: Ctx, me: Identity, gen: number):
         await bind($, ctx, me.workspace)
         return
       }
-      const r = await http($, me.url, 'GET', `/api/peers/${enc(me.peer)}/wait?handle=${enc(ctx.handle)}&timeout=${WAIT_SECONDS}&relay=1`)
+      const r = await http($, me.url, 'GET', `/api/peers/${enc(me.peer)}/wait?handle=${enc(ctx.handle)}&timeout=${WAIT_SECONDS}&relay=${me.relayOnly ? 'only' : '1'}`)
       if (ctx.gen !== gen) return
       if (r.status === 409) {
         // Not registered (the Bridge restarted, or the peer was dropped): register again, then wait.
@@ -316,7 +326,7 @@ async function receive($: EngineInterface, ctx: Ctx, me: Identity, gen: number):
       }
       if (res?.status !== 'messages') throw new Error(`wait answered HTTP ${r.status}`)
       // The Bridge already marked these delivered: deliver them even if this loop has gone stale.
-      if (res.messages.length > 0) await deliver($, ctx, me, res.messages)
+      if (res.messages.length > 0 && !me.relayOnly) await deliver($, ctx, me, res.messages) // the relay never prompts itself
       if (Array.isArray(res.relay) && res.relay.length > 0) await forward($, me, res.relay)
     } catch (err) {
       $.ui.log(`[agent-bridge] receive: ${String(err)}; retrying in ${RETRY_MS / 1000} s`, { to: 'debug' })
@@ -378,6 +388,7 @@ export const register: Register = (on) => {
   // A Bridge message another session forwarded here (see forward): remember its requests as deliver does,
   // so SendMessage answers carry reply_to and an answer left in the turn text is sent back.
   on('session.receive', (_, e, next) => {
+    if (ctx.me?.relayOnly) return { consumed: 'the Agent Bridge relay session takes no messages' } // no turn, no tokens
     if (e.agentId === undefined && (e.origin.kind === 'peer' || e.origin.kind === 'peer-send-message')) {
       for (const item of parseDelivered(e.text)) {
         if (item.kind !== 'request') continue

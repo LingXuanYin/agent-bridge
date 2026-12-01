@@ -426,3 +426,18 @@ test('ui.render: a forwarded Bridge message (origin peer) draws as a message fro
   })
   expect(plain).toMatchObject({ type: 'engine' })
 })
+
+test('relay session: registers as the relay, waits relay=only, forwards, never prompts itself and takes no inbound', async ($: Engine, on) => {
+  const { reqs, submitted, sent, clock } = fake(on, {
+    env: { AGENT_BRIDGE_RELAY_ONLY: '1' },
+    waits: [{ status: 'messages', messages: [NOTE], relay: [{ peer: 'claude-b', handle: 'sess-b', message: REQ }] }],
+  })
+  on('session.receive', (_, e) => ({ text: e.text }))
+  await $.session.start(START)
+  await clock.settle()
+  expect(posts(reqs, '/api/peers/register')[0]!.body).toMatchObject({ peer: 'agent-bridge-relay', meta: { role: 'relay' } })
+  expect(reqs.find(r => r.url.includes('/wait?'))!.url).toContain('relay=only')
+  expect(submitted).toEqual([])
+  expect(sent.length).toBe(1)
+  expect(await $.session.receive({ origin: { kind: 'peer' }, text: 'hello relay' })).toMatchObject({ consumed: expect.any(String) })
+})
