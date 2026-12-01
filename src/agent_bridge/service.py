@@ -293,9 +293,10 @@ def _write_wake_file(wake_dir: str, peer: str, seq: int, message_id: str, now: s
 class _Waiter:
     """The single active waiter of a peer: a wake event plus a superseded flag."""
 
-    def __init__(self) -> None:
+    def __init__(self, relay: bool = False) -> None:
         self.event = asyncio.Event()
         self.superseded = False
+        self.relay = relay  # a Claude waiter that also forwards messages to other online Claude peers
 
     def wake(self) -> None:
         self.event.set()
@@ -690,7 +691,7 @@ class Bridge:
     async def wait(self, peer: str, handle: str, timeout: float = 60,
                    kinds: list[str] | None = None,
                    is_disconnected: Callable[[], Any] | None = None,
-                   peek: bool = False) -> dict:
+                   peek: bool = False, relay: bool = False) -> dict:
         """Blocking long-poll (spec §5.1, decisions D1-D3).
         Returns {"status": "messages"|"superseded"|"timeout", "messages": [...]}.
         - peek=True: when eligible messages exist, return {"status": "pending", "messages": []}
@@ -707,6 +708,11 @@ class Bridge:
           client is gone, return without marking anything, so the messages stay
           pending for the next waiter.
         - Delivered-but-unacked messages are never returned again by wait (D3).
+        - relay=True (a Claude peer's waiter): also takes the pending messages of every other
+          Claude peer that is waiting now, marked delivered to that peer and returned under
+          "relay": [{"peer", "handle", "message"}]; the caller forwards each to that session
+          and acks it as that peer. A Claude peer's own waiter leaves its messages to such a
+          relay while one is waiting, and takes them itself otherwise.
         - waiter_active is announced (peer_updated) only when the waiter actually blocks, and
           announced off when that blocking waiter ends; waits that return at once emit nothing.
         """
@@ -728,7 +734,8 @@ class Bridge:
         budget = min(max(requested, 0.0), float(self.settings.wait_max_sec))
         loop = asyncio.get_running_loop()  # the deadline runs on loop time, not on the injected clock
         deadline = loop.time() + budget
-        waiter = _Waiter()
+        relay = relay and row["runtime"] == "claude"
+        waiter = _Waiter(relay)
         previous = self._waiters.get(peer)
         self._waiters[peer] = waiter
         if previous is not None:
@@ -739,7 +746,14 @@ class Bridge:
                 waiter.event.clear()
                 if waiter.superseded:
                     return {"status": "superseded", "messages": []}
-                if self._db.pending_message_ids(peer, kinds):
+                relayed = self._relayable(peer) if relay else []
+                mine = self._db.pending_message_ids(peer, kinds)
+                if mine and not peek:
+                    relay_peer = self._relay_for(peer)
+                    if relay_peer is not None:
+                        self._waiters[relay_peer].wake()
+                        mine = []  # another Claude session forwards them natively
+                if mine or relayed:
                     gone = is_disconnected() if is_disconnected is not None else False
                     if inspect.isawaitable(gone):
                         gone = await gone
@@ -749,9 +763,15 @@ class Bridge:
                         return {"status": "superseded", "messages": []}
                     if peek:
                         return {"status": "pending", "messages": []}
-                    claimed = self._claim(peer, kinds)
-                    if claimed:
-                        return {"status": "messages", "messages": self._messages(claimed)}
+                    claimed = self._claim(peer, kinds) if mine else []
+                    forwards = [{"peer": target, "handle": handle, "message": message}
+                                for target, handle in relayed
+                                for message in self._messages(self._claim(target, None))]
+                    if claimed or forwards:
+                        result = {"status": "messages", "messages": self._messages(claimed)}
+                        if forwards:
+                            result["relay"] = forwards
+                        return result
                 remaining = deadline - loop.time()
                 if remaining <= 0:
                     return {"status": "timeout", "messages": []}
@@ -767,6 +787,24 @@ class Bridge:
                 del self._waiters[peer]
                 if announced:
                     self._announce_peer(peer)  # waiter_active is off now
+
+    def _relay_for(self, peer: str) -> str | None:
+        """Another Claude peer whose relay waiter is active, when `peer` is a Claude peer waiting now."""
+        own = self._waiters.get(peer)
+        if own is None or not own.relay:
+            return None
+        return next((other for other, w in self._waiters.items() if other != peer and w.relay), None)
+
+    def _relayable(self, relay_peer: str) -> list[tuple[str, str]]:
+        """(peer, handle) of the other waiting Claude peers that have pending messages."""
+        out = []
+        for other, w in list(self._waiters.items()):
+            if other == relay_peer or not w.relay or not self._db.pending_message_ids(other, None):
+                continue
+            row = self._db.get_peer(other)
+            if row is not None and row["handle"]:
+                out.append((other, row["handle"]))
+        return out
 
     def _claim(self, peer: str, kinds: list[str] | None) -> list[str]:
         """Mark the eligible pending deliveries of `peer` as delivered; return their ids."""
@@ -821,6 +859,10 @@ class Bridge:
         waiter = self._waiters.get(peer)
         if waiter is not None:
             waiter.wake()
+            if waiter.relay:  # any other Claude relay may take it
+                for other, w in self._waiters.items():
+                    if other != peer and w.relay:
+                        w.wake()
 
     def _notify_pending(self, thread: str, now: str) -> None:
         """Notify every peer with a pending delivery on `thread`, once each, naming its newest pending message."""

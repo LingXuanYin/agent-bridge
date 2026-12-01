@@ -12,6 +12,7 @@ const BODY_MAX = 20_000 // characters of one body that go into the prompt
 
 type Identity = { peer: string; url: string; workspace: string; explicitPeer: boolean }
 type Msg = { id: string; from: string; kind: string; body: string; refs?: string[] }
+type Relay = { peer: string; handle: string; message: Msg }
 type Peer = { peer: string; runtime: string; status: string }
 type SendResult = { isDelivered: true } | { isDelivered: false; reason: string }
 
@@ -237,6 +238,27 @@ async function deliver($: EngineInterface, ctx: Ctx, me: Identity, msgs: Msg[]):
   }
 }
 
+// Messages for another online Claude session, handed to this one by the Bridge: sent natively, so that session
+// shows them as a message from a session (its own ui.render draws the Bridge sender), then acked as that peer.
+async function forward($: EngineInterface, me: Identity, relays: Relay[]): Promise<void> {
+  for (const { peer, handle, message } of relays) {
+    try {
+      const note = message.kind === 'request'
+        ? `\n[reply to Bridge peer ${message.from}, not the relaying session]`
+        : ''
+      const sent = await $.session.send({ to: { sessionId: handle }, text: format(message) + note })
+      if (!sent.isDelivered) {
+        $.ui.log(`[agent-bridge] relay ${message.id} to ${peer} not delivered, left unacked: ${sent.reason}`, { to: 'debug' })
+        continue
+      }
+      const r = await http($, me.url, 'POST', `/api/messages/${enc(message.id)}/ack`, { peer })
+      if (r.status !== 200) $.ui.log(`[agent-bridge] ack ${message.id} for ${peer}: HTTP ${r.status}`, { to: 'debug' })
+    } catch (err) {
+      $.ui.log(`[agent-bridge] relay ${message.id} to ${peer}: ${String(err)}`, { to: 'debug' })
+    }
+  }
+}
+
 async function bind($: EngineInterface, ctx: Ctx, cwd: string): Promise<void> {
   const handle = await $.session.id()
   const me = await identity($, cwd, handle)
@@ -264,7 +286,7 @@ async function receive($: EngineInterface, ctx: Ctx, me: Identity, gen: number):
         await bind($, ctx, me.workspace)
         return
       }
-      const r = await http($, me.url, 'GET', `/api/peers/${enc(me.peer)}/wait?handle=${enc(ctx.handle)}&timeout=${WAIT_SECONDS}`)
+      const r = await http($, me.url, 'GET', `/api/peers/${enc(me.peer)}/wait?handle=${enc(ctx.handle)}&timeout=${WAIT_SECONDS}&relay=1`)
       if (ctx.gen !== gen) return
       if (r.status === 409) {
         // Not registered (the Bridge restarted, or the peer was dropped): register again, then wait.
@@ -295,6 +317,7 @@ async function receive($: EngineInterface, ctx: Ctx, me: Identity, gen: number):
       if (res?.status !== 'messages') throw new Error(`wait answered HTTP ${r.status}`)
       // The Bridge already marked these delivered: deliver them even if this loop has gone stale.
       if (res.messages.length > 0) await deliver($, ctx, me, res.messages)
+      if (Array.isArray(res.relay) && res.relay.length > 0) await forward($, me, res.relay)
     } catch (err) {
       $.ui.log(`[agent-bridge] receive: ${String(err)}; retrying in ${RETRY_MS / 1000} s`, { to: 'debug' })
       await $.clock.sleep(RETRY_MS)
@@ -352,6 +375,19 @@ export const register: Register = (on) => {
     return next(e)
   })
 
+  // A Bridge message another session forwarded here (see forward): remember its requests as deliver does,
+  // so SendMessage answers carry reply_to and an answer left in the turn text is sent back.
+  on('session.receive', (_, e, next) => {
+    if (e.agentId === undefined && (e.origin.kind === 'peer' || e.origin.kind === 'peer-send-message')) {
+      for (const item of parseDelivered(e.text)) {
+        if (item.kind !== 'request') continue
+        ctx.asked.set(item.id, item.from)
+        ctx.pending.set(item.from, item.id)
+      }
+    }
+    return next(e)
+  })
+
   // A main-loop turn that was given requests: remember them. The model may answer with SendMessage
   // (session.send above) or only in its text; at the end of an answered turn, the rest get the text as a reply.
   on('turn.start', (_, e, next) => {
@@ -378,10 +414,14 @@ export const register: Register = (on) => {
     return r
   })
 
-  // Render Bridge deliveries in the transcript as peer mail (`Message from <peer>`) rather than `Prompt from the agent-bridge plugin`.
+  // Render Bridge deliveries as `Message from <Bridge sender>`. A forwarded one (origin peer) is drawn whole, its
+  // label included; a prompt.submit fallback (origin plugin) keeps the engine's plugin label above this row.
   on('ui.render', { component: 'UserMessage' }, ($, e, next) => {
     const origin = e.props.origin
-    if (origin.kind !== 'plugin' || (origin.name !== 'agent-bridge' && !origin.name.startsWith('agent-bridge@'))) return next(e)
+    const ours = origin.kind === 'plugin'
+      ? origin.name === 'agent-bridge' || origin.name.startsWith('agent-bridge@')
+      : origin.kind === 'peer' || origin.kind === 'peer-send-message'
+    if (!ours) return next(e)
     const items = parseDelivered(e.props.text)
     if (items.length === 0) return next(e)
     const { Box, Text } = $.ui.resolve(e)

@@ -42,6 +42,7 @@ function fake(on: On, opts: Opts = {}) {
   const submitted: string[] = []
   const transcript: string[] = []
   const sent: string[] = [] // recipients that reached the native session.send
+  const sentTexts: string[] = []
   let n = 0
   let sessionId = ME
   const clock = mock.clock(on, { now: NOW })
@@ -75,6 +76,7 @@ function fake(on: On, opts: Opts = {}) {
   })
   on('session.send', (_, e) => {
     sent.push(e.to)
+    sentTexts.push(e.text)
     return { isDelivered: true }
   })
   on('tool.call', () => ({ result: { listing: 'ORIGINAL' }, text: 'ORIGINAL' }))
@@ -115,7 +117,7 @@ function fake(on: On, opts: Opts = {}) {
   }
 
   return {
-    o, reqs, log, submitted, transcript, sent, clock, listed,
+    o, reqs, log, submitted, transcript, sent, sentTexts, clock, listed,
     setSession(id: string) { sessionId = id },
     setFile(path: string, content: string) { files[norm(path)] = content },
     pushWait(...items: (object | 'conflict')[]) { waits.push(...items) },
@@ -383,4 +385,44 @@ test('rename / delayed registry write: receive detects updated nativeName after 
   const regs = posts(f.reqs, '/api/peers/register').map(r => r.body.peer)
   expect(regs).toEqual(['temp-01', 'renamed-leader'])
   expect(f.submitted.length).toBe(1)
+})
+
+test('relay: a message the Bridge hands over for another Claude session is sent natively, then acked as that peer', async ($: Engine, on) => {
+  const { reqs, log, sent, sentTexts: texts, submitted, clock } = fake(on, {
+    waits: [{ status: 'messages', messages: [], relay: [{ peer: 'claude-b', handle: 'sess-b', message: REQ }] }],
+  })
+  await $.session.start(START)
+  await clock.settle()
+  expect(reqs.find(r => r.url.includes('/wait?'))!.url).toContain('relay=1')
+  expect(sent.length).toBe(1)
+  expect(texts).toEqual(['[agent-bridge] agy-lead · request · msg_req\nplease check the schema\nrefs: docs/a.md, docs/b.md\n[reply to Bridge peer agy-lead, not the relaying session]'])
+  expect(submitted).toEqual([]) // not this session's message
+  expect(log).toContain('ack:msg_req')
+  expect(reqs.filter(r => r.url.endsWith('/ack')).map(r => r.body)).toEqual([{ peer: 'claude-b' }])
+  expect(messagesPosted(reqs)).toEqual([]) // the relay's own send is not observed as traffic
+})
+
+test('relay: a forwarded request received from a session is remembered, so a SendMessage answer carries reply_to', async ($: Engine, on) => {
+  const { reqs, clock } = fake(on, { peers: [AGY] })
+  on('session.receive', (_, e) => ({ text: e.text }))
+  await $.session.start(START)
+  await clock.settle()
+  await $.session.receive({ origin: { kind: 'peer', plugin: 'agent-bridge' }, text: '[agent-bridge] agy-lead · request · msg_fwd\nplease look' })
+  await $.session.send({ to: 'agy-lead', text: 'looked', origin: { kind: 'model' } })
+  await clock.settle()
+  expect(messagesPosted(reqs)).toEqual([{ from: SELF, to: 'agy-lead', body: 'looked', kind: 'reply', reply_to: 'msg_fwd' }])
+})
+
+test('ui.render: a forwarded Bridge message (origin peer) draws as a message from the Bridge sender', async ($: Engine, on) => {
+  fake(on)
+  const row = await $.ui.render({
+    surface: 'terminal', component: 'UserMessage', requestId: 'r4',
+    props: { text: '[agent-bridge] agy-lead · notice · msg_2\nhello', origin: { kind: 'peer' }, isExpanded: false },
+  })
+  expect(JSON.stringify(row)).toContain('Message from agy-lead')
+  const plain = await $.ui.render({
+    surface: 'terminal', component: 'UserMessage', requestId: 'r5',
+    props: { text: 'just a session message', origin: { kind: 'peer' }, isExpanded: false },
+  })
+  expect(plain).toMatchObject({ type: 'engine' })
 })

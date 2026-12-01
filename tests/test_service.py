@@ -1115,3 +1115,37 @@ def test_observe_only_must_be_a_boolean(bridge):
     with pytest.raises(BridgeError) as err:
         bridge.send_message("a", "b", "hi", observe_only="yes")
     assert err.value.code == "invalid_argument"
+
+
+@pytest.mark.anyio
+async def test_relay_hands_a_claude_peers_message_to_another_waiting_claude_peer(bridge):
+    pair(bridge, "agy")
+    for name in ("ca", "cb"):
+        bridge.register_peer(name, "claude", f"{name}-sess", "/workspace/ws")
+    results: dict[str, dict] = {}
+
+    async def waiter(name):
+        results[name] = await bridge.wait(name, f"{name}-sess", timeout=5, relay=True)
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(waiter, "cb")
+        await until(lambda: "cb" in bridge._waiters)
+        tg.start_soon(waiter, "ca")
+        await until(lambda: "ca" in bridge._waiters)
+        msg, _ = bridge.send_message("agy", "cb", "for cb")
+        await until(lambda: "ca" in results)
+        bridge._waiters["cb"].supersede()  # end cb's wait: it must not have taken the message
+    forwarded = results["ca"]["relay"]
+    assert [(f["peer"], f["handle"], f["message"]["id"]) for f in forwarded] == [("cb", "cb-sess", msg["id"])]
+    assert results["ca"]["messages"] == [] and results["cb"]["status"] == "superseded"
+    assert bridge.get_message(msg["id"])["deliveries"][0]["state"] == "delivered"
+
+
+@pytest.mark.anyio
+async def test_a_lone_claude_peer_takes_its_own_messages(bridge):
+    pair(bridge, "agy")
+    bridge.register_peer("cb", "claude", "cb-sess", "/workspace/ws")
+    msg, _ = bridge.send_message("agy", "cb", "only me")
+    with anyio.fail_after(1):
+        result = await bridge.wait("cb", "cb-sess", timeout=5, relay=True)
+    assert [m["id"] for m in result["messages"]] == [msg["id"]] and "relay" not in result
