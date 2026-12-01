@@ -21,7 +21,7 @@
     }
   },
   "scripts": {
-    "test": "node --test test"
+    "test": "node --test"
   },
   "peerDependencies": {
     "@deepseek-ai/dsh-llm": ">=0.2.2-rc.5 <0.3.0"
