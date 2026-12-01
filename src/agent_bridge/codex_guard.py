@@ -28,8 +28,8 @@ STOP_WAIT_SEC = 5
 
 
 def pid_alive(pid: int) -> bool:
-    """Whether a process with this pid runs. On POSIX a zombie still counts as alive; a parent that started the
-    process should ask its Popen.poll() instead."""
+    """Whether a process with this pid runs. On Linux a zombie (exited, not yet reaped) counts as gone; on other
+    POSIX systems it still counts as alive, so a parent that started the process should ask its Popen.poll()."""
     if os.name == "nt":
         import ctypes  # Windows only
         from ctypes import wintypes
@@ -50,7 +50,11 @@ def pid_alive(pid: int) -> bool:
         return False
     except PermissionError:
         return True
-    return True
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as stat:  # Linux: the state letter follows the ")" of the name
+            return stat.read().rsplit(b")", 1)[1].split()[0] != b"Z"
+    except (OSError, IndexError):
+        return True
 
 
 def kill_tree(pid: int) -> None:

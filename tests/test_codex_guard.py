@@ -87,6 +87,7 @@ def test_kill_tree_takes_a_process_and_its_children(tmp_path):
     try:
         child, grand = int(wait_for_file(child_pid_file)), int(wait_for_file(grand_pid_file))
         codex_guard.kill_tree(proc.pid)
+        proc.wait(10)  # reap our own child; the grandchild is reparented to init, which reaps it
         assert wait_dead(child, 10) and wait_dead(grand, 10)
     finally:
         if proc.poll() is None:

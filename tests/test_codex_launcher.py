@@ -44,6 +44,7 @@ def isolated(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
 def codex_exe(tmp_path: Path) -> str:
     path = tmp_path / "codex.exe"
     path.write_bytes(b"MZ")
+    path.chmod(0o755)  # POSIX: shutil.which only finds executable files
     return str(path)
 
 
@@ -170,6 +171,7 @@ def test_state_dir_defaults_under_the_bridge_home_and_follows_the_override(tmp_p
 def test_shim_without_a_native_exe_is_refused(tmp_path):
     shim = tmp_path / "codex.cmd"
     shim.write_text("@echo off\n", encoding="utf-8")
+    shim.chmod(0o755)
     with pytest.raises(session_cli.CliError) as caught:
         session_cli.resolve_codex(str(shim))
     assert caught.value.code == 2 and "no native codex.exe" in caught.value.message
@@ -178,7 +180,8 @@ def test_shim_without_a_native_exe_is_refused(tmp_path):
 def test_shim_is_swapped_for_the_native_exe_in_its_package(tmp_path):
     shim = tmp_path / "codex.cmd"
     shim.write_text("@echo off\n", encoding="utf-8")
-    exe = tmp_path / "node_modules" / "@openai" / "codex" / "vendor" / "x86_64" / "codex" / "codex.exe"
+    shim.chmod(0o755)
+    exe =tmp_path / "node_modules" / "@openai" / "codex" / "vendor" / "x86_64" / "codex" / "codex.exe"
     exe.parent.mkdir(parents=True)
     exe.write_bytes(b"MZ")
     assert Path(session_cli.resolve_codex(str(shim))) == exe

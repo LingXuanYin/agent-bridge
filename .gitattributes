@@ -1,0 +1,5 @@
+# Text files are stored and checked out with LF on every OS, so byte-level comparisons in tests
+# (e.g. the SKILL.md copies) behave the same on Windows runners with core.autocrlf.
+* text=auto eol=lf
+*.png binary
+*.ico binary

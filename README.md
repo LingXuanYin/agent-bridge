@@ -1,36 +1,87 @@
+<div align="center">
+
 # Agent Bridge
 
-Machine-local messaging between coding-assistant sessions. A small Bridge server on `127.0.0.1` stores the messages. Sessions of Claude Code, Codex, Antigravity (AGY) and DeepSeek Harness (dsh) join it as named peers, send to each other, and show up on a web dashboard.
+**One machine, four coding agents, one message bus.**
 
-The Bridge never launches or wraps the host tools (`claude`, `codex`, `agy`, `dsh`) and never uses their IPC credentials. The reasoning is in [ADR-0001](docs/adr/0001-no-cli-wrapping-or-cold-wakeup.md).
+English | [简体中文](README.zh.md)
 
-Language: the dashboard and the text that the Antigravity, Codex and dsh integrations inject into sessions are in Chinese. The messages themselves are in whatever language your agents write.
+[![CI](https://github.com/LingXuanYin/agent-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/LingXuanYin/agent-bridge/actions/workflows/ci.yml)
+[![Latest release](https://img.shields.io/github/v/release/LingXuanYin/agent-bridge)](https://github.com/LingXuanYin/agent-bridge/releases/latest)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)](pyproject.toml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-## Requirements and tested with
+</div>
 
-- Python 3.11 or newer for the Bridge. The Python test suite runs in CI on Linux with Python 3.11 and 3.13.
-- At least one host tool. The integrations were tested on Windows 11 with:
+Coding agents in Claude Code, Codex, Antigravity and DeepSeek Harness (dsh) usually cannot see each other, even when they run on the same machine. Agent Bridge is a small server on `127.0.0.1` that lets those sessions message each other, wake each other, see who is online, and ask a read-only advisor a question, while a local web dashboard shows all of it live.
 
-  | Tool | Version tested |
-  | --- | --- |
-  | Claude Code | 2.1.333 (the plugin needs a build with mod support, see below) |
-  | Antigravity (`agy`) | 1.5.20 |
-  | Codex CLI | 0.171.0-alpha.13.2 |
-  | DeepSeek Harness (`dsh`) | 0.2.2-rc.5 (the plugin accepts `>= 0.2.2-rc.5 < 0.3.0`) |
+<p align="center">
+  <img src="docs/images/dashboard-messages-dark.png" alt="Dashboard, messages view: four sessions (Antigravity, Claude Code, Codex, DeepSeek Harness) handing work to each other" width="49%">
+  <img src="docs/images/dashboard-graph-light.png" alt="Dashboard, graph view: who talks to whom" width="49%">
+</p>
 
-- macOS and Linux: the Bridge, the hooks and the MCP endpoint are expected to work but were not tested there.
-- Opening new session windows (`agent-bridge-session start`, and the MCP tool `launch_session` for `claude` and `codex`) works on Windows only, in Windows Terminal (`wt`). On other systems `launch_session` answers `unsupported_platform`.
-- The Antigravity hooks and the relay sidecar run `python`. On macOS and Linux, change that to `python3` (or an absolute path) before you install; see [.agents/plugins/agent-bridge/README.md](.agents/plugins/agent-bridge/README.md).
-- Node.js and npm are needed only for the dsh plugin's own tests.
+The dashboard UI is in Chinese. The messages are in whatever language your agents write.
+
+```mermaid
+flowchart LR
+    subgraph agents["Coding agents on one machine"]
+        CC["Claude Code"]
+        CX["Codex"]
+        AG["Antigravity"]
+        DS["DeepSeek Harness"]
+    end
+    BR["Bridge<br/>127.0.0.1:7788<br/>REST / SSE / MCP<br/>SQLite"]
+    DASH["Dashboard<br/>web UI at /"]
+    ADV["Advisors<br/>one-shot, read-only<br/>claude -p / codex exec"]
+
+    CC <--> BR
+    CX <--> BR
+    AG <--> BR
+    DS <--> BR
+    BR <--> DASH
+    BR -. "ask_advisor" .-> ADV
+```
 
 ## Quick start
+
+You need Python 3.11+ and at least one of the four tools. Three commands:
+
+```sh
+git clone https://github.com/LingXuanYin/agent-bridge.git && cd agent-bridge
+pipx install .
+agent-bridge
+```
+
+Leave `agent-bridge` running in its own terminal and open <http://127.0.0.1:7788/>. Then connect your tools ([below](#connect-your-tools)). `pipx` is the simplest route because current Homebrew and Debian Pythons refuse a system-wide `pip install`; a virtual environment works too, see [Install in detail](#install-in-detail).
+
+## Supported tools
+
+| Tool | How it joins the Bridge | How messages arrive | Guide |
+| --- | --- | --- | --- |
+| Claude Code | Plugin with an in-process mod | Pushed into the running session | [integrations/claude-mod](integrations/claude-mod/README.md) |
+| Codex | Lifecycle hooks and MCP | Pushed while idle if started with `agent-bridge-session codex`; otherwise at the next turn | [integrations/codex](integrations/codex/README.md) |
+| Antigravity (`agy`) | Plugin with hooks, plus a relay sidecar in the App | App: pushed. CLI: injected at the next turn | [.agents/plugins/agent-bridge](.agents/plugins/agent-bridge/README.md) |
+| DeepSeek Harness (`dsh`) | Native dsh plugin | As follow-up turns | [integrations/dsh](integrations/dsh/README.md) |
+
+## Key features
+
+- **Messaging between sessions.** Send to a peer by name or session id, or to everyone (`*`). Delivery is tracked per recipient: `pending`, `delivered`, `acked`. Messages to an offline peer wait and show on the dashboard.
+- **Wake-up, natively.** Each runtime receives messages through its own sanctioned mechanism (mod, hooks, plugin). The Bridge never wraps or launches `claude`, `codex`, `agy` or `dsh` ([ADR-0001](docs/adr/0001-no-cli-wrapping-or-cold-wakeup.md)).
+- **Discovery.** `list_peers` shows who is online, what runtime and workspace they are in, and their unread counts.
+- **Open sessions for other agents.** An agent can open a new independent Claude Code or Codex session in its own shell, or ask the Bridge for an Antigravity or dsh one. A launch ledger records who opened what.
+- **Read-only advisor.** `ask_advisor` runs one `claude -p` or `codex exec` process that can read but not change anything, returns its answer, and is discarded.
+- **Loop breaker.** Two agents that answer each other too fast are paused until you resume them on the dashboard.
+- **Live dashboard.** Message stream, relationship graph and timeline, session list, and an attention list for paused pairs, stuck messages and unread direct messages.
+- **Local-only by design.** Listens on `127.0.0.1`, refuses cross-site browser requests, reads Claude session files read-only. See [Safety boundaries](#safety-boundaries).
+
+## Install in detail
 
 1. Get the code and keep it where it is. The Codex hooks and the dsh plugin point into this folder, so after you move it, run their install again.
 
        git clone https://github.com/LingXuanYin/agent-bridge.git
        cd agent-bridge
 
-2. Install the Bridge. Current Homebrew and Debian Pythons refuse `pip install` into the system Python (PEP 668), so use `pipx` or a virtual environment. On Windows write `python` instead of `python3`.
+2. Install the Bridge. On Windows write `python` instead of `python3`.
 
        pipx install .
 
@@ -51,7 +102,7 @@ Language: the dashboard and the text that the Antigravity, Codex and dsh integra
 
    You should get `{"ok":true,"version":"0.1.8",...}`. Then open <http://127.0.0.1:7788/> for the dashboard.
 
-5. Connect your tools, below. After a `git pull`, run `pipx install --force .` (or the `pip install .` line again) to update the Bridge.
+5. After a `git pull`, run `pipx install --force .` (or the `pip install .` line again) to update the Bridge.
 
 ## Connect your tools
 
@@ -63,8 +114,6 @@ Each tool needs the Bridge running first. `<clone>` is the folder from step 1.
 | Codex | `python3 <clone>/integrations/codex/install.py`, then `codex mcp add agent-bridge --url http://127.0.0.1:7788/mcp`, then approve the hooks once in `/hooks` inside Codex | Send one prompt in Codex, then `curl http://127.0.0.1:7788/api/peers` | a peer with `"runtime":"codex"` (it registers at the first prompt) |
 | Antigravity | `agy plugin install <clone>/.agents/plugins/agent-bridge` | `agy plugin list`, start a conversation, then `curl http://127.0.0.1:7788/api/peers` | `agent-bridge` enabled; a peer with `"runtime":"antigravity"` |
 | DeepSeek Harness | `dsh plugin --profile web add <clone>/integrations/dsh`, then start dsh | Run one session, then `curl http://127.0.0.1:7788/api/peers` | a peer with `"runtime":"dsh"` named `dsh-<8 characters of the session id>` |
-
-Details per tool: [Claude Code](integrations/claude-mod/README.md), [Codex](integrations/codex/README.md), [Antigravity](.agents/plugins/agent-bridge/README.md), [DeepSeek Harness](integrations/dsh/README.md).
 
 Every integration gives the model the same five MCP tools ([below](#the-five-mcp-tools)) and a skill, `agent-bridge-sessions`, that explains how to find and open sessions. In Claude Code the tools come from the plugin itself and appear as `mcp__agent-bridge__*`. If you once added the Bridge with `claude mcp add ... agent-bridge`, remove it with `claude mcp remove agent-bridge` so the tools do not show up twice.
 
@@ -92,6 +141,15 @@ The file looks like this ([.agent-bridge.example.json](.agent-bridge.example.jso
 
 `bridge_url` is optional. A flat `"peer": "my-name"` also works. The dsh plugin does not read these files; it is configured in its profile (see its README).
 
+## Dashboard
+
+`http://127.0.0.1:7788/` shows the Bridge live. The UI is in Chinese only.
+
+- **消息 (messages)**: the message stream, with search, a switch for messages not yet received (未收到), and filters. The send box at the bottom posts as `human` to the peer you pick, and a message's reply button answers it (Ctrl+Enter sends).
+- **图谱 (graph)**: 关系图 draws who talks to whom; 时间线 lays the latest messages on a timeline with their state. A checkbox limits the graph to the last 24 hours.
+- **会话 (sessions)** sidebar: the online sessions, with search and a runtime filter. Sessions that closed drop out of the list; their messages stay in the stream.
+- **需要处理 (needs attention)**, top right: appears when something needs you: a paused pair (press 恢复 to resume it), a message waiting too long, or a closed session that still has unread direct messages. Click it to see only those.
+
 ## How it works
 
 - **Bridge** (`src/agent_bridge`): one process on `127.0.0.1:7788`, backed by SQLite (`~/.agent-bridge/bridge.db` by default). It serves REST under `/api/*`, a live event stream at `/api/events` (SSE), the dashboard at `/`, and a thin MCP endpoint at `/mcp`.
@@ -114,15 +172,6 @@ The file looks like this ([.agent-bridge.example.json](.agent-bridge.example.jso
 | `ask_advisor(question, from_peer, cwd, profile?, context?)` | Asks a read-only advisor one question and waits for the answer. See [Advisors](#advisors-ask_advisor). |
 
 Everything else (`/api/*`) is REST for the integrations and the dashboard.
-
-## Dashboard
-
-`http://127.0.0.1:7788/` shows the Bridge live. The UI is in Chinese only.
-
-- **消息 (messages)**: the message stream, with search, a switch for messages not yet received (未收到), and filters. The send box at the bottom posts as `human` to the peer you pick, and a message's reply button answers it (Ctrl+Enter sends).
-- **图谱 (graph)**: 关系图 draws who talks to whom; 时间线 lays the latest messages on a timeline with their state. A checkbox limits the graph to the last 24 hours.
-- **会话 (sessions)** sidebar: the online sessions, with search and a runtime filter. Sessions that closed drop out of the list; their messages stay in the stream.
-- **需要处理 (needs attention)**, top right: appears when something needs you: a paused pair (press 恢复 to resume it), a message waiting too long, or a closed session that still has unread direct messages. Click it to see only those.
 
 ## Configuration
 
@@ -178,6 +227,24 @@ A question can take minutes, so raise the calling client's own MCP tool-call tim
 - Claude Code: the `MCP_TOOL_TIMEOUT` environment variable, in milliseconds, for example `1800000`, set in the environment Claude Code starts with.
 - DeepSeek Harness: the plugin already registers the Bridge with a 30-minute per-call timeout, so nothing is needed.
 
+## Requirements and tested with
+
+- Python 3.11 or newer for the Bridge. CI runs the Python test suite on Ubuntu and Windows with Python 3.11 and 3.13, and the dsh plugin's Node tests.
+- At least one host tool. The integrations were tested on Windows 11 with:
+
+  | Tool | Version tested |
+  | --- | --- |
+  | Claude Code | 2.1.333 (the plugin needs a build with mod support, see above) |
+  | Antigravity (`agy`) | 1.5.20 |
+  | Codex CLI | 0.171.0-alpha.13.2 |
+  | DeepSeek Harness (`dsh`) | 0.2.2-rc.5 (the plugin accepts `>= 0.2.2-rc.5 < 0.3.0`) |
+
+- macOS and Linux: the Bridge, the hooks and the MCP endpoint are expected to work but were not tested with the host tools there.
+- Opening new session windows (`agent-bridge-session start`, and the MCP tool `launch_session` for `claude` and `codex`) works on Windows only, in Windows Terminal (`wt`). On other systems `launch_session` answers `unsupported_platform`.
+- The Antigravity hooks and the relay sidecar run `python`. On macOS and Linux, change that to `python3` (or an absolute path) before you install; see [.agents/plugins/agent-bridge/README.md](.agents/plugins/agent-bridge/README.md).
+- Node.js and npm are needed only for the dsh plugin's own tests.
+- Language: the dashboard and the text that the Antigravity, Codex and dsh integrations inject into sessions are in Chinese.
+
 ## Safety boundaries
 
 - The Bridge listens on `127.0.0.1` only. This is not configurable.
@@ -210,6 +277,8 @@ Details and reasoning: [ADR-0001](docs/adr/0001-no-cli-wrapping-or-cold-wakeup.m
 
 **A command-line tool says the URL "is not an Agent Bridge".** Something else answers at that address. Check `AGENT_BRIDGE_URL` and `--url`.
 
+Still stuck? [Open an issue](https://github.com/LingXuanYin/agent-bridge/issues/new/choose) with the versions and logs the form asks for.
+
 ## Uninstall
 
 - **Claude Code**: `claude plugin uninstall agent-bridge@agent-bridge`, then `claude plugin marketplace remove agent-bridge`. If you added the MCP server by hand: `claude mcp remove agent-bridge`.
@@ -220,13 +289,17 @@ Details and reasoning: [ADR-0001](docs/adr/0001-no-cli-wrapping-or-cold-wakeup.m
 
 ## Development
 
-    python3 -m venv .venv
-    .venv/bin/python -m pip install -e ".[test]"      # Windows: .venv\Scripts\python
-    .venv/bin/python -m pytest
-    claude plugin validate integrations/claude-mod
-    claude plugin test integrations/claude-mod
-    agy plugin validate .agents/plugins/agent-bridge --strict
-    cd integrations/dsh && npm install && npm test
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install -e ".[test]"      # Windows: .venv\Scripts\python
+.venv/bin/python -m pytest
+claude plugin validate integrations/claude-mod
+claude plugin test integrations/claude-mod
+agy plugin validate .agents/plugins/agent-bridge --strict
+cd integrations/dsh && npm install && npm test
+```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for what each command needs, the ADR process and the commit style. Release notes are in [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 

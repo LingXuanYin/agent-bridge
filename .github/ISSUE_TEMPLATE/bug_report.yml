@@ -1,0 +1,75 @@
+name: Bug report
+description: Something does not work as the README says it should.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Please check the [Troubleshooting section](https://github.com/LingXuanYin/agent-bridge#troubleshooting) first. Do not paste secrets or private message contents; trim the logs.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: Describe the problem and what you saw instead of the expected result.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Start `agent-bridge`
+        2. Install the plugin in ...
+        3. Send a message from ... to ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Agent Bridge version
+      description: The `version` field of `curl http://127.0.0.1:7788/api/health`, or `pip show agent-bridge`.
+      placeholder: "0.1.8"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      placeholder: "Windows 11 / macOS 15 / Ubuntu 24.04"
+    validations:
+      required: true
+  - type: dropdown
+    id: integration
+    attributes:
+      label: Integration involved
+      description: Pick every runtime that takes part, or "Bridge or dashboard only".
+      multiple: true
+      options:
+        - Claude Code
+        - Codex
+        - Antigravity
+        - DeepSeek Harness
+        - Bridge or dashboard only
+    validations:
+      required: true
+  - type: input
+    id: cli-version
+    attributes:
+      label: Version of that CLI
+      description: For example `claude --version`, `codex --version`, `agy --version`, `dsh --version`. List each one involved.
+      placeholder: "claude 2.1.333"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs and output
+      description: The Bridge's terminal output, hook errors (set `AGENT_BRIDGE_DEBUG=1` for the Antigravity and Codex hooks), and relevant `curl` results from `/api/health` or `/api/peers`.
+      render: shell

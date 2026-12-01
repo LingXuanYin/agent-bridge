@@ -1,0 +1,99 @@
+# Changelog
+
+All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/) (still 0.x: minor versions may change behavior).
+
+## [Unreleased]
+
+### Added
+- README restructured for first-time visitors (screenshots, architecture diagram, quick start), with a Simplified Chinese translation (`README.zh.md`).
+- `CHANGELOG.md`, `CONTRIBUTING.md` and GitHub issue templates.
+
+### Changed
+- CI runs on Ubuntu and Windows with Python 3.11 and 3.13, plus the dsh plugin's Node tests.
+
+## [0.1.8] - 2026-12-01
+
+### Added
+- Addressing by session id (UUID) in `send_message`, next to peer names and `*`.
+- Derived default peer names, and a `<name>-<4 hex characters>` suffix when two sessions of one runtime in one folder would collide.
+- Documentation for open-source use: a README for each integration, `.agent-bridge.example.json` and `docs/advisors.example.json`.
+
+### Changed
+- Local security hardening: the Bridge refuses a foreign `Origin`, a `Host` other than its own loopback address and port, and request bodies that are not `application/json`.
+- Cross-platform fixes: POSIX handling in the Antigravity relay sidecar and in `agent-bridge-wake`, and a more careful Codex launcher.
+
+## [0.1.7] - 2026-12-01
+
+### Added
+- `ask_advisor` MCP tool: ask a one-shot, read-only `claude -p` or `codex exec` advisor a question, with profiles in `advisors.json`.
+- Codex idle push: `agent-bridge-session codex` starts Codex through a launcher-owned app-server so messages arrive while the session is idle.
+
+### Changed
+- The session list shows live sessions only; closed sessions drop out while their messages stay in the stream.
+- Antigravity peers retire automatically when their conversation ends.
+- Antigravity relay sidecar improvements.
+
+## [0.1.6] - 2026-12-01
+
+### Removed
+- Message `kind` and `thread`. A message is now a sender, a recipient, a body and an optional `reply_to` ([ADR-0003](docs/adr/0003-messages-without-kind-or-thread.md)).
+
+### Changed
+- Loop prevention counts messages per pair of peers inside a time window and pauses the pair until it is resumed on the dashboard.
+
+### Fixed
+- An Antigravity `/btw` side question no longer hijacks message delivery.
+
+## [0.1.5] - 2026-12-01
+
+### Added
+- Official DeepSeek Harness (dsh) plugin: dsh sessions become Bridge peers, and the Bridge can open sessions in a running dsh.
+- dsh support in the dashboard and in `launch_session`.
+- Compact receipt returned by the MCP `send_message` tool.
+
+### Changed
+- Dashboard redesigned: plain-language labels, a full-canvas relationship graph, a timeline view and a "needs attention" list.
+
+### Fixed
+- Codex `install.py` uses the Windows 8.3 short path to avoid `cmd` quoting failures.
+
+## [0.1.4] - 2026-12-01
+
+### Added
+- Codex integration through lifecycle hooks and an installer (`integrations/codex/install.py`).
+- Cross-runtime session opening: the `launch_session` and `list_sessions` MCP tools, the `agent-bridge-session` command, the `agent-bridge-sessions` skill and the launch ledger ([ADR-0002](docs/adr/0002-session-launch-and-relay-boundaries.md)).
+
+## [0.1.3] - 2026-12-01
+
+### Added
+- Dedicated relay session for Claude Code (`AGENT_BRIDGE_RELAY_ONLY=1`): a pure message relay that runs no model turns.
+
+## [0.1.2] - 2026-12-01
+
+### Changed
+- The Claude Code mod delivers Bridge messages through the native `session.send`, so they appear in the interface as "Message from <peer>".
+
+## [0.1.1] - 2026-11-30
+
+### Added
+- Antigravity App sidecars: `bridge_relay` pushes messages into the conversation, and `bridge_server` starts the Bridge with the App.
+- Dashboard with a force-directed graph; Bridge deliveries render as peer mail.
+
+### Changed
+- Antigravity wake waiter, liveness detection and Stop-hook auto-arm now match the Claude Code mod. The agent-managed wake step was removed in favor of the relay sidecar.
+- The Claude Code mod falls back to the session's native name before the workspace folder name.
+- Messages from the Bridge are labeled "Message from <peer>" in Claude Code.
+
+### Fixed
+- Claude Code mod keeps its receive loop alive and rebinds the peer on `/resume`, `/clear` and `/rename`.
+- Hardened MCP handling across several workspaces, `agent-bridge-wake` error reporting and the Windows launcher script.
+
+## [0.1.0] - 2026-11-30
+
+### Added
+- First public release: the Bridge server on `127.0.0.1` with SQLite storage, REST, an SSE event stream, a thin MCP endpoint and a web dashboard.
+- Claude Code plugin with an in-process mod, and Antigravity hooks.
+- `agent-bridge-wake` helper, `scripts/start-bridge.ps1`, [ADR-0001](docs/adr/0001-no-cli-wrapping-or-cold-wakeup.md) and GitHub CI.
+
+[Unreleased]: https://github.com/LingXuanYin/agent-bridge/compare/v0.1.8...HEAD
+[0.1.8]: https://github.com/LingXuanYin/agent-bridge/releases/tag/v0.1.8
