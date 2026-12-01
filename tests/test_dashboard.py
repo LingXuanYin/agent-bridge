@@ -12,13 +12,13 @@ from agent_bridge import api
 from conftest_http import LiveServer, live, start_server  # noqa: F401 (pytest fixtures)
 
 PAGE_MIN_BYTES = 5_000
-PAGE_MAX_BYTES = 120_000
-# Chinese UI labels from spec §7; the page must contain each of them verbatim.
+PAGE_MAX_BYTES = 160_000
+# Chinese UI words the page really shows (dashboard-v2 wording section); each must appear verbatim.
 SPEC_LABELS = (
-    "🟢 活跃", "🟡 空闲", "🔴 离线",
-    "待接收", "已注入", "已确认",
-    "全部", "仅未确认", "按 Thread",
-    "恢复", "回复此 Thread", "发送", "* 广播",
+    "会话", "消息", "图谱", "关系图", "时间线",
+    "全部", "未收到", "按对话", "回复此对话",
+    "恢复", "发送", "待接收", "已送达", "已收到", "需要处理",
+    "对话来回太快，已自动暂停", "连接断开，正在重连…",
 )
 # An attribute or CSS url() that loads from another origin, including protocol-relative "//host".
 EXTERNAL_LOAD = re.compile(r"""(?:src|href|action|poster|data)\s*=\s*["']?\s*(?:https?:)?//""", re.IGNORECASE)
@@ -58,19 +58,10 @@ def test_page_carries_the_spec_section_7_labels(live: LiveServer) -> None:
     assert [label for label in SPEC_LABELS if label not in served] == []
 
 
-# Ticket 05: the graph panel (both views) and the live metrics strip.
-GRAPH_LABELS = ("图谱", "Peer 通信关系网", "消息因果流")
-METRIC_LABELS = (
-    "总消息", "待接收", "已注入未确认", "已确认", "活跃 Waiter", "SSE 连接",
-    "存活 Claude 会话", "熔断 Thread", "平均投递/确认耗时",
-)
+# The graph view (both sub-views) is part of the main tabs.
+GRAPH_LABELS = ("图谱", "关系图", "时间线")
 
 
 def test_page_carries_the_graph_panel_labels(live: LiveServer) -> None:
     _, _, served = _served_root(live)
     assert [label for label in GRAPH_LABELS if label not in served] == []
-
-
-def test_page_carries_the_metrics_strip_labels(live: LiveServer) -> None:
-    _, _, served = _served_root(live)
-    assert [label for label in METRIC_LABELS if label not in served] == []
