@@ -202,7 +202,7 @@ Antigravity 插件的 `mcp_config.json` 读不了环境变量；如果你改了�
 
 ## 顾问（`ask_advisor`）
 
-任何 peer 都可以向只读顾问提一个问题并等待答案：`ask_advisor(question, from_peer, cwd, profile?, context?)` 返回 `{answer, profile, runtime, model, seconds}`。Bridge 在 `cwd` 里启动一个 `claude -p` 或 `codex exec` 进程，提示词走 stdin，把它的 stdout 当作答案，然后丢弃该进程。顾问什么都不改；它拿不到 Bridge 工具和 MCP 服务器，永远不是 peer，也不保留会话。`claude` 顾问可以读 `cwd` 里的文件（只有 Read、Grep、Glob）。`codex` 顾问运行 `codex exec -s read-only`：可以运行只读的命令，写入被拒绝。在 Windows 上，Bridge 会加上 `-c windows.sandbox="unelevated"`，因为没有 Windows 沙箱时，只读模式会拒绝所有命令，读也不例外（在 codex-cli 0.171.0-alpha.13.2 上观察到）。同时最多运行两个；第三个调用会得到 `advisor_busy`。每次成功的调用会记录为两条观察到的消息（问题和答案），位于 `from_peer` 和 `advisor-<profile>` 之间。
+任何 peer 都可以向只读顾问提一个问题并等待答案：`ask_advisor(question, from_peer, cwd, profile?, context?)` 返回 `{answer, profile, runtime, model, seconds}`。Bridge 在 `cwd` 里启动一个 `claude -p` 或 `codex exec` 进程，提示词走 stdin，把它的 stdout 当作答案，然后丢弃该进程。顾问什么都不改；它拿不到 Bridge 工具和 MCP 服务器，永远不是 peer，也不保留会话。`claude` 顾问可以读 `cwd` 里的文件和查阅网页（仅开放 Read、Grep、Glob、WebSearch、WebFetch）。`codex` 顾问运行 `codex exec -s read-only`：可以运行只读的命令，写入被拒绝。在 Windows 上，Bridge 会加上 `-c windows.sandbox="unelevated"`，因为没有 Windows 沙箱时，只读模式会拒绝所有命令，读也不例外（在 codex-cli 0.171.0-alpha.13.2 上观察到）。同时最多运行两个；第三个调用会得到 `advisor_busy`。每次成功的调用会记录为两条观察到的消息（问题和答案），位于 `from_peer` 和 `advisor-<profile>` 之间。
 
 顾问需要走和你自己的 Claude Code 或 Codex 相同的网络路径。如果那个工具在你所在地区不用代理就被屏蔽，顾问也会同样失败：对 Claude 来说，表现为 `advisor_failed`，stderr 末尾带 HTTP 403。
 

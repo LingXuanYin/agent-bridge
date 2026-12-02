@@ -184,7 +184,7 @@ def test_claude_argv_is_exact():
     profile = advisor.Profile.parse("p", {"runtime": "claude", "model": "haiku", "effort": "low"})
     argv = advisor.build_argv(profile, ["claude"], "K:/repo")
     assert argv == [
-        "claude", "-p", "--safe-mode", "--tools", "Read,Grep,Glob", "--permission-mode", "plan",
+        "claude", "-p", "--safe-mode", "--tools", "Read,Grep,Glob,WebSearch,WebFetch", "--permission-mode", "plan",
         "--strict-mcp-config", "--no-session-persistence", "--output-format", "text",
         "--model", "haiku", "--effort", "low",
     ]
@@ -232,7 +232,7 @@ async def test_prompt_goes_on_stdin_and_the_claude_argv_is_used(make_bridge, tmp
     seen = json.loads(result["answer"])
     assert result["profile"] == "fake" and result["runtime"] == "claude" and result["model"] == "haiku"
     assert isinstance(result["seconds"], float)
-    assert seen["argv"][:11] == ["-p", "--safe-mode", "--tools", "Read,Grep,Glob", "--permission-mode", "plan",
+    assert seen["argv"][:11] == ["-p", "--safe-mode", "--tools", "Read,Grep,Glob,WebSearch,WebFetch", "--permission-mode", "plan",
                                  "--strict-mcp-config", "--no-session-persistence", "--output-format", "text",
                                  "--model"]
     assert seen["argv"][-2:] == ["--effort", "low"]
@@ -323,6 +323,7 @@ async def test_timeout_kills_the_whole_tree_and_returns_advisor_timeout(make_bri
     await all_dead(pids)
     assert advisor._running == 0
     monkeypatch.setenv("FAKE_ADVISOR_MODE", "echo")
+    write_config(bridge, {"fake": fake_profile()})
     assert json.loads((await advisor.ask(bridge, "again", "claude-assistant", CWD, profile="fake"))["answer"])
 
 
@@ -494,6 +495,7 @@ async def test_a_caller_that_goes_away_stops_the_advisor_and_frees_the_slot(make
     await all_dead(pids_in(pidfile), timeout=4)  # the poll is 1 s; the kill is on a thread
     assert advisor._running == 0
     monkeypatch.setenv("FAKE_ADVISOR_MODE", "echo")
+    write_config(bridge, {"fake": fake_profile()})
     assert json.loads((await advisor.ask(bridge, "again", "claude-assistant", CWD, profile="fake"))["answer"])
 
 

@@ -158,7 +158,7 @@ def resolve_command(profile: Profile, path: str = "(inline profile)") -> list[st
 def build_argv(profile: Profile, base: list[str], cwd: str, mcp_names: list[str] | None = None) -> list[str]:
     """The exact advisor command line. `base` is the resolved command; the prompt is not in argv."""
     if profile.runtime == "claude":
-        argv = [*base, "-p", "--safe-mode", "--tools", "Read,Grep,Glob", "--permission-mode", "plan",
+        argv = [*base, "-p", "--safe-mode", "--tools", "Read,Grep,Glob,WebSearch,WebFetch", "--permission-mode", "plan",
                 "--strict-mcp-config", "--no-session-persistence", "--output-format", "text"]
         if profile.model:
             argv += ["--model", profile.model]
