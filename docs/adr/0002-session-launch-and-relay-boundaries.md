@@ -11,7 +11,7 @@ ADR-0001 forbade the **Bridge** from spawning or wrapping host CLIs and from wak
 
 No headless wrapping drives a model turn: `claude -p`, `claude --bg`, `codex exec` and similar are not used to run turns on a Peer's behalf.
 
-*Amended 2026-12-01 (the "never spawns a host CLI" sentence in rule 2, and the paragraph above):* one exception. An explicit `ask_advisor` call may start a one-shot, read-only advisor process (`claude -p` or `codex exec`, with the read-only flags the advisor module passes). It is not registered as a Peer, gets no Bridge tools, and is discarded when it answers. Delivery to interactive sessions still never starts, resumes or drives them headlessly, and offline sessions are never woken.
+*Amended 2026-12-01 (the "never spawns a host CLI" sentence in rule 2, and the paragraph above):* one exception. An explicit `ask_advisor` call may start a one-shot, read-only advisor process (`claude -p`, `codex exec` or `agy`, with the read-only flags the advisor module passes). It is not registered as a Peer, gets no Bridge tools, and is discarded when it answers. Delivery to interactive sessions still never starts, resumes or drives them headlessly, and offline sessions are never woken.
 
 ## Exceptions and changes recorded here
 

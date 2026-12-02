@@ -1,8 +1,8 @@
 """ask_advisor: one explicit, read-only advisor answer per call (ADR 0002, amended 2026-12-01).
 
-The Bridge starts a one-shot `claude -p` or `codex exec` in the caller's cwd, sends the prompt on stdin,
-takes stdout as the answer and discards the process. The advisor is never registered as a peer, gets no
-Bridge tools and keeps no session. Config: advisors.json (see docs/advisors.example.json and the README).
+The Bridge starts a one-shot `claude -p`, `codex exec` or `agy` (antigravity) in the caller's cwd, sends the prompt
+on stdin, takes the answer (stdout; for agy the last result event) and discards the process. The advisor is never
+registered as a peer, gets no Bridge tools and keeps no session. Config: advisors.json (see docs/advisors.example.json and the README).
 """
 
 from __future__ import annotations
@@ -30,7 +30,11 @@ from .service import BODY_MAX_BYTES, Bridge, BridgeError, _invalid, _peer_name, 
 
 _log = logging.getLogger(__name__)
 
-RUNTIMES = ("claude", "codex")
+RUNTIMES = ("claude", "codex", "antigravity")
+BINARIES = {"claude": "claude", "codex": "codex", "antigravity": "agy"}  # runtime -> CLI looked up on PATH
+# agy's read-only isolation (verified on agy 1.5.20): plan mode, reads allowed, writes and commands denied.
+AGY_SETTINGS = ('{"toolPermission":"request-review","permissions":{"allow":["read_url(*)"],'
+                '"deny":["write_file(*)","command(*)","mcp(*)","execute_url(*)"]}}')
 MAX_CONCURRENT = 2  # advisors running at once; a call beyond this is refused with advisor_busy
 DEFAULT_TIMEOUT_SEC = 240
 MAX_TIMEOUT_SEC = 1800
@@ -83,7 +87,7 @@ def load_config(path: str) -> dict[str, Any]:
 @dataclass(frozen=True)
 class Profile:
     name: str
-    runtime: str                       # claude | codex
+    runtime: str                       # claude | codex | antigravity
     model: str | None = None           # None: the CLI's default model
     effort: str | None = None
     command: tuple[str, ...] | None = None  # argv prefix; None: the runtime's CLI found on PATH
@@ -103,7 +107,7 @@ class Profile:
             raise bad("must be an object")
         runtime = raw.get("runtime")
         if runtime not in RUNTIMES:
-            raise bad("runtime must be one of: claude, codex")
+            raise bad("runtime must be one of: claude, codex, antigravity")
         model = raw.get("model")
         if model is not None and (not isinstance(model, str) or not model or model.startswith("-")):
             raise bad("model must be a non-empty string that does not start with '-'")
@@ -149,9 +153,10 @@ def select_profile(config: dict[str, Any], path: str, profile: str | None,
 def resolve_command(profile: Profile, path: str = "(inline profile)") -> list[str]:
     if profile.command is not None:
         return list(profile.command)
-    found = shutil.which(profile.runtime)
+    binary = BINARIES[profile.runtime]
+    found = shutil.which(binary)
     if found is None:
-        raise _not_configured(path, f"{profile.runtime!r} is not on PATH; set \"command\" in profile {profile.name!r}")
+        raise _not_configured(path, f"{binary!r} is not on PATH; set \"command\" in profile {profile.name!r}")
     return [found]
 
 
@@ -160,6 +165,14 @@ def build_argv(profile: Profile, base: list[str], cwd: str, mcp_names: list[str]
     if profile.runtime == "claude":
         argv = [*base, "-p", "--safe-mode", "--tools", "Read,Grep,Glob,WebSearch,WebFetch", "--permission-mode", "plan",
                 "--strict-mcp-config", "--no-session-persistence", "--output-format", "text"]
+        if profile.model:
+            argv += ["--model", profile.model]
+        if profile.effort:
+            argv += ["--effort", profile.effort]
+        return argv
+    if profile.runtime == "antigravity":
+        argv = [*base, "--mode", "plan", "--settings", AGY_SETTINGS, "--input-format", "stream-json",
+                "--output-format", "stream-json"]  # the prompt is one NDJSON line on stdin, see encode_stdin
         if profile.model:
             argv += ["--model", profile.model]
         if profile.effort:
@@ -186,6 +199,7 @@ def child_env(profile: Profile) -> dict[str, str]:
     for key in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"):
         env.pop(key, None)
     env.update(profile.env)
+    env["AGENT_BRIDGE_ADVISOR_CHILD"] = "1"  # agy runs the agent-bridge plugin hook; the hook stays out of advisor runs
     return env
 
 
@@ -272,6 +286,39 @@ async def _execute(argv: list[str], cwd: str, env: dict[str, str], prompt: bytes
     finally:
         if not finished:  # cancelled: the caller gave up while the advisor ran
             threading.Thread(target=kill_tree, args=(proc,), daemon=True, name="advisor-kill").start()
+
+
+def encode_stdin(runtime: str, prompt: str) -> bytes:
+    """What the advisor reads on stdin: the plain prompt, or for agy one NDJSON user event (agy -p - reads nothing)."""
+    if runtime == "antigravity":
+        return (json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n").encode("utf-8")
+    return prompt.encode("utf-8")
+
+
+def read_answer(profile: Profile, out: bytes, err: bytes) -> str:
+    """The answer text. claude and codex print it on stdout. agy prints NDJSON events; the answer is the response of
+    the last result event, and a status other than SUCCESS is a failure."""
+    text = out.decode("utf-8", errors="replace")
+    if profile.runtime == "antigravity":
+        result = None
+        for line in text.splitlines():
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue  # agy may print non-JSON lines; only the result event matters
+            if isinstance(event, dict) and event.get("event") == "result" and isinstance(event.get("result"), dict):
+                result = event["result"]
+        if result is None:
+            raise BridgeError("advisor_failed", 502, f"advisor {profile.name!r} printed no result event: {_tail(err)}")
+        if result.get("status") != "SUCCESS":
+            detail = str(result.get("error") or "").strip() or _tail(err)
+            raise BridgeError("advisor_failed", 502,
+                              f"advisor {profile.name!r} ended with status {result.get('status')}: {detail}")
+        text = str(result.get("response") or "")
+    answer = text.strip()
+    if not answer:
+        raise BridgeError("advisor_failed", 502, f"advisor {profile.name!r} exited 0 but printed no answer")
+    return answer
 
 
 def _remaining(deadline: float) -> float:
@@ -363,7 +410,7 @@ async def _run_advisor(chosen: Profile, base: list[str], folder: str, env: dict[
     """The codex MCP listing (codex only) and the advisor run, both inside the one timeout_sec deadline."""
     mcp_names = await _codex_mcp_names(base, folder, env, deadline) if chosen.runtime == "codex" else []
     argv = build_argv(chosen, base, folder, mcp_names)
-    prompt = build_prompt(question, context).encode("utf-8")
+    prompt = encode_stdin(chosen.runtime, build_prompt(question, context))
     return await _execute(argv, folder, env, prompt, _remaining(deadline))
 
 
@@ -410,9 +457,7 @@ async def ask(bridge: Bridge, question: Any, from_peer: Any, cwd: Any, profile: 
 
     if code != 0:
         raise BridgeError("advisor_failed", 502, f"advisor {chosen.name!r} exited with code {code}: {_tail(err)}")
-    answer = out.decode("utf-8", errors="replace").strip()
-    if not answer:
-        raise BridgeError("advisor_failed", 502, f"advisor {chosen.name!r} exited 0 but printed no answer")
+    answer = read_answer(chosen, out, err)
     record_trace(bridge, from_peer, chosen.name, question, answer)
     return {"answer": answer, "profile": chosen.name, "runtime": chosen.runtime,
             "model": chosen.model, "seconds": round(time.monotonic() - started, 2)}

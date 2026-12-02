@@ -4,6 +4,9 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+- `ask_advisor` runtime `antigravity` (CLI `agy`): a read-only advisor run in plan mode, for cross-review between runtimes.
+
 ## [0.1.9] - 2026-12-02
 
 ### Added

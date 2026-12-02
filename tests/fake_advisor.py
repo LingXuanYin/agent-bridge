@@ -10,7 +10,12 @@ Behaviour comes from the env var FAKE_ADVISOR_MODE (set per profile):
   fail            writes ~5 KB to stderr ending in FAIL-TAIL and exits 3
   empty           exits 0 with nothing on stdout
   bad-mcp         answers `mcp list --json` with text that is not JSON
+  agy-error       (antigravity: argv has stream-json) a result event with status ERROR and an error text
+  agy-noresult    (antigravity) init and step events only, no result event
+  agy-garbage     (antigravity) non-JSON lines before the result event
 With `mcp list --json` it prints FAKE_ADVISOR_MCP (a JSON list), unless the mode is bad-mcp.
+An antigravity argv carries --input-format stream-json: the advisor then reads one NDJSON line on stdin, prints
+init and step events, and ends with a result event whose response is the same echo JSON as the other runtimes.
 
 Stdio goes through the binary buffers, so UTF-8 survives whatever the console codepage is.
 """
@@ -28,6 +33,30 @@ def record_pid(*pids: int) -> None:
             fh.write(f"{pid}\n")
 
 
+def echo(args: list[str], stdin: str) -> str:
+    seen_env = {key: os.environ.get(key)
+                for key in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "FAKE_MARK", "AGENT_BRIDGE_ADVISOR_CHILD")}
+    return json.dumps({"argv": args, "stdin": stdin, "cwd": os.getcwd(), "env": seen_env}, ensure_ascii=False)
+
+
+def emit(event: dict) -> None:
+    sys.stdout.buffer.write((json.dumps(event, ensure_ascii=False) + "\n").encode("utf-8"))
+
+
+def agy(args: list[str], mode: str, stdin: str) -> int:
+    emit({"event": "init", "sessionId": "fake"})
+    emit({"event": "step_update", "step": 1})
+    if mode == "agy-noresult":
+        return 0
+    if mode == "agy-error":
+        emit({"event": "result", "result": {"status": "ERROR", "response": "", "error": "AGY-FAIL-TEXT"}})
+        return 0
+    if mode == "agy-garbage":
+        sys.stdout.buffer.write(b"this is not json\n[1, 2\n")
+    emit({"event": "result", "result": {"status": "SUCCESS", "response": echo(args, stdin), "error": ""}})
+    return 0
+
+
 def main() -> int:
     args = sys.argv[1:]
     mode = os.environ.get("FAKE_ADVISOR_MODE", "echo")
@@ -38,6 +67,8 @@ def main() -> int:
             sys.stdout.buffer.write(os.environ.get("FAKE_ADVISOR_MCP", '[{"name": "agent-bridge"}]').encode("utf-8"))
         return 0
     stdin = sys.stdin.buffer.read().decode("utf-8")
+    if "stream-json" in args:
+        return agy(args, mode, stdin)
     if mode == "sleep":
         record_pid(os.getpid())
         time.sleep(600)
@@ -50,9 +81,7 @@ def main() -> int:
         return 3
     if mode == "empty":
         return 0
-    seen_env = {key: os.environ.get(key) for key in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "FAKE_MARK")}
-    answer = {"argv": args, "stdin": stdin, "cwd": os.getcwd(), "env": seen_env}
-    sys.stdout.buffer.write(json.dumps(answer, ensure_ascii=False).encode("utf-8"))
+    sys.stdout.buffer.write(echo(args, stdin).encode("utf-8"))
     return 0
 
 

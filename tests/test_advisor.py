@@ -153,7 +153,6 @@ def test_a_profile_name_must_be_a_peer_name_fragment(name):
 
 
 @pytest.mark.parametrize("raw", [
-    {"runtime": "antigravity"},
     {"runtime": "claude", "timeout_sec": 0},
     {"runtime": "claude", "timeout_sec": 1801},
     {"runtime": "claude", "timeout_sec": True},
@@ -210,6 +209,35 @@ def test_codex_argv_is_exact_and_disables_each_mcp_server():
     ]
 
 
+def test_antigravity_argv_is_exact_and_read_only():
+    profile = advisor.Profile.parse("p", {"runtime": "antigravity", "model": "m-agy", "effort": "low"})
+    argv = advisor.build_argv(profile, ["agy"], "K:/repo")
+    assert argv == [
+        "agy", "--mode", "plan", "--settings", advisor.AGY_SETTINGS, "--input-format", "stream-json",
+        "--output-format", "stream-json", "--model", "m-agy", "--effort", "low",
+    ]
+    settings = json.loads(argv[argv.index("--settings") + 1])
+    assert settings == {"toolPermission": "request-review",
+                        "permissions": {"allow": ["read_url(*)"],
+                                        "deny": ["write_file(*)", "command(*)", "mcp(*)", "execute_url(*)"]}}
+    assert "-p" not in argv and "--disable-slash-commands" not in argv
+    plain = advisor.build_argv(advisor.Profile.parse("p", {"runtime": "antigravity"}), ["agy"], "K:/repo")
+    assert "--model" not in plain and "--effort" not in plain
+
+
+def test_antigravity_binary_is_agy_on_path_and_named_when_missing(monkeypatch):
+    looked_up = []
+    monkeypatch.setattr(advisor.shutil, "which", lambda name: looked_up.append(name) or f"C:/bin/{name}.exe")
+    profile = advisor.Profile.parse("p", {"runtime": "antigravity"})
+    assert advisor.resolve_command(profile) == ["C:/bin/agy.exe"]
+    assert looked_up == ["agy"]
+    monkeypatch.setattr(advisor.shutil, "which", lambda name: None)
+    with pytest.raises(BridgeError) as info:
+        advisor.resolve_command(profile, "/cfg/advisors.json")
+    assert_code(info, "advisor_not_configured")
+    assert "'agy'" in info.value.detail and "/cfg/advisors.json" in info.value.detail
+
+
 def test_child_env_drops_the_claude_markers_and_merges_the_profile_env(monkeypatch):
     monkeypatch.setenv("CLAUDECODE", "1")
     monkeypatch.setenv("CLAUDE_CODE_ENTRYPOINT", "cli")
@@ -251,6 +279,54 @@ def test_build_prompt_is_english_or_chinese_by_the_language(monkeypatch):
     monkeypatch.setenv("AGENT_BRIDGE_LANG", "zh")
     zh = advisor.build_prompt("which file?", "pasted material")
     assert zh.startswith("你是一个只读顾问。") and "补充材料:\npasted material\n" in zh and "问题:\nwhich file?\n" in zh
+
+
+@pytest.mark.anyio
+async def test_antigravity_prompt_is_one_ndjson_user_event_on_stdin(make_bridge, monkeypatch):
+    monkeypatch.setenv("AGENT_BRIDGE_LANG", "zh")
+    bridge = make_bridge()
+    write_config(bridge, {"fake-agy": fake_profile(runtime="antigravity")})
+    long_question = "问" * 12000  # about 36 KB of UTF-8
+    result = await advisor.ask(bridge, long_question, "agy-helper", CWD, profile="fake-agy", context="补充 中文 材料")
+    seen = json.loads(result["answer"])
+    assert result["runtime"] == "antigravity" and result["model"] is None
+    assert seen["argv"][:2] == ["--mode", "plan"] and "-p" not in seen["argv"]
+    assert seen["stdin"].endswith("\n") and seen["stdin"].count("\n") == 1
+    event = json.loads(seen["stdin"])
+    assert event["event"] == "user" and set(event["message"]) == {"content"}
+    content = event["message"]["content"]
+    assert content.startswith("你是一个只读顾问。") and "补充 中文 材料" in content and long_question in content
+
+
+@pytest.mark.anyio
+async def test_antigravity_answer_is_the_result_event_past_non_json_lines(make_bridge, monkeypatch):
+    monkeypatch.setenv("FAKE_ADVISOR_MODE", "agy-garbage")
+    bridge = make_bridge()
+    write_config(bridge, {"fake-agy": fake_profile(runtime="antigravity")})
+    result = await advisor.ask(bridge, "q", "agy-helper", CWD, profile="fake-agy")
+    assert json.loads(result["answer"])["argv"][:2] == ["--mode", "plan"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode, text", [("agy-error", "AGY-FAIL-TEXT"), ("agy-noresult", "no result event")])
+async def test_antigravity_error_or_missing_result_is_advisor_failed(make_bridge, monkeypatch, mode, text):
+    monkeypatch.setenv("FAKE_ADVISOR_MODE", mode)
+    bridge = make_bridge()
+    write_config(bridge, {"fake-agy": fake_profile(runtime="antigravity")})
+    with pytest.raises(BridgeError) as info:
+        await advisor.ask(bridge, "q", "agy-helper", CWD, profile="fake-agy")
+    assert_code(info, "advisor_failed")
+    assert text in info.value.detail
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("runtime", ["claude", "codex", "antigravity"])
+async def test_every_advisor_child_gets_the_plugin_guard_marker(make_bridge, monkeypatch, runtime):
+    monkeypatch.delenv("AGENT_BRIDGE_ADVISOR_CHILD", raising=False)
+    bridge = make_bridge()
+    write_config(bridge, {"fake": fake_profile(runtime=runtime)})
+    result = await advisor.ask(bridge, "q", "helper", CWD, profile="fake")
+    assert json.loads(result["answer"])["env"]["AGENT_BRIDGE_ADVISOR_CHILD"] == "1"
 
 
 @pytest.mark.anyio
@@ -449,7 +525,7 @@ async def test_a_relative_cwd_is_invalid_argument(make_bridge):
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("runtime", ["claude", "codex"])
+@pytest.mark.parametrize("runtime", ["claude", "codex", "antigravity"])
 async def test_a_command_that_cannot_start_is_advisor_failed_and_frees_the_slot(make_bridge, runtime):
     bridge = make_bridge()
     write_config(bridge, {"fake": {"runtime": runtime, "command": ["no-such-advisor-xyz"]}})
@@ -477,6 +553,16 @@ async def test_without_a_profile_the_callers_runtime_picks_the_by_runtime_entry(
 
 
 # ----------------------------------------------------------------- the caller goes away
+
+@pytest.mark.anyio
+async def test_by_runtime_picks_the_antigravity_entry_for_an_agy_caller(make_bridge):
+    bridge = make_bridge()
+    bridge.register_peer("agy-helper", "antigravity", "h-agy", "/workspace/ws")
+    write_config(bridge, {"p-default": fake_profile(), "p-agy": fake_profile(runtime="antigravity")},
+                 by_runtime={"antigravity": "p-agy"})
+    result = await advisor.ask(bridge, "q", "agy-helper", CWD)
+    assert result["profile"] == "p-agy" and result["runtime"] == "antigravity"
+
 
 @pytest.mark.anyio
 async def test_a_caller_that_goes_away_stops_the_advisor_and_frees_the_slot(make_bridge, tmp_path, monkeypatch):

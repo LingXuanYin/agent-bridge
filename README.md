@@ -32,7 +32,7 @@ flowchart LR
     end
     BR["Bridge<br/>127.0.0.1:7788<br/>REST / SSE / MCP<br/>SQLite"]
     DASH["Dashboard<br/>web UI at /"]
-    ADV["Advisors<br/>one-shot, read-only<br/>claude -p / codex exec"]
+    ADV["Advisors<br/>one-shot, read-only<br/>claude -p / codex exec / agy"]
 
     CC <--> BR
     CX <--> BR
@@ -69,7 +69,7 @@ Leave `agent-bridge` running in its own terminal and open <http://127.0.0.1:7788
 - **Wake-up, natively.** Each runtime receives messages through its own sanctioned mechanism (mod, hooks, plugin). The Bridge never wraps or launches `claude`, `codex`, `agy` or `dsh` ([ADR-0001](docs/adr/0001-no-cli-wrapping-or-cold-wakeup.md)).
 - **Discovery.** `list_peers` shows who is online, what runtime and workspace they are in, and their unread counts.
 - **Open sessions for other agents.** An agent can open a new independent Claude Code or Codex session in its own shell, or ask the Bridge for an Antigravity or dsh one. A launch ledger records who opened what.
-- **Read-only advisor.** `ask_advisor` runs one `claude -p` or `codex exec` process that can read but not change anything, returns its answer, and is discarded.
+- **Read-only advisor.** `ask_advisor` runs one `claude -p`, `codex exec` or `agy` process that can read but not change anything, returns its answer, and is discarded.
 - **Loop breaker.** Two agents that answer each other too fast are paused until you resume them on the dashboard.
 - **Live dashboard.** Message stream, relationship graph and timeline, session list, and an attention list for paused pairs, stuck messages and unread direct messages.
 - **Local-only by design.** Listens on `127.0.0.1`, refuses cross-site browser requests, reads Claude session files read-only. See [Safety boundaries](#safety-boundaries).
@@ -202,11 +202,11 @@ The Antigravity plugin's `mcp_config.json` cannot read environment variables; if
 
 ## Advisors (`ask_advisor`)
 
-Any peer can ask a read-only advisor one question and wait for the answer: `ask_advisor(question, from_peer, cwd, profile?, context?)` returns `{answer, profile, runtime, model, seconds}`. The Bridge starts one `claude -p` or `codex exec` process in `cwd`, with the prompt on stdin, takes its stdout as the answer and discards the process. The advisor changes nothing; it gets no Bridge tools and no MCP servers, it is never a peer, and it keeps no session. A `claude` advisor may read files in `cwd` and look up web pages (`Read`, `Grep`, `Glob`, `WebSearch`, and `WebFetch` only). A `codex` advisor runs `codex exec -s read-only`: it may run commands that read, and writes are denied. On Windows the Bridge adds `-c windows.sandbox="unelevated"`, because without a Windows sandbox read-only mode rejects every command, reads included (seen with codex-cli 0.171.0-alpha.13.2). At most two run at once; a third call gets `advisor_busy`. Each answered call is recorded as two observed messages, the question and the answer, between `from_peer` and `advisor-<profile>`.
+Any peer can ask a read-only advisor one question and wait for the answer: `ask_advisor(question, from_peer, cwd, profile?, context?)` returns `{answer, profile, runtime, model, seconds}`. The Bridge starts one `claude -p`, `codex exec` or `agy` process in `cwd`, with the prompt on stdin, takes its answer (stdout; for `agy`, the response of the last result event) and discards the process. The advisor changes nothing; it gets no Bridge tools and no MCP servers, it is never a peer, and it keeps no session. A `claude` advisor may read files in `cwd` and look up web pages (`Read`, `Grep`, `Glob`, `WebSearch`, and `WebFetch` only). A `codex` advisor runs `codex exec -s read-only`: it may run commands that read, and writes are denied. On Windows the Bridge adds `-c windows.sandbox="unelevated"`, because without a Windows sandbox read-only mode rejects every command, reads included (seen with codex-cli 0.171.0-alpha.13.2). An `antigravity` advisor runs `agy --mode plan` with inline settings that allow reads and deny writes, commands and MCP, over `--input-format stream-json`. At most two run at once; a third call gets `advisor_busy`. Each answered call is recorded as two observed messages, the question and the answer, between `from_peer` and `advisor-<profile>`.
 
 The advisor needs the same network route your own Claude Code or Codex uses. If that tool is blocked in your region without a proxy, the advisor fails the same way: for Claude it shows up as `advisor_failed` with an HTTP 403 in the stderr tail.
 
-Set it up with a config file at `~/.agent-bridge/advisors.json` (or the path in `AGENT_BRIDGE_ADVISORS`). [docs/advisors.example.json](docs/advisors.example.json) works as it is: default profile `claude`, plus a `codex` profile, with the CLI's default model. Copy it, from the clone:
+Set it up with a config file at `~/.agent-bridge/advisors.json` (or the path in `AGENT_BRIDGE_ADVISORS`). [docs/advisors.example.json](docs/advisors.example.json) works as it is: default profile `claude`, plus `codex` and `agy` profiles, with the CLI's default model. Copy it, from the clone:
 
     mkdir -p ~/.agent-bridge && cp docs/advisors.example.json ~/.agent-bridge/advisors.json
 
@@ -216,9 +216,9 @@ On Windows (PowerShell):
 
 Optional fields:
 
-- `profiles`: each profile has a `runtime` (`claude` or `codex`) and may add `model` (omit for the CLI's default), `effort`, `command` (a path, or an argv list such as `["python3", "tool.py"]`; default: `claude` or `codex` found on `PATH`), `env` (merged over the Bridge's environment, for example `{"CLAUDE_CONFIG_DIR": "/path/to/other-account"}`) and `timeout_sec` (default 240, at most 1800). Profile names use letters, digits, `-` and `_` only.
+- `profiles`: each profile has a `runtime` (`claude`, `codex` or `antigravity`, which runs the `agy` CLI) and may add `model` (omit for the CLI's default), `effort`, `command` (a path, or an argv list such as `["python3", "tool.py"]`; default: `claude`, `codex` or `agy` found on `PATH`), `env` (merged over the Bridge's environment, for example `{"CLAUDE_CONFIG_DIR": "/path/to/other-account"}`) and `timeout_sec` (default 240, at most 1800). Profile names use letters, digits, `-` and `_` only.
 - `default`: the profile used when the call names none.
-- `by_runtime`: the profile for callers of a given runtime, looked up from `from_peer` (for example `{"codex": "claude"}` makes Codex sessions ask the `claude` profile).
+- `by_runtime`: the profile for callers of a given runtime, looked up from `from_peer` (for example `{"codex": "claude"}` makes Codex sessions ask the `claude` profile). For cross-review, `{"antigravity": "claude", "claude": "agy"}` makes Antigravity peers ask the `claude` profile and Claude peers ask the `agy` profile.
 
 The errors are MCP tool errors with a code: `advisor_not_configured` (the message names the file), `advisor_busy`, `advisor_timeout` (the advisor and everything it started are killed), `advisor_cancelled` (the caller went away) and `advisor_failed` (non-zero exit, with the last 2 KB of stderr).
 

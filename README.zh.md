@@ -32,7 +32,7 @@ flowchart LR
     end
     BR["Bridge<br/>127.0.0.1:7788<br/>REST / SSE / MCP<br/>SQLite"]
     DASH["Dashboard<br/>web UI at /"]
-    ADV["Advisors<br/>one-shot, read-only<br/>claude -p / codex exec"]
+    ADV["Advisors<br/>one-shot, read-only<br/>claude -p / codex exec / agy"]
 
     CC <--> BR
     CX <--> BR
@@ -69,7 +69,7 @@ agent-bridge
 - **原生唤醒。** 每种运行时都通过自己官方支持的机制（mod、hooks、插件）收消息。Bridge 从不包装或启动 `claude`、`codex`、`agy`、`dsh`（见 [ADR-0001](docs/adr/0001-no-cli-wrapping-or-cold-wakeup.md)）。
 - **互相发现。** `list_peers` 显示谁在线、属于哪种运行时和工作区、有多少未读。
 - **为其他 Agent 开会话。** Agent 可以在自己的 shell 里开一个新的独立 Claude Code 或 Codex 会话，也可以请 Bridge 开 Antigravity 或 dsh 会话。启动台账记录谁开了什么。
-- **只读顾问。** `ask_advisor` 启动一个只能读、不能改的 `claude -p` 或 `codex exec` 进程，返回答案后即丢弃。
+- **只读顾问。** `ask_advisor` 启动一个只能读、不能改的 `claude -p`、`codex exec` 或 `agy` 进程，返回答案后即丢弃。
 - **防死循环。** 两个 Agent 互相回得太快，就会被暂停，直到你在仪表盘上恢复。
 - **实时仪表盘。** 消息流、关系图和时间线、会话列表，以及“需要处理”列表：暂停的 pair、卡住的消息、有未读直发消息的已关闭会话。
 - **设计上只在本机。** 只监听 `127.0.0.1`，拒绝跨站浏览器请求，对 Claude 的会话文件只读。见[安全边界](#安全边界)。
@@ -202,11 +202,11 @@ Antigravity 插件的 `mcp_config.json` 读不了环境变量；如果你改了�
 
 ## 顾问（`ask_advisor`）
 
-任何 peer 都可以向只读顾问提一个问题并等待答案：`ask_advisor(question, from_peer, cwd, profile?, context?)` 返回 `{answer, profile, runtime, model, seconds}`。Bridge 在 `cwd` 里启动一个 `claude -p` 或 `codex exec` 进程，提示词走 stdin，把它的 stdout 当作答案，然后丢弃该进程。顾问什么都不改；它拿不到 Bridge 工具和 MCP 服务器，永远不是 peer，也不保留会话。`claude` 顾问可以读 `cwd` 里的文件和查阅网页（仅开放 Read、Grep、Glob、WebSearch、WebFetch）。`codex` 顾问运行 `codex exec -s read-only`：可以运行只读的命令，写入被拒绝。在 Windows 上，Bridge 会加上 `-c windows.sandbox="unelevated"`，因为没有 Windows 沙箱时，只读模式会拒绝所有命令，读也不例外（在 codex-cli 0.171.0-alpha.13.2 上观察到）。同时最多运行两个；第三个调用会得到 `advisor_busy`。每次成功的调用会记录为两条观察到的消息（问题和答案），位于 `from_peer` 和 `advisor-<profile>` 之间。
+任何 peer 都可以向只读顾问提一个问题并等待答案：`ask_advisor(question, from_peer, cwd, profile?, context?)` 返回 `{answer, profile, runtime, model, seconds}`。Bridge 在 `cwd` 里启动一个 `claude -p`、`codex exec` 或 `agy` 进程，提示词走 stdin，把它的答案（stdout；`agy` 则取最后一个 result 事件的 response）当作答案，然后丢弃该进程。顾问什么都不改；它拿不到 Bridge 工具和 MCP 服务器，永远不是 peer，也不保留会话。`claude` 顾问可以读 `cwd` 里的文件和查阅网页（仅开放 Read、Grep、Glob、WebSearch、WebFetch）。`codex` 顾问运行 `codex exec -s read-only`：可以运行只读的命令，写入被拒绝。在 Windows 上，Bridge 会加上 `-c windows.sandbox="unelevated"`，因为没有 Windows 沙箱时，只读模式会拒绝所有命令，读也不例外（在 codex-cli 0.171.0-alpha.13.2 上观察到）。`antigravity` 顾问运行 `agy --mode plan`，内联设置允许读、拒绝写入、命令和 MCP，并使用 `--input-format stream-json`。同时最多运行两个；第三个调用会得到 `advisor_busy`。每次成功的调用会记录为两条观察到的消息（问题和答案），位于 `from_peer` 和 `advisor-<profile>` 之间。
 
 顾问需要走和你自己的 Claude Code 或 Codex 相同的网络路径。如果那个工具在你所在地区不用代理就被屏蔽，顾问也会同样失败：对 Claude 来说，表现为 `advisor_failed`，stderr 末尾带 HTTP 403。
 
-用 `~/.agent-bridge/advisors.json`（或 `AGENT_BRIDGE_ADVISORS` 指定的路径）这个配置文件来设置。[docs/advisors.example.json](docs/advisors.example.json) 原样就能用：默认 profile 是 `claude`，另有一个 `codex` profile，都用 CLI 的默认模型。在克隆目录里复制它：
+用 `~/.agent-bridge/advisors.json`（或 `AGENT_BRIDGE_ADVISORS` 指定的路径）这个配置文件来设置。[docs/advisors.example.json](docs/advisors.example.json) 原样就能用：默认 profile 是 `claude`，另有 `codex` 和 `agy` profile，都用 CLI 的默认模型。在克隆目录里复制它：
 
     mkdir -p ~/.agent-bridge && cp docs/advisors.example.json ~/.agent-bridge/advisors.json
 
@@ -216,9 +216,9 @@ Windows（PowerShell）：
 
 可选字段：
 
-- `profiles`：每个 profile 有一个 `runtime`（`claude` 或 `codex`），还可以加 `model`（省略则用 CLI 默认值）、`effort`、`command`（一个路径，或 argv 列表，如 `["python3", "tool.py"]`；默认是在 `PATH` 上找到的 `claude` 或 `codex`）、`env`（合并到 Bridge 的环境之上，例如 `{"CLAUDE_CONFIG_DIR": "/path/to/other-account"}`）和 `timeout_sec`（默认 240，最大 1800）。profile 名只能用字母、数字、`-` 和 `_`。
+- `profiles`：每个 profile 有一个 `runtime`（`claude`、`codex` 或 `antigravity`，后者运行 `agy` CLI），还可以加 `model`（省略则用 CLI 默认值）、`effort`、`command`（一个路径，或 argv 列表，如 `["python3", "tool.py"]`；默认是在 `PATH` 上找到的 `claude`、`codex` 或 `agy`）、`env`（合并到 Bridge 的环境之上，例如 `{"CLAUDE_CONFIG_DIR": "/path/to/other-account"}`）和 `timeout_sec`（默认 240，最大 1800）。profile 名只能用字母、数字、`-` 和 `_`。
 - `default`：调用没有指定时使用的 profile。
-- `by_runtime`：按调用方运行时选择的 profile，根据 `from_peer` 查找（例如 `{"codex": "claude"}` 让 Codex 会话去问 `claude` profile）。
+- `by_runtime`：按调用方运行时选择的 profile，根据 `from_peer` 查找（例如 `{"codex": "claude"}` 让 Codex 会话去问 `claude` profile）。做交叉评审时，`{"antigravity": "claude", "claude": "agy"}` 让 Antigravity peer 去问 `claude` profile，让 Claude peer 去问 `agy` profile。
 
 错误是带错误码的 MCP 工具错误：`advisor_not_configured`（消息里会指出文件）、`advisor_busy`、`advisor_timeout`（顾问及其启动的一切都会被终止）、`advisor_cancelled`（调用方已离开）和 `advisor_failed`（非零退出，附 stderr 的最后 2 KB）。
 
