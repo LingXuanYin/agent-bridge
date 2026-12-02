@@ -47,3 +47,16 @@ def test_a_fallback_that_is_not_executable_is_not_used(tmp_path):
 def test_none_when_neither_exists(tmp_path):
     relay = load_relay()
     assert relay.posix_agentapi(which=lambda name: None, home=str(tmp_path)) is None
+
+
+@pytest.mark.parametrize(("status", "data", "expected"), [
+    (404, {}, "deleted"),
+    (200, {"annotations": {"archived": True}, "metadata": {"rootConversationId": "c1"}}, "archived"),
+    (200, {"annotations": {}, "metadata": {"parentConversationId": "p1", "rootConversationId": "p1"}}, "subagent"),
+    (200, {"annotations": {}, "metadata": {"rootConversationId": "p1"}}, "subagent"),
+    (200, {"annotations": {}, "metadata": {"rootConversationId": "c1"}}, None),
+])
+def test_gone_reason_retires_deleted_archived_and_subagent_or_workflow_children(monkeypatch, status, data, expected):
+    relay = load_relay()
+    monkeypatch.setattr(relay, "get_conversation", lambda addr, token, cid, timeout=2.0: (status, data))
+    assert relay.gone_reason(("127.0.0.1:9", "tok"), "c1") == expected

@@ -1744,3 +1744,26 @@ def test_direct_unread_count_leaves_broadcasts_out(bridge):
     bridge.send_message("a", "b", "to b by name")
     view = next(p for p in bridge.list_peers()["peers"] if p["peer"] == "b")
     assert view["unread_count"] == 2 and view["direct_unread_count"] == 1
+
+
+def test_snapshot_includes_older_unacked_direct_messages_beyond_recent_200(bridge):
+    pair(bridge, "a", "b")
+    bridge.register_peer("c", "other", "hc", "/w/c")
+    old_direct, _ = bridge.send_message("a", "b", "unread for b before 205 other msgs")
+    for i in range(205):
+        msg, _ = bridge.send_message("a", "c", f"msg {i}", observe_only=True)
+    snap_ids = [m["id"] for m in bridge.snapshot()["messages"]]
+    assert old_direct["id"] in snap_ids
+    assert snap_ids[0] == old_direct["id"]  # chronological order preserved
+    assert len(snap_ids) == 201
+
+
+def test_stale_busy_non_claude_peer_with_waiter_degrades_to_idle(bridge, clock):
+    bridge.register_peer("agy-x", "antigravity", "h1", "/w/x", status="busy")
+    bridge._waiters["agy-x"] = object()  # simulate an active relay waiter
+    try:
+        clock.advance(1000)  # > 900s stale busy threshold
+        view = next(p for p in bridge.list_peers()["peers"] if p["peer"] == "agy-x")
+        assert view["status"] == "idle" and view["waiter_active"] is True
+    finally:
+        bridge._waiters.pop("agy-x", None)

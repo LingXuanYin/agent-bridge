@@ -493,9 +493,9 @@ class Bridge:
 
     def snapshot(self) -> dict:
         """{"peers": [...], "claude_sessions": [...], "pauses": [...], "stats": {...},
-        "messages": [<latest 200 messages, newest last>]}"""
+        "messages": [<latest 200 messages + older unacked direct/delivered messages, newest last>]}"""
         listing = self.list_peers()
-        recent = list(reversed(self._db.latest_message_ids(200)))
+        recent = self._db.snapshot_message_ids(200, 200)
         return {
             "peers": listing["peers"],
             "claude_sessions": listing["claude_sessions"],
@@ -660,7 +660,10 @@ class Bridge:
             # The registry still names this handle but its process is gone.
             status, pid = "offline", None
         elif row["runtime"] != "claude" and row["peer"] in self._waiters:
-            pass  # a non-Claude peer with a live waiter (e.g. agent-bridge-wake) is reachable
+            # A non-Claude peer with a live waiter (e.g. bridge_relay) stays reachable,
+            # but a stale "busy" (e.g. turn ended without a Stop hook) degrades back to "idle".
+            if status == "busy" and _age_seconds(now, row["last_seen_at"]) > max(self.settings.offline_sec, 900):
+                status = "idle"
         elif row["runtime"] != "claude" and _age_seconds(now, row["last_seen_at"]) > self.settings.offline_sec:
             status = "offline"  # no waiter and no hook for a while: busy or idle, it is not reachable
         elif status == "busy" and _age_seconds(now, row["last_seen_at"]) > self.settings.offline_sec:

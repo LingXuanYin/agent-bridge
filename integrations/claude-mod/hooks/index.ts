@@ -185,7 +185,10 @@ async function sendBridge($: EngineInterface, ctx: Ctx, me: Identity, target: st
 }
 
 // Native Claude-to-Claude traffic, reported for the dashboard. Fire and forget: the native send never waits.
+// Skip Claude Code's internal ephemeral subagent IDs (17-char `a` + 16 hex digits) so they do not clutter the stream.
+const INTERNAL_SUBAGENT_ID = /^a[0-9a-f]{16}$/
 function observe($: EngineInterface, me: Identity, to: string, text: string): void {
+  if (INTERNAL_SUBAGENT_ID.test(to)) return
   http($, me.url, 'POST', '/api/messages', { from: me.peer, to, body: text, observe_only: true }).catch(() => undefined)
 }
 

@@ -193,6 +193,29 @@ class Store:
         rows = self.conn.execute("SELECT id FROM messages ORDER BY rowid DESC LIMIT ?", (limit,))
         return [row[0] for row in rows]
 
+    def snapshot_message_ids(self, recent_limit: int = 200, unacked_limit: int = 200) -> list[str]:
+        """Latest `recent_limit` messages plus up to `unacked_limit` older messages that still have an unacked
+        direct delivery to a registered peer or a delivered-unacked delivery, ordered oldest-first."""
+        rows = self.conn.execute(
+            "SELECT id FROM ("
+            "  SELECT id, rowid FROM ("
+            "    SELECT id, rowid FROM messages ORDER BY rowid DESC LIMIT ?"
+            "  ) "
+            "  UNION "
+            "  SELECT id, rowid FROM ("
+            "    SELECT m.id AS id, m.rowid AS rowid FROM messages m "
+            "    WHERE EXISTS ("
+            "      SELECT 1 FROM deliveries d "
+            "      WHERE d.message_id = m.id AND d.acked_at IS NULL "
+            "        AND (d.delivered_at IS NOT NULL "
+            "             OR (m.to_peer != '*' AND EXISTS (SELECT 1 FROM peers p WHERE p.peer = d.peer)))"
+            "    ) ORDER BY m.rowid DESC LIMIT ?"
+            "  )"
+            ") ORDER BY rowid ASC",
+            (recent_limit, unacked_limit),
+        ).fetchall()
+        return [row[0] for row in rows]
+
     def max_rowid(self) -> int:
         return int(self.conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM messages").fetchone()[0])
 

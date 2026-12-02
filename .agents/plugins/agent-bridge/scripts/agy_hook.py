@@ -139,7 +139,7 @@ def _skip_non_peer_conversation(conv, payload, env, deadline):
     conn_cls = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
     conn = None
     try:
-        conn = conn_cls(parts.netloc, timeout=min(0.3, left))
+        conn = conn_cls(parts.netloc, timeout=min(1.0, left))
         conn.request(
             "POST",
             "/product.v1.ConversationService/GetConversation",
@@ -163,7 +163,13 @@ def _skip_non_peer_conversation(conv, payload, env, deadline):
     except ValueError:
         return False
     meta = data.get("metadata") if isinstance(data, dict) else None
-    return bool(isinstance(meta, dict) and meta.get("parentConversationId"))
+    if not isinstance(meta, dict):
+        return False
+    if meta.get("parentConversationId"):
+        return True
+    # Workflow child conversations omit parentConversationId but point rootConversationId at their parent.
+    root = meta.get("rootConversationId")
+    return bool(isinstance(root, str) and root and root != conv)
 
 
 def handle(event, payload, env):

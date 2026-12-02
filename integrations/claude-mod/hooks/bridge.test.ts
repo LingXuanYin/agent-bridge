@@ -237,10 +237,12 @@ test('a native Claude-to-Claude send passes through and is reported as observe_o
   await clock.settle()
   const model = await $.session.send({ to: 'claude-b', text: 'hi', origin: { kind: 'model' } })
   const plugin = await $.session.send({ to: 'claude-b', text: 'from a plugin', origin: { kind: 'plugin', name: 'other-mod' } })
+  const subagent = await $.session.send({ to: 'a3cce2d60998b4b56', text: 'internal subagent task', origin: { kind: 'model' } })
   await clock.settle()
   expect(model).toEqual({ isDelivered: true })
   expect(plugin).toEqual({ isDelivered: true })
-  expect(sent).toEqual(['claude-b', 'claude-b'])
+  expect(subagent).toEqual({ isDelivered: true })
+  expect(sent).toEqual(['claude-b', 'claude-b', 'a3cce2d60998b4b56'])
   expect(messagesPosted(reqs)).toEqual([{ from: SELF, to: 'claude-b', body: 'hi', observe_only: true }])
 })
 

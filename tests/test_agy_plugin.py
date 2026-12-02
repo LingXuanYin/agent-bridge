@@ -594,6 +594,7 @@ def test_subagent_and_ephemeral_btw_conversations_never_hijack_an_idle_peer(live
 
     responses = {
         "conv-sub": (200, {"id": "conv-sub", "metadata": {"parentConversationId": "conv-main"}}),
+        "conv-wf": (200, {"id": "conv-wf", "metadata": {"rootConversationId": "conv-main"}}),
         "conv-btw": (404, {"code": "not_found"}),
         "conv-main": (200, {"id": "conv-main", "metadata": {"rootConversationId": "conv-main"}}),
     }
@@ -619,12 +620,14 @@ def test_subagent_and_ephemeral_btw_conversations_never_hijack_an_idle_peer(live
         with live.client() as client:
             assert hook_json(run_hook("SessionStart", workspace, live.base_url, conv="conv-main", env_extra=ls_env)) == {}
             assert hook_json(run_hook("Stop", workspace, live.base_url, conv="conv-main", env_extra=ls_env)) == {}
-            # Both a subagent (parentConversationId) and an ephemeral /btw (404) must skip without hijacking idle conv-main
+            # Subagents (parentConversationId), workflow children (rootConversationId != id), and /btw (404) all skip
             assert hook_json(run_hook("PreInvocation", workspace, live.base_url, conv="conv-sub", env_extra=ls_env)) == {}
+            assert hook_json(run_hook("PreInvocation", workspace, live.base_url, conv="conv-wf", env_extra=ls_env)) == {}
             assert hook_json(run_hook("PreInvocation", workspace, live.base_url, conv="conv-btw", env_extra=ls_env)) == {}
             assert hook_json(run_hook("PreInvocation", workspace, live.base_url, conv="conv-inline", parentConversationId="conv-main")) == {}
-            row = next(p for p in client.get("/api/peers").json()["peers"] if p["peer"] == PEER)
-            assert row["handle"] == "conv-main"
+            peers_now = client.get("/api/peers").json()["peers"]
+            assert [p["peer"] for p in peers_now] == [PEER]
+            assert peers_now[0]["handle"] == "conv-main"
     finally:
         srv.shutdown()
         srv.server_close()

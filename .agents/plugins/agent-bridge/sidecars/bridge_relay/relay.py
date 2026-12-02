@@ -147,8 +147,9 @@ def get_conversation(addr, token, conv_id, timeout=2.0):
 
 
 def gone_reason(ls, conv_id):
-    """"deleted" (404), "archived" (annotations.archived is true), or None. Fail open: any other answer,
-    an unreachable Language Server or a timeout counts as None, so the peer stays as it is."""
+    """"deleted" (404), "archived" (annotations.archived is true), "subagent" (child/workflow conversation),
+    or None. Fail open: any other answer, an unreachable Language Server or a timeout counts as None, so the
+    peer stays as it is."""
     try:
         status, data = get_conversation(*ls, conv_id)
     except (OSError, ValueError, http.client.HTTPException):  # ValueError: a malformed address or port
@@ -158,7 +159,16 @@ def gone_reason(ls, conv_id):
     if status != 200 or not isinstance(data, dict):
         return None
     annotations = data.get("annotations")
-    return "archived" if isinstance(annotations, dict) and annotations.get("archived") is True else None
+    if isinstance(annotations, dict) and annotations.get("archived") is True:
+        return "archived"
+    meta = data.get("metadata")
+    if isinstance(meta, dict):
+        if meta.get("parentConversationId"):
+            return "subagent"
+        root = meta.get("rootConversationId")
+        if isinstance(root, str) and root and root != conv_id:
+            return "subagent"
+    return None
 
 
 def retire_gone(wanted, ls, workers, gone):
