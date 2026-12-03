@@ -31,13 +31,13 @@ def windows_host(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(mcp_server, "_windows", lambda: True)
 
 
-def run_mcp(live_server: LiveServer, scenario: Callable[[Client], Awaitable[Any]]) -> Any:
-    """Run `scenario` against the live /mcp endpoint. The http client is built with trust_env=False
+def run_mcp(live_server: LiveServer, scenario: Callable[[Client], Awaitable[Any]], path: str = "/mcp") -> Any:
+    """Run `scenario` against the live MCP endpoint. The http client is built with trust_env=False
     and the whole scenario is bounded, so a hang fails the test instead of stalling the suite."""
 
     async def main() -> Any:
         async with httpx2.AsyncClient(trust_env=False, timeout=httpx2.Timeout(10, read=30)) as http:
-            transport = streamable_http_client(f"{live_server.base_url}/mcp", http_client=http)
+            transport = streamable_http_client(f"{live_server.base_url}{path}", http_client=http)
             async with Client(transport) as client:
                 with anyio.fail_after(20):
                     return await scenario(client)
@@ -61,6 +61,18 @@ def test_lists_exactly_the_five_tools_with_their_parameters(live):
     schema = send.model_dump(by_alias=True)["inputSchema"]
     assert sorted(schema["properties"]) == ["body", "from_peer", "reply_to", "to"]
     assert sorted(schema["required"]) == ["body", "from_peer", "to"]
+
+
+def test_claude_mcp_endpoint_hides_messaging_tools(live):
+    """/mcp/claude exposes only the tools Claude Code has no native equivalent for."""
+    async def scenario(client: Client):
+        tools = (await client.list_tools()).tools
+        sessions = payload(await client.call_tool("list_sessions", {}))
+        return tools, sessions
+
+    tools, sessions = run_mcp(live, scenario, path="/mcp/claude")
+    assert sorted(tool.name for tool in tools) == ["ask_advisor", "launch_session", "list_sessions"]
+    assert sessions == {"launches": []}
 
 
 def test_send_message_still_accepts_the_retired_kind_and_thread_arguments(live):

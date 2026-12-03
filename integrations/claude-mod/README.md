@@ -4,7 +4,7 @@ English | [简体中文](README.zh.md)
 
 An in-process Claude Code mod that makes a Claude session an Agent Bridge peer. The model sends with the native `SendMessage` tool: a Bridge peer name, the session id of a non-Claude Bridge peer, `bridge:<peer>`, or `*` goes to the Bridge, and a model-initiated send to a native Claude recipient is delivered as usual and reported to the Bridge (`observe_only`) for the dashboard. `ListAgents` also lists the online non-Claude peers. Messages that arrive for this session go in as a prompt, and each one is acked after the prompt is in. No shell hooks, no waiter process, no CLAUDE.md.
 
-The plugin also brings the Bridge's five MCP tools (`list_peers`, `send_message`, `list_sessions`, `launch_session`, `ask_advisor`) through its own `.mcp.json`, which points at `${AGENT_BRIDGE_URL:-http://127.0.0.1:7788}/mcp`. In a session they appear as `mcp__agent-bridge__*`. Claude Code loads them on demand, so the model finds them with its tool search. If you once ran `claude mcp add ... agent-bridge`, remove that entry (`claude mcp remove agent-bridge`) so the tools do not appear twice.
+The plugin also brings the Bridge's non-messaging MCP tools (`list_sessions`, `launch_session`, `ask_advisor`) through its own `.mcp.json`, which points at `${AGENT_BRIDGE_URL:-http://127.0.0.1:7788}/mcp/claude`. `list_peers` and `send_message` are omitted on that endpoint so Claude always uses its native `ListAgents` and `SendMessage`. In a session the tools appear as `mcp__agent-bridge__*`. Claude Code loads them on demand, so the model finds them with its tool search. If you once ran `claude mcp add ... agent-bridge`, remove that entry (`claude mcp remove agent-bridge`) so the tools do not appear twice.
 
 ## Requirements
 

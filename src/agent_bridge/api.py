@@ -378,12 +378,18 @@ def create_app(settings: Settings | None = None) -> Starlette:
     bridge = Bridge(settings if settings is not None else config.load_settings())
     mcp = build_mcp(bridge)
     mcp_app = mcp.streamable_http_app(streamable_http_path="/mcp", stateless_http=True, json_response=True)
+    # Claude Code handles discovery and messaging natively via claude-mod (ListAgents / SendMessage),
+    # so /mcp/claude exposes only the extra tools (ask_advisor, list_sessions, launch_session).
+    claude_mcp = build_mcp(bridge, include_messaging=False)
+    claude_mcp_app = claude_mcp.streamable_http_app(
+        streamable_http_path="/mcp/claude", stateless_http=True, json_response=True,
+    )
 
     @contextlib.asynccontextmanager
     async def lifespan(_app: Starlette) -> AsyncIterator[None]:
         try:
-            # A mounted app's own lifespan never runs, so the MCP session manager is started here.
-            async with mcp.session_manager.run():
+            # A mounted app's own lifespan never runs, so the MCP session managers are started here.
+            async with mcp.session_manager.run(), claude_mcp.session_manager.run():
                 yield
         finally:
             bridge.close()
@@ -410,6 +416,7 @@ def create_app(settings: Settings | None = None) -> Starlette:
         Route("/api/dsh/launcher/result", dsh_launcher_result, methods=["POST"]),
         Route("/api/launches/{launch_id}", update_launch, methods=["PATCH"]),
         Route("/api/events", event_stream),
+        *claude_mcp_app.routes,
         Mount("/", app=mcp_app),  # last: everything not matched above, /mcp included
     ]
     app = Starlette(routes=routes, lifespan=lifespan, exception_handlers={BridgeError: bridge_error},

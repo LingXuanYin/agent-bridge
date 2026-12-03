@@ -4,7 +4,7 @@
 
 一个运行在 Claude Code 进程内的 mod，让 Claude 会话成为 Agent Bridge 的 peer。模型用原生的 `SendMessage` 工具发送：收件人写 Bridge 的 peer 名、非 Claude 的 Bridge peer 的 session id、`bridge:<peer>` 或 `*`，消息就发往 Bridge；模型主动发给原生 Claude 收件人的消息照常投递，同时上报给 Bridge（`observe_only`），供仪表盘显示。`ListAgents` 也会列出在线的非 Claude peer。发给本会话的消息会作为提示（prompt）送入，提示送入后逐条 ack。没有 shell hook，没有 waiter 进程，也不用 CLAUDE.md。
 
-插件还通过自带的 `.mcp.json` 提供 Bridge 的五个 MCP 工具（`list_peers`、`send_message`、`list_sessions`、`launch_session`、`ask_advisor`），该文件指向 `${AGENT_BRIDGE_URL:-http://127.0.0.1:7788}/mcp`。在会话里它们显示为 `mcp__agent-bridge__*`。Claude Code 按需加载它们，模型通过工具搜索找到。如果你以前运行过 `claude mcp add ... agent-bridge`，请删掉那一项（`claude mcp remove agent-bridge`），免得工具重复出现。
+插件还通过自带的 `.mcp.json` 提供原生机制没有的三个 MCP 工具（`list_sessions`、`launch_session`、`ask_advisor`），该文件指向 `${AGENT_BRIDGE_URL:-http://127.0.0.1:7788}/mcp/claude`；该端点不暴露 `list_peers` 和 `send_message`，避免模型绕开原生的 `ListAgents` 和 `SendMessage`。在会话里它们显示为 `mcp__agent-bridge__*`。Claude Code 按需加载它们，模型通过工具搜索找到。如果你以前运行过 `claude mcp add ... agent-bridge`，请删掉那一项（`claude mcp remove agent-bridge`），免得工具重复出现。
 
 ## 环境要求
 

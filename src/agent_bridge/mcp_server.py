@@ -35,38 +35,39 @@ def _tool_errors() -> Iterator[None]:
         raise ToolError(f"{exc.code}: {exc.detail}") from exc
 
 
-def build_mcp(bridge: Bridge) -> MCPServer:
+def build_mcp(bridge: Bridge, *, include_messaging: bool = True) -> MCPServer:
     mcp = MCPServer("agent-bridge")
 
-    @mcp.tool()
-    async def list_peers(include_sessions: bool = False, runtime: str | None = None,
-                         workspace: str | None = None, include_offline: bool = False) -> dict:
-        """List the online peers with their status and unread counts; include_offline adds the offline ones,
-        include_sessions adds the Claude sessions.
-        runtime (claude, codex, antigravity, dsh, human, other) and workspace filter the peers; a workspace matches
-        ignoring case, slash direction and a trailing slash."""
-        with _tool_errors():
-            data = bridge.list_peers(runtime=runtime, workspace=workspace)
-        peers = data["peers"] if include_offline else [p for p in data["peers"] if p["status"] != "offline"]
-        return {**data, "peers": peers} if include_sessions else {"peers": peers}
+    if include_messaging:
+        @mcp.tool()
+        async def list_peers(include_sessions: bool = False, runtime: str | None = None,
+                             workspace: str | None = None, include_offline: bool = False) -> dict:
+            """List the online peers with their status and unread counts; include_offline adds the offline ones,
+            include_sessions adds the Claude sessions.
+            runtime (claude, codex, antigravity, dsh, human, other) and workspace filter the peers; a workspace matches
+            ignoring case, slash direction and a trailing slash."""
+            with _tool_errors():
+                data = bridge.list_peers(runtime=runtime, workspace=workspace)
+            peers = data["peers"] if include_offline else [p for p in data["peers"] if p["status"] != "offline"]
+            return {**data, "peers": peers} if include_sessions else {"peers": peers}
 
-    @mcp.tool()
-    async def send_message(to: str, body: str, from_peer: str, reply_to: str | None = None) -> dict:
-        """Send a message to one peer, or "*" for everyone else. `to` accepts a peer name or a session id (the
-        peer's handle). A name nobody holds is refused (peer_not_found): list_peers shows the valid names.
-        reply_to is the id of the message you answer.
-        Returns a compact receipt: ids, routing, recipient count, and the body's MD5 and UTF-8 size
-        (the body itself is not echoed back)."""
-        with _tool_errors():
-            message, created = bridge.send_message(from_peer, to, body, reply_to=reply_to)
-        stored = message["body"].encode("utf-8")
-        return {
-            "id": message["id"], "reply_to": message["reply_to"],
-            "from": message["from"], "to": message["to"],
-            "recipients": len(message["deliveries"]),
-            "body_md5": hashlib.md5(stored).hexdigest(), "body_bytes": len(stored),
-            "created": created, "created_at": message["created_at"],
-        }
+        @mcp.tool()
+        async def send_message(to: str, body: str, from_peer: str, reply_to: str | None = None) -> dict:
+            """Send a message to one peer, or "*" for everyone else. `to` accepts a peer name or a session id (the
+            peer's handle). A name nobody holds is refused (peer_not_found): list_peers shows the valid names.
+            reply_to is the id of the message you answer.
+            Returns a compact receipt: ids, routing, recipient count, and the body's MD5 and UTF-8 size
+            (the body itself is not echoed back)."""
+            with _tool_errors():
+                message, created = bridge.send_message(from_peer, to, body, reply_to=reply_to)
+            stored = message["body"].encode("utf-8")
+            return {
+                "id": message["id"], "reply_to": message["reply_to"],
+                "from": message["from"], "to": message["to"],
+                "recipients": len(message["deliveries"]),
+                "body_md5": hashlib.md5(stored).hexdigest(), "body_bytes": len(stored),
+                "created": created, "created_at": message["created_at"],
+            }
 
     @mcp.tool()
     async def list_sessions(opened_by: str | None = None, runtime: str | None = None) -> dict:
