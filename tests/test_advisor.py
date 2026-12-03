@@ -424,21 +424,24 @@ async def test_a_cancelled_call_kills_its_tree_and_frees_the_slot(make_bridge, t
 
 @pytest.mark.anyio
 async def test_a_third_advisor_while_two_run_is_busy(make_bridge, tmp_path, monkeypatch):
-    pidfile = tmp_path / "pids.txt"
+    # Separate pidfiles avoid concurrent multi-process appends to one file on Windows CI.
+    pid1, pid2 = tmp_path / "pid1.txt", tmp_path / "pid2.txt"
     monkeypatch.setenv("FAKE_ADVISOR_MODE", "sleep")
-    monkeypatch.setenv("FAKE_ADVISOR_PIDFILE", str(pidfile))
     bridge = make_bridge()
-    write_config(bridge, {"fake": fake_profile()})
+    write_config(bridge, {
+        "fake1": fake_profile(env={"FAKE_ADVISOR_PIDFILE": str(pid1)}),
+        "fake2": fake_profile(env={"FAKE_ADVISOR_PIDFILE": str(pid2)}),
+    })
     with anyio.CancelScope() as scope:
         async with anyio.create_task_group() as group:
-            group.start_soon(advisor.ask, bridge, "one", "claude-assistant", CWD, "fake")
-            group.start_soon(advisor.ask, bridge, "two", "claude-assistant", CWD, "fake")
-            await until(lambda: len(pids_in(pidfile)) == 2)
+            group.start_soon(advisor.ask, bridge, "one", "claude-assistant", CWD, "fake1")
+            group.start_soon(advisor.ask, bridge, "two", "claude-assistant", CWD, "fake2")
+            await until(lambda: len(pids_in(pid1)) == 1 and len(pids_in(pid2)) == 1)
             with pytest.raises(BridgeError) as info:
-                await advisor.ask(bridge, "three", "claude-assistant", CWD, profile="fake")
+                await advisor.ask(bridge, "three", "claude-assistant", CWD, profile="fake1")
             assert_code(info, "advisor_busy")
             scope.cancel()
-    await all_dead(pids_in(pidfile))
+    await all_dead(pids_in(pid1) + pids_in(pid2))
     assert advisor._running == 0
 
 
