@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-bridge"
-version = "0.1.9"
+version = "0.1.10"
 description = "Machine-local message bus between Claude Code, Codex, Antigravity and DeepSeek Harness sessions, through a 127.0.0.1 Bridge."
 readme = "README.md"
 license = "MIT"

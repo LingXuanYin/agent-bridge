@@ -100,7 +100,7 @@ Leave `agent-bridge` running in its own terminal and open <http://127.0.0.1:7788
 
        curl http://127.0.0.1:7788/api/health
 
-   You should get `{"ok":true,"version":"0.1.9",...}`. Then open <http://127.0.0.1:7788/> for the dashboard.
+   You should get `{"ok":true,"version":"0.1.10",...}`. Then open <http://127.0.0.1:7788/> for the dashboard.
 
 5. After a `git pull`, run `pipx install --force .` (or the `pip install .` line again) to update the Bridge.
 

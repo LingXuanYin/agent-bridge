@@ -100,7 +100,7 @@ agent-bridge
 
        curl http://127.0.0.1:7788/api/health
 
-   应该返回 `{"ok":true,"version":"0.1.9",...}`。然后打开 <http://127.0.0.1:7788/> 看仪表盘。
+   应该返回 `{"ok":true,"version":"0.1.10",...}`。然后打开 <http://127.0.0.1:7788/> 看仪表盘。
 
 5. `git pull` 之后，运行 `pipx install --force .`（或再执行一遍 `pip install .` 那一行）来更新 Bridge。
 

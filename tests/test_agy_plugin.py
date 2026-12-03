@@ -547,7 +547,7 @@ def test_wake_wait_default_dir_is_the_home_folder_unless_overridden(monkeypatch,
 def test_plugin_files_have_the_documented_shapes():
     manifest = json.loads((PLUGIN / "plugin.json").read_text(encoding="utf-8"))
     assert {key: manifest[key] for key in ("name", "version", "license")} == {
-        "name": "agent-bridge", "version": "0.1.9", "license": "MIT"}
+        "name": "agent-bridge", "version": "0.1.10", "license": "MIT"}
     assert manifest["description"]
     mcp = json.loads((PLUGIN / "mcp_config.json").read_text(encoding="utf-8"))
     assert mcp == {"mcpServers": {"agent-bridge": {"url": "http://127.0.0.1:7788/mcp"}}}

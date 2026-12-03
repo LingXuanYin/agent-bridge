@@ -4,8 +4,17 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.1.10] - 2026-12-03
+
 ### Added
-- `ask_advisor` runtime `antigravity` (CLI `agy`): a read-only advisor run in plan mode, for cross-review between runtimes.
+- `ask_advisor` runtime `antigravity` (CLI `agy`): a read-only advisor run in plan mode with inline permission rules (`--input-format stream-json --output-format stream-json`), plus `AGENT_BRIDGE_ADVISOR_CHILD` hook isolation so advisor runs never register ghost peers.
+- Enabled `WebSearch` and `WebFetch` for the read-only `claude` advisor.
+
+### Fixed
+- Antigravity hook and `bridge_relay` now skip and retire both subagents (`parentConversationId`) and workflow child conversations (`rootConversationId != conversationId`), and widen the hook's `GetConversation` lookup timeout from 0.3 s to 1.0 s.
+- Non-Claude peers with an active relay waiter now degrade stale `busy` status back to `idle` after 15 minutes of inactivity instead of staying stuck as busy indefinitely.
+- Dashboard SSE `snapshot()` now includes older unacked direct/delivered messages alongside the latest 200 messages, keeping unread badges and "Needs attention" banners consistent with the message stream.
+- Claude Code `claude-mod` no longer mirrors native sends targeting internal subagent IDs (`a<16 hex>`) as `observe_only` dashboard messages.
 
 ## [0.1.9] - 2026-12-02
 

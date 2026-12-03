@@ -54,7 +54,7 @@ def test_health_reports_ok_version_and_uptime(live):
     assert response.status_code == 200
     body = response.json()
     assert body["ok"] is True
-    assert body["version"] == "0.1.9"
+    assert body["version"] == "0.1.10"
     assert isinstance(body["uptime_sec"], int) and body["uptime_sec"] >= 0
 
 
