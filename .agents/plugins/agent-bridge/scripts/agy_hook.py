@@ -269,8 +269,7 @@ def main():
         payload = json.loads(text) if text.strip() else {}
         payload = payload if isinstance(payload, dict) else {}
         event = sys.argv[1] if len(sys.argv) > 1 else payload.get("hookEventName")
-        # An advisor child (ask_advisor with agy) runs this hook too: it must not register a peer or take a handle.
-        if event in ("SessionStart", "PreInvocation", "Stop") and not os.environ.get("AGENT_BRIDGE_ADVISOR_CHILD"):
+        if event in ("SessionStart", "PreInvocation", "Stop"):
             result = handle(event, payload, os.environ)
     except Exception:  # fail-open: any failure looks like an absent Bridge
         if os.environ.get("AGENT_BRIDGE_DEBUG"):

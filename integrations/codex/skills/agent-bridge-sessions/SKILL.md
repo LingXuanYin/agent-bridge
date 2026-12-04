@@ -9,13 +9,12 @@ A **session** opened here is a new, independent, visible session of Claude Code,
 
 ## The Bridge tools
 
-The Bridge gives you five MCP tools:
+The Bridge gives you four MCP tools:
 
 - `list_peers`: the online Peers (name, runtime, status, workspace).
 - `send_message(to, body, from_peer, reply_to?)`: send a message. `to` is a Peer name or a session id (the Peer's handle), or `*` for everyone.
 - `list_sessions`: the sessions that agents opened for other agents.
 - `launch_session`: open a new independent session (below).
-- `ask_advisor`: ask a read-only advisor one question and wait for the answer, which can take minutes.
 
 ## Find sessions
 

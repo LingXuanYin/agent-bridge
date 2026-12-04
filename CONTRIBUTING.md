@@ -23,7 +23,7 @@ There are four test commands. Only the first needs nothing but the virtual envir
 
 | Command | What it covers | Needs |
 | --- | --- | --- |
-| `.venv/bin/python -m pytest` | The Bridge, the REST/SSE/MCP API, the Codex and Antigravity hooks, the session CLI, the advisor, the dashboard, security checks | The `[test]` extra only. Tests that need `node` or a dsh executable skip themselves when it is missing; a few Windows-only or POSIX-only tests skip on the other system. |
+| `.venv/bin/python -m pytest` | The Bridge, the REST/SSE/MCP API, the Codex and Antigravity hooks, the session CLI, the dashboard, security checks | The `[test]` extra only. Tests that need `node` or a dsh executable skip themselves when it is missing; a few Windows-only or POSIX-only tests skip on the other system. |
 | `node --test integrations/dsh/test/*.test.js` | The dsh plugin against fake dsh services | Node.js and `cd integrations/dsh && npm install` first (installs `@deepseek-ai/dsh-llm`). `npm test` in that folder does the same. |
 | `claude plugin test integrations/claude-mod` | The Claude Code mod (`hooks/bridge.test.ts`) | The Claude Code CLI (`claude`), a build that supports plugin tests. Tested with 2.1.333. |
 | `claude plugin validate integrations/claude-mod` and `agy plugin validate .agents/plugins/agent-bridge --strict` | Plugin manifests | The Claude Code CLI (`claude`) and the Antigravity CLI (`agy`) respectively. |
@@ -40,7 +40,7 @@ Notes:
 Decisions that shape the Bridge's boundaries live in [`docs/adr/`](docs/adr/), one numbered Markdown file each: `NNNN-short-slug.md`. Read the existing ones before changing delivery, session launching, or what the Bridge may start or read:
 
 - [0001](docs/adr/0001-no-cli-wrapping-or-cold-wakeup.md): the Bridge never wraps host CLIs or wakes offline sessions.
-- [0002](docs/adr/0002-session-launch-and-relay-boundaries.md): how sessions are opened, and the relay and advisor boundaries.
+- [0002](docs/adr/0002-session-launch-and-relay-boundaries.md): how sessions are opened, and the relay boundaries.
 - [0003](docs/adr/0003-messages-without-kind-or-thread.md): a message has no kind and no thread.
 
 Write a new ADR when a change is hard to reverse, would surprise a reader of the code, or is a real trade-off between options. Do not write one for a bug fix or a routine feature. Follow the existing files:
@@ -91,4 +91,4 @@ chore: add GitHub CI and public repository metadata
 
 - Keep a PR to one change. Add or update tests; the Python suite should stay green on both Ubuntu and Windows.
 - Update the README, the integration README and the CHANGELOG when behavior, commands or environment variables change. Keep `README.md` and `README.zh.md` in step, and every other English / Chinese pair (`*.zh.md`) too.
-- The Bridge's boundaries (loopback only, no wrapping or launching host CLIs except the documented `ask_advisor` exception, no use of host IPC credentials) are deliberate. A change that moves them needs an ADR.
+- The Bridge's boundaries (loopback only, no wrapping or launching host CLIs, no use of host IPC credentials) are deliberate. A change that moves them needs an ADR.

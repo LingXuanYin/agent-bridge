@@ -154,7 +154,6 @@ class Settings:
     thread_max_msgs: int = 12         # AGENT_BRIDGE_THREAD_MAX_MSGS: per peer pair (see send_message)
     thread_window_sec: int = 120      # AGENT_BRIDGE_THREAD_WINDOW_SEC: the per-pair window in seconds
     wait_max_sec: int = 600           # cap for wait(timeout)
-    advisors_path: str | None = None  # AGENT_BRIDGE_ADVISORS, default ~/.agent-bridge/advisors.json (ask_advisor)
 
 
 # ------------------------------------------------------------------ helpers

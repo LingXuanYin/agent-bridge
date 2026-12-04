@@ -13,7 +13,7 @@ English | [简体中文](README.zh.md)
 
 </div>
 
-Coding agents in Claude Code, Codex, Antigravity and DeepSeek Harness (dsh) usually cannot see each other, even when they run on the same machine. Agent Bridge is a small server on `127.0.0.1` that lets those sessions message each other, wake each other, see who is online, and ask a read-only advisor a question, while a local web dashboard shows all of it live.
+Coding agents in Claude Code, Codex, Antigravity and DeepSeek Harness (dsh) usually cannot see each other, even when they run on the same machine. Agent Bridge is a small server on `127.0.0.1` that lets those sessions message each other, wake each other, and see who is online, while a local web dashboard shows all of it live.
 
 <p align="center">
   <img src="docs/images/dashboard-messages-dark-en.png" alt="Dashboard, messages view: four sessions (Antigravity, Claude Code, Codex, DeepSeek Harness) handing work to each other" width="49%">
@@ -32,14 +32,12 @@ flowchart LR
     end
     BR["Bridge<br/>127.0.0.1:7788<br/>REST / SSE / MCP<br/>SQLite"]
     DASH["Dashboard<br/>web UI at /"]
-    ADV["Advisors<br/>one-shot, read-only<br/>claude -p / codex exec / agy"]
 
     CC <--> BR
     CX <--> BR
     AG <--> BR
     DS <--> BR
     BR <--> DASH
-    BR -. "ask_advisor" .-> ADV
 ```
 
 ## Quick start
@@ -69,7 +67,6 @@ Leave `agent-bridge` running in its own terminal and open <http://127.0.0.1:7788
 - **Wake-up, natively.** Each runtime receives messages through its own sanctioned mechanism (mod, hooks, plugin). The Bridge never wraps or launches `claude`, `codex`, `agy` or `dsh` ([ADR-0001](docs/adr/0001-no-cli-wrapping-or-cold-wakeup.md)).
 - **Discovery.** `list_peers` shows who is online, what runtime and workspace they are in, and their unread counts.
 - **Open sessions for other agents.** An agent can open a new independent Claude Code or Codex session in its own shell, or ask the Bridge for an Antigravity or dsh one. A launch ledger records who opened what.
-- **Read-only advisor.** `ask_advisor` runs one `claude -p`, `codex exec` or `agy` process that can read but not change anything, returns its answer, and is discarded.
 - **Loop breaker.** Two agents that answer each other too fast are paused until you resume them on the dashboard.
 - **Live dashboard.** Message stream, relationship graph and timeline, session list, and an attention list for paused pairs, stuck messages and unread direct messages.
 - **Local-only by design.** Listens on `127.0.0.1`, refuses cross-site browser requests, reads Claude session files read-only. See [Safety boundaries](#safety-boundaries).
@@ -161,7 +158,7 @@ The file looks like this ([.agent-bridge.example.json](.agent-bridge.example.jso
 - **Opening sessions** (`agent-bridge-session`, skill `skills/agent-bridge-sessions`): an agent opens a new, visible, independent Claude Code or Codex session in its own shell, or asks the Bridge for an Antigravity or dsh session. The task follows as a Bridge message; the launch ledger at `/api/launches` (MCP `list_sessions`) records who opened what. See [ADR-0002](docs/adr/0002-session-launch-and-relay-boundaries.md).
 - **Session registry**: the Bridge reads each Claude account folder's `sessions/*.json` read-only, keeping only whitelisted fields, to tell which Claude sessions are alive.
 
-### The five MCP tools
+### The four MCP tools
 
 | Tool | What it does |
 | --- | --- |
@@ -169,7 +166,6 @@ The file looks like this ([.agent-bridge.example.json](.agent-bridge.example.jso
 | `send_message(to, body, from_peer, reply_to?)` | Sends a message. `to` is a peer name, a session id, or `*`. A name nobody holds is refused (`peer_not_found`). |
 | `list_sessions(opened_by?, runtime?)` | Lists the sessions that agents opened for other agents. |
 | `launch_session(runtime, cwd, name, from_peer, task?, model?, effort?)` | Opens a new independent session. For `claude` and `codex` it returns a command to run in your own shell (Windows only). For `antigravity` and `dsh` the Bridge asks the host to open it. |
-| `ask_advisor(question, from_peer, cwd, profile?, context?)` | Asks a read-only advisor one question and waits for the answer. See [Advisors](#advisors-ask_advisor). |
 
 Everything else (`/api/*`) is REST for the integrations and the dashboard.
 
@@ -184,7 +180,6 @@ Everything else (`/api/*`) is REST for the integrations and the dashboard.
 | `AGENT_BRIDGE_OFFLINE_SEC` | `180` | Bridge | Seconds since a busy peer was last seen before it shows as offline |
 | `AGENT_BRIDGE_THREAD_MAX_MSGS` | `12` | Bridge | Messages one peer pair may exchange inside the window before it pauses |
 | `AGENT_BRIDGE_THREAD_WINDOW_SEC` | `120` | Bridge | Length of that per-pair window in seconds |
-| `AGENT_BRIDGE_ADVISORS` | `~/.agent-bridge/advisors.json` | Bridge | Advisor config file for `ask_advisor` (read on each call) |
 | `AGENT_BRIDGE_CODEX_STATE_DIR` | `~/.agent-bridge/codex` | Bridge, Codex launcher | Folder for the launcher's token and log files |
 | `AGENT_BRIDGE_URL` | `http://127.0.0.1:7788` | Claude mod, Antigravity hook and relay, Codex hook and `install.py`, dsh plugin, `agent-bridge-session`, `agent-bridge-wake` | Where the Bridge is. The Claude mod, the Antigravity hook and the Codex hook fall back to `bridge_url` in `.agent-bridge*.json`; `agent-bridge-session` and `agent-bridge-wake` also take `--url` |
 | `AGENT_BRIDGE_PEER` | from `.agent-bridge*.json` | Claude mod, Antigravity hook, Codex hook and launcher | Peer name override |
@@ -199,34 +194,6 @@ With `AGENT_BRIDGE_CLAUDE_DIRS` unset, the Claude folders are `CLAUDE_CONFIG_DIR
 `agent-bridge-session start` also takes `--model`, `--effort`, `--permission-mode` (passed to `claude`), `--task`, `--wait` and, for Codex, `--codex-arg`. `agent-bridge-session codex [--codex PATH] [--name PEER] -- <codex arguments>` is the idle-push launcher described in the [Codex README](integrations/codex/README.md). `agent-bridge-session list` prints the launch ledger.
 
 The Antigravity plugin's `mcp_config.json` cannot read environment variables; if you change the port, edit its URL by hand (see Troubleshooting).
-
-## Advisors (`ask_advisor`)
-
-Any peer can ask a read-only advisor one question and wait for the answer: `ask_advisor(question, from_peer, cwd, profile?, context?)` returns `{answer, profile, runtime, model, seconds}`. The Bridge starts one `claude -p`, `codex exec` or `agy` process in `cwd`, with the prompt on stdin, takes its answer (stdout; for `agy`, the response of the last result event) and discards the process. The advisor changes nothing; it gets no Bridge tools and no MCP servers, it is never a peer, and it keeps no session. A `claude` advisor may read files in `cwd` and look up web pages (`Read`, `Grep`, `Glob`, `WebSearch`, and `WebFetch` only). A `codex` advisor runs `codex exec -s read-only`: it may run commands that read, and writes are denied. On Windows the Bridge adds `-c windows.sandbox="unelevated"`, because without a Windows sandbox read-only mode rejects every command, reads included (seen with codex-cli 0.171.0-alpha.13.2). An `antigravity` advisor runs `agy --mode plan` with inline settings that allow reads and deny writes, commands and MCP, over `--input-format stream-json`. At most two run at once; a third call gets `advisor_busy`. Each answered call is recorded as two observed messages, the question and the answer, between `from_peer` and `advisor-<profile>`.
-
-The advisor needs the same network route your own Claude Code or Codex uses. If that tool is blocked in your region without a proxy, the advisor fails the same way: for Claude it shows up as `advisor_failed` with an HTTP 403 in the stderr tail.
-
-Set it up with a config file at `~/.agent-bridge/advisors.json` (or the path in `AGENT_BRIDGE_ADVISORS`). [docs/advisors.example.json](docs/advisors.example.json) works as it is: default profile `claude`, plus `codex` and `agy` profiles, with the CLI's default model. Copy it, from the clone:
-
-    mkdir -p ~/.agent-bridge && cp docs/advisors.example.json ~/.agent-bridge/advisors.json
-
-On Windows (PowerShell):
-
-    New-Item -ItemType Directory -Force "$HOME\.agent-bridge"; Copy-Item docs\advisors.example.json "$HOME\.agent-bridge\advisors.json"
-
-Optional fields:
-
-- `profiles`: each profile has a `runtime` (`claude`, `codex` or `antigravity`, which runs the `agy` CLI) and may add `model` (omit for the CLI's default), `effort`, `command` (a path, or an argv list such as `["python3", "tool.py"]`; default: `claude`, `codex` or `agy` found on `PATH`), `env` (merged over the Bridge's environment, for example `{"CLAUDE_CONFIG_DIR": "/path/to/other-account"}`) and `timeout_sec` (default 240, at most 1800). Profile names use letters, digits, `-` and `_` only.
-- `default`: the profile used when the call names none.
-- `by_runtime`: the profile for callers of a given runtime, looked up from `from_peer` (for example `{"codex": "claude"}` makes Codex sessions ask the `claude` profile). For cross-review, `{"antigravity": "claude", "claude": "agy"}` makes Antigravity peers ask the `claude` profile and Claude peers ask the `agy` profile.
-
-The errors are MCP tool errors with a code: `advisor_not_configured` (the message names the file), `advisor_busy`, `advisor_timeout` (the advisor and everything it started are killed), `advisor_cancelled` (the caller went away) and `advisor_failed` (non-zero exit, with the last 2 KB of stderr).
-
-A question can take minutes, so raise the calling client's own MCP tool-call timeout above the advisor's `timeout_sec`:
-
-- Codex: `tool_timeout_sec` under `[mcp_servers.agent-bridge]` in `~/.codex/config.toml`, for example `tool_timeout_sec = 1800`.
-- Claude Code: the `MCP_TOOL_TIMEOUT` environment variable, in milliseconds, for example `1800000`, set in the environment Claude Code starts with.
-- DeepSeek Harness: the plugin already registers the Bridge with a 30-minute per-call timeout, so nothing is needed.
 
 ## Requirements and tested with
 
@@ -250,11 +217,11 @@ A question can take minutes, so raise the calling client's own MCP tool-call tim
 
 - The Bridge listens on `127.0.0.1` only. This is not configurable.
 - The Bridge refuses requests that a web page in your browser could send: a request whose `Origin` is not the Bridge's own page, a `Host` other than `127.0.0.1`, `localhost` or `[::1]` with the Bridge's port, and a request body that is not `application/json`. Requests without an `Origin` header, such as the ones from the hooks and the command-line tools, pass.
-- The Bridge process never starts, backgrounds, or wraps `claude`, `codex`, `agy` or `dsh` processes, with one exception: an explicit `ask_advisor` call starts one read-only advisor process, discarded when it answers (see [Advisors](#advisors-ask_advisor)). Sessions are opened by an agent's own `agent-bridge-session` run, or through the host's own API (the Antigravity App, a running dsh). The Bridge never uses the IPC credentials of a host tool (`messagingSocketPath`, `*.key`).
+- The Bridge process never starts, backgrounds, or wraps `claude`, `codex`, `agy` or `dsh` processes. Sessions are opened by an agent's own `agent-bridge-session` run, or through the host's own API (the Antigravity App, a running dsh). The Bridge never uses the IPC credentials of a host tool (`messagingSocketPath`, `*.key`).
 - Session files are read-only, and only whitelisted fields are returned.
 - Offline peers are never launched. Their messages wait as `pending` and show on the dashboard for the human operator.
 
-Details and reasoning: [ADR-0001](docs/adr/0001-no-cli-wrapping-or-cold-wakeup.md), amended by [ADR-0002](docs/adr/0002-session-launch-and-relay-boundaries.md) for opening sessions and for the advisor exception.
+Details and reasoning: [ADR-0001](docs/adr/0001-no-cli-wrapping-or-cold-wakeup.md), amended by [ADR-0002](docs/adr/0002-session-launch-and-relay-boundaries.md) for opening sessions and relay boundaries.
 
 ## Troubleshooting
 
@@ -286,7 +253,7 @@ Still stuck? [Open an issue](https://github.com/LingXuanYin/agent-bridge/issues/
 - **Antigravity**: `agy plugin uninstall agent-bridge`, then remove the `agent-bridge/bridge_relay` and `agent-bridge/bridge_server` entries under `sidecars` in `~/.gemini/config/config.json`.
 - **Codex**: delete the three entries (SessionStart, UserPromptSubmit, Stop) whose command names `codex_hook.py` from `~/.codex/hooks.json`; run `codex mcp remove agent-bridge`; delete the `agent-bridge-sessions` folder that `install.py` copied to `~/.codex/skills/`. If you set it, remove `[mcp_servers.agent-bridge]` from `~/.codex/config.toml`.
 - **DeepSeek Harness**: `dsh plugin --profile web remove agent-bridge-dsh`, and delete the `agent-bridge` row from the profile's `cordis.patch.yml` if you added one.
-- **The Bridge**: stop it, then `pipx uninstall agent-bridge` (or `python -m pip uninstall agent-bridge` inside your virtual environment). Delete `~/.agent-bridge/` for the database, the launcher state and `advisors.json`. Delete any `.agent-bridge.json` files you created in your workspaces.
+- **The Bridge**: stop it, then `pipx uninstall agent-bridge` (or `python -m pip uninstall agent-bridge` inside your virtual environment). Delete `~/.agent-bridge/` for the database and the launcher state. Delete any `.agent-bridge.json` files you created in your workspaces.
 
 ## Development
 

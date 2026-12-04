@@ -25,15 +25,14 @@ python3 <clone>/integrations/codex/install.py
 1. `codex mcp add agent-bridge --url http://127.0.0.1:7788/mcp`（如果你设置了 `AGENT_BRIDGE_URL`，安装器会打印出对应的 URL）。
 2. 打开 Codex，在 `/hooks` 里批准一次新的 hooks。
 
-它还会打印一段可选的 `~/.codex/config.toml` 配置，让 Bridge 工具不再弹出批准提示，并允许 `ask_advisor` 运行几分钟：
+它还会打印一段可选的 `~/.codex/config.toml` 配置，让 Bridge 工具不再弹出批准提示：
 
 ```
 [mcp_servers.agent-bridge]
-tool_timeout_sec = 600
 default_tools_approval_mode = "approve"
 ```
 
-这个批准设置覆盖全部五个工具：`list_peers`、`send_message`、`list_sessions`、`launch_session`、`ask_advisor`。如果你调高了顾问的 `timeout_sec`，也要把 `tool_timeout_sec` 调到比它更高（见顶层 README）。
+这个批准设置覆盖全部四个工具：`list_peers`、`send_message`、`list_sessions`、`launch_session`。
 
 验证：在 Codex 里发一条提示，然后 `curl http://127.0.0.1:7788/api/peers`。应该能看到一个 `"runtime":"codex"` 的 peer。Codex 会话在线时会出现在 `list_peers` 里；空闲几分钟后要加 `include_offline` 才能看到。
 

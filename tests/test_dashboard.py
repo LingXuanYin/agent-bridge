@@ -43,11 +43,10 @@ EN_EQUIVALENTS = {
 }
 # The one outbound reference: the README link (an <a> the user clicks, not a load). It is defined once in the script.
 README_URL = "https://github.com/LingXuanYin/agent-bridge#readme"
-# Plain-Chinese first-run, advisor and send-error wording (empty states, 只读顾问 note, Bridge error mapping).
+# Plain-Chinese first-run and send-error wording (empty states, Bridge error mapping).
 FIRST_RUN_AND_ERROR_LABELS = (
     "还没有会话连上来。", "装好任一集成（Claude Code、Codex、Antigravity、DeepSeek）后打开一个会话，它会自动出现在这里。",
     "打开一个已装好集成的会话，它就会出现在这里", "查看安装说明",
-    "只读顾问（单次调用，不常驻）",
     "找不到这个会话，它可能已关闭", "有多个会话对应这个地址，请从列表里选一个", "内容太长了",
     "连不上 Bridge，确认它还在运行",
 )
@@ -108,12 +107,11 @@ def test_page_carries_the_graph_panel_labels(live: LiveServer) -> None:
     assert [label for label in GRAPH_LABELS if label not in served] == []
 
 
-def test_page_carries_first_run_advisor_and_send_error_wording(live: LiveServer) -> None:
+def test_page_carries_first_run_and_send_error_wording(live: LiveServer) -> None:
     _, _, served = _served_root(live)
     assert [label for label in FIRST_RUN_AND_ERROR_LABELS if label not in served] == []
     # Bridge error codes the send/resume path maps to readable text; body_too_large is emitted by service.py today.
     assert "peer_not_found" in served and "ambiguous_handle" in served and "body_too_large" in served
-    assert "function advisorOnly(" in served and "'advisor-'" in served
 
 
 def test_page_carries_the_deepseek_runtime_colour_filter_and_legend(live: LiveServer) -> None:
@@ -226,13 +224,3 @@ def test_page_outside_the_dictionary_has_no_chinese_except_the_toggle(live: Live
     code = served.replace(_i18n_block(served), "")
     assert set(CJK_ANY.findall(code)) <= {"中"}  # the 中 / EN toggle label is the only Chinese outside the tables
     assert 'id="lang-toggle"' in served and "agentBridge.lang" in served and "navigator.language" in served
-
-
-@pytest.mark.skipif(NODE is None, reason="node is not on PATH")
-def test_advisor_label_only_for_unregistered_advisor_names(live: LiveServer) -> None:
-    _, _, served = _served_root(live)
-    snippet = _js_line(served, "function peerByName(") + "\n" + _js_line(served, "function advisorOnly(")
-    program = ("var state = { peers: [{ peer: 'advisor-y' }, { peer: 'install-check' }] };\n" + snippet +
-               "\nconsole.log(JSON.stringify({ unknown: advisorOnly('advisor-x'), registered: advisorOnly('advisor-y'),"
-               " plain: advisorOnly('install-check') }));")
-    assert _run_node(program) == {"unknown": True, "registered": False, "plain": False}

@@ -13,7 +13,7 @@
 
 </div>
 
-Claude Code、Codex、Antigravity 和 DeepSeek Harness（dsh）里的编码 Agent，即使跑在同一台机器上，通常也互相看不见。Agent Bridge 是一个监听 `127.0.0.1` 的小服务：让这些会话互发消息、互相唤醒、看到谁在线，还能向一个只读顾问（advisor）提问；本地 Web 仪表盘（dashboard）实时展示这一切。
+Claude Code、Codex、Antigravity 和 DeepSeek Harness（dsh）里的编码 Agent，即使跑在同一台机器上，通常也互相看不见。Agent Bridge 是一个监听 `127.0.0.1` 的小服务：让这些会话互发消息、互相唤醒、看到谁在线；本地 Web 仪表盘（dashboard）实时展示这一切。
 
 <p align="center">
   <img src="docs/images/dashboard-messages-dark.png" alt="仪表盘消息页：Antigravity、Claude Code、Codex、DeepSeek Harness 四个会话互相交接工作" width="49%">
@@ -32,14 +32,12 @@ flowchart LR
     end
     BR["Bridge<br/>127.0.0.1:7788<br/>REST / SSE / MCP<br/>SQLite"]
     DASH["Dashboard<br/>web UI at /"]
-    ADV["Advisors<br/>one-shot, read-only<br/>claude -p / codex exec / agy"]
 
     CC <--> BR
     CX <--> BR
     AG <--> BR
     DS <--> BR
     BR <--> DASH
-    BR -. "ask_advisor" .-> ADV
 ```
 
 ## 快速开始
@@ -69,7 +67,6 @@ agent-bridge
 - **原生唤醒。** 每种运行时都通过自己官方支持的机制（mod、hooks、插件）收消息。Bridge 从不包装或启动 `claude`、`codex`、`agy`、`dsh`（见 [ADR-0001](docs/adr/0001-no-cli-wrapping-or-cold-wakeup.md)）。
 - **互相发现。** `list_peers` 显示谁在线、属于哪种运行时和工作区、有多少未读。
 - **为其他 Agent 开会话。** Agent 可以在自己的 shell 里开一个新的独立 Claude Code 或 Codex 会话，也可以请 Bridge 开 Antigravity 或 dsh 会话。启动台账记录谁开了什么。
-- **只读顾问。** `ask_advisor` 启动一个只能读、不能改的 `claude -p`、`codex exec` 或 `agy` 进程，返回答案后即丢弃。
 - **防死循环。** 两个 Agent 互相回得太快，就会被暂停，直到你在仪表盘上恢复。
 - **实时仪表盘。** 消息流、关系图和时间线、会话列表，以及“需要处理”列表：暂停的 pair、卡住的消息、有未读直发消息的已关闭会话。
 - **设计上只在本机。** 只监听 `127.0.0.1`，拒绝跨站浏览器请求，对 Claude 的会话文件只读。见[安全边界](#安全边界)。
@@ -161,7 +158,7 @@ agent-bridge
 - **打开会话**（`agent-bridge-session`，skill 在 `skills/agent-bridge-sessions`）：Agent 在自己的 shell 里打开一个新的、可见的、独立的 Claude Code 或 Codex 会话，或请 Bridge 打开 Antigravity 或 dsh 会话。任务随后作为 Bridge 消息发送；`/api/launches`（MCP 的 `list_sessions`）上的启动台账记录谁开了什么。见 [ADR-0002](docs/adr/0002-session-launch-and-relay-boundaries.md)。
 - **会话注册表**：Bridge 只读地读取每个 Claude 账号文件夹的 `sessions/*.json`，只保留白名单字段，用来判断哪些 Claude 会话还活着。
 
-### 五个 MCP 工具
+### 四个 MCP 工具
 
 | 工具 | 作用 |
 | --- | --- |
@@ -169,7 +166,6 @@ agent-bridge
 | `send_message(to, body, from_peer, reply_to?)` | 发送消息。`to` 是 peer 名、session id 或 `*`。没人用的名字会被拒绝（`peer_not_found`）。 |
 | `list_sessions(opened_by?, runtime?)` | 列出 Agent 为其他 Agent 打开的会话。 |
 | `launch_session(runtime, cwd, name, from_peer, task?, model?, effort?)` | 打开新的独立会话。`claude` 和 `codex` 返回一条让你在自己的 shell 里运行的命令（仅 Windows）。`antigravity` 和 `dsh` 由 Bridge 请宿主程序打开。 |
-| `ask_advisor(question, from_peer, cwd, profile?, context?)` | 向只读顾问提一个问题并等待答案。见[顾问](#顾问ask_advisor)。 |
 
 其余一切（`/api/*`）是给集成和仪表盘用的 REST。
 
@@ -184,7 +180,6 @@ agent-bridge
 | `AGENT_BRIDGE_OFFLINE_SEC` | `180` | Bridge | 忙碌的 peer 多少秒没被看到后显示为离线 |
 | `AGENT_BRIDGE_THREAD_MAX_MSGS` | `12` | Bridge | 一个 peer pair 在窗口内最多交换多少条消息，超过就暂停 |
 | `AGENT_BRIDGE_THREAD_WINDOW_SEC` | `120` | Bridge | 上述按 pair 计数的窗口长度（秒） |
-| `AGENT_BRIDGE_ADVISORS` | `~/.agent-bridge/advisors.json` | Bridge | `ask_advisor` 的顾问配置文件（每次调用时读取） |
 | `AGENT_BRIDGE_CODEX_STATE_DIR` | `~/.agent-bridge/codex` | Bridge、Codex 启动器 | 存放启动器 token 和日志文件的文件夹 |
 | `AGENT_BRIDGE_URL` | `http://127.0.0.1:7788` | Claude mod、Antigravity hook 和 relay、Codex hook 和 `install.py`、dsh 插件、`agent-bridge-session`、`agent-bridge-wake` | Bridge 的地址。Claude mod、Antigravity hook 和 Codex hook 会回退到 `.agent-bridge*.json` 里的 `bridge_url`；`agent-bridge-session` 和 `agent-bridge-wake` 也接受 `--url` |
 | `AGENT_BRIDGE_PEER` | 取自 `.agent-bridge*.json` | Claude mod、Antigravity hook、Codex hook 和启动器 | 覆盖 peer 名 |
@@ -199,34 +194,6 @@ agent-bridge
 `agent-bridge-session start` 还接受 `--model`、`--effort`、`--permission-mode`（传给 `claude`）、`--task`、`--wait`，对 Codex 还有 `--codex-arg`。`agent-bridge-session codex [--codex PATH] [--name PEER] -- <codex 参数>` 是 [Codex README](integrations/codex/README.zh.md) 里介绍的空闲推送启动器。`agent-bridge-session list` 打印启动台账。
 
 Antigravity 插件的 `mcp_config.json` 读不了环境变量；如果你改了端口，要手动改它里面的 URL（见“故障排查”）。
-
-## 顾问（`ask_advisor`）
-
-任何 peer 都可以向只读顾问提一个问题并等待答案：`ask_advisor(question, from_peer, cwd, profile?, context?)` 返回 `{answer, profile, runtime, model, seconds}`。Bridge 在 `cwd` 里启动一个 `claude -p`、`codex exec` 或 `agy` 进程，提示词走 stdin，把它的答案（stdout；`agy` 则取最后一个 result 事件的 response）当作答案，然后丢弃该进程。顾问什么都不改；它拿不到 Bridge 工具和 MCP 服务器，永远不是 peer，也不保留会话。`claude` 顾问可以读 `cwd` 里的文件和查阅网页（仅开放 Read、Grep、Glob、WebSearch、WebFetch）。`codex` 顾问运行 `codex exec -s read-only`：可以运行只读的命令，写入被拒绝。在 Windows 上，Bridge 会加上 `-c windows.sandbox="unelevated"`，因为没有 Windows 沙箱时，只读模式会拒绝所有命令，读也不例外（在 codex-cli 0.171.0-alpha.13.2 上观察到）。`antigravity` 顾问运行 `agy --mode plan`，内联设置允许读、拒绝写入、命令和 MCP，并使用 `--input-format stream-json`。同时最多运行两个；第三个调用会得到 `advisor_busy`。每次成功的调用会记录为两条观察到的消息（问题和答案），位于 `from_peer` 和 `advisor-<profile>` 之间。
-
-顾问需要走和你自己的 Claude Code 或 Codex 相同的网络路径。如果那个工具在你所在地区不用代理就被屏蔽，顾问也会同样失败：对 Claude 来说，表现为 `advisor_failed`，stderr 末尾带 HTTP 403。
-
-用 `~/.agent-bridge/advisors.json`（或 `AGENT_BRIDGE_ADVISORS` 指定的路径）这个配置文件来设置。[docs/advisors.example.json](docs/advisors.example.json) 原样就能用：默认 profile 是 `claude`，另有 `codex` 和 `agy` profile，都用 CLI 的默认模型。在克隆目录里复制它：
-
-    mkdir -p ~/.agent-bridge && cp docs/advisors.example.json ~/.agent-bridge/advisors.json
-
-Windows（PowerShell）：
-
-    New-Item -ItemType Directory -Force "$HOME\.agent-bridge"; Copy-Item docs\advisors.example.json "$HOME\.agent-bridge\advisors.json"
-
-可选字段：
-
-- `profiles`：每个 profile 有一个 `runtime`（`claude`、`codex` 或 `antigravity`，后者运行 `agy` CLI），还可以加 `model`（省略则用 CLI 默认值）、`effort`、`command`（一个路径，或 argv 列表，如 `["python3", "tool.py"]`；默认是在 `PATH` 上找到的 `claude`、`codex` 或 `agy`）、`env`（合并到 Bridge 的环境之上，例如 `{"CLAUDE_CONFIG_DIR": "/path/to/other-account"}`）和 `timeout_sec`（默认 240，最大 1800）。profile 名只能用字母、数字、`-` 和 `_`。
-- `default`：调用没有指定时使用的 profile。
-- `by_runtime`：按调用方运行时选择的 profile，根据 `from_peer` 查找（例如 `{"codex": "claude"}` 让 Codex 会话去问 `claude` profile）。做交叉评审时，`{"antigravity": "claude", "claude": "agy"}` 让 Antigravity peer 去问 `claude` profile，让 Claude peer 去问 `agy` profile。
-
-错误是带错误码的 MCP 工具错误：`advisor_not_configured`（消息里会指出文件）、`advisor_busy`、`advisor_timeout`（顾问及其启动的一切都会被终止）、`advisor_cancelled`（调用方已离开）和 `advisor_failed`（非零退出，附 stderr 的最后 2 KB）。
-
-一次提问可能要几分钟，所以要把调用方客户端自己的 MCP 工具调用超时调到高于顾问的 `timeout_sec`：
-
-- Codex：`~/.codex/config.toml` 里 `[mcp_servers.agent-bridge]` 下的 `tool_timeout_sec`，例如 `tool_timeout_sec = 1800`。
-- Claude Code：环境变量 `MCP_TOOL_TIMEOUT`，单位毫秒，例如 `1800000`，设在 Claude Code 启动时所在的环境里。
-- DeepSeek Harness：插件注册 Bridge 时已经设了每次调用 30 分钟的超时，无需处理。
 
 ## 环境要求与测试情况
 
@@ -250,11 +217,11 @@ Windows（PowerShell）：
 
 - Bridge 只监听 `127.0.0.1`。这不可配置。
 - Bridge 拒绝浏览器里的网页可能发出的请求：`Origin` 不是 Bridge 自己页面的请求、`Host` 不是带 Bridge 端口的 `127.0.0.1`、`localhost` 或 `[::1]` 的请求，以及请求体不是 `application/json` 的请求。没有 `Origin` 头的请求（例如来自 hooks 和命令行工具的）可以通过。
-- Bridge 进程从不启动、后台运行或包装 `claude`、`codex`、`agy`、`dsh` 进程，只有一个例外：显式的 `ask_advisor` 调用会启动一个只读顾问进程，回答后即丢弃（见[顾问](#顾问ask_advisor)）。会话由 Agent 自己运行 `agent-bridge-session` 打开，或通过宿主自己的 API（Antigravity App、运行中的 dsh）打开。Bridge 从不使用宿主工具的 IPC 凭据（`messagingSocketPath`、`*.key`）。
+- Bridge 进程从不启动、后台运行或包装 `claude`、`codex`、`agy`、`dsh` 进程。会话由 Agent 自己运行 `agent-bridge-session` 打开，或通过宿主自己的 API（Antigravity App、运行中的 dsh）打开。Bridge 从不使用宿主工具的 IPC 凭据（`messagingSocketPath`、`*.key`）。
 - 会话文件只读，只返回白名单字段。
 - 离线的 peer 永远不会被启动。它们的消息以 `pending` 状态等待，并显示在仪表盘上，由人来处理。
 
-细节和理由见：[ADR-0001](docs/adr/0001-no-cli-wrapping-or-cold-wakeup.md)，并由 [ADR-0002](docs/adr/0002-session-launch-and-relay-boundaries.md) 就打开会话和顾问例外作了修订。
+细节和理由见：[ADR-0001](docs/adr/0001-no-cli-wrapping-or-cold-wakeup.md)，并由 [ADR-0002](docs/adr/0002-session-launch-and-relay-boundaries.md) 就打开会话和 relay 边界作了修订。
 
 ## 故障排查
 
@@ -286,7 +253,7 @@ Windows（PowerShell）：
 - **Antigravity**：`agy plugin uninstall agent-bridge`，然后在 `~/.gemini/config/config.json` 的 `sidecars` 下删除 `agent-bridge/bridge_relay` 和 `agent-bridge/bridge_server` 两项。
 - **Codex**：从 `~/.codex/hooks.json` 里删掉命令中含 `codex_hook.py` 的三项（SessionStart、UserPromptSubmit、Stop）；运行 `codex mcp remove agent-bridge`；删除 `install.py` 复制到 `~/.codex/skills/` 的 `agent-bridge-sessions` 文件夹。如果你设置过，再从 `~/.codex/config.toml` 删掉 `[mcp_servers.agent-bridge]`。
 - **DeepSeek Harness**：`dsh plugin --profile web remove agent-bridge-dsh`；如果你加过，再从 profile 的 `cordis.patch.yml` 里删掉 `agent-bridge` 那一行。
-- **Bridge**：先停止它，然后 `pipx uninstall agent-bridge`（或在你的虚拟环境里 `python -m pip uninstall agent-bridge`）。删除 `~/.agent-bridge/` 即可清掉数据库、启动器状态和 `advisors.json`。再删掉你在工作区里创建的 `.agent-bridge.json` 文件。
+- **Bridge**：先停止它，然后 `pipx uninstall agent-bridge`（或在你的虚拟环境里 `python -m pip uninstall agent-bridge`）。删除 `~/.agent-bridge/` 即可清掉数据库和启动器状态。再删掉你在工作区里创建的 `.agent-bridge.json` 文件。
 
 ## 开发
 

@@ -181,7 +181,7 @@ export function apply(ctx, config) {
   const hostId = `dsh-host-${randomBytes(4).toString('hex')}`
 
   try {
-    // ask_advisor waits for a read-only advisor, up to 30 min; dsh's default per-call MCP timeout is 60 s.
+    // Allow long-running Bridge MCP calls (such as launch_session waiting for a new session to register).
     ctx.mcpManager.register('agent-bridge', {
       transport: 'streamable-http',
       url: `${options.bridgeUrl}/mcp`,

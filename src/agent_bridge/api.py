@@ -379,7 +379,7 @@ def create_app(settings: Settings | None = None) -> Starlette:
     mcp = build_mcp(bridge)
     mcp_app = mcp.streamable_http_app(streamable_http_path="/mcp", stateless_http=True, json_response=True)
     # Claude Code handles discovery and messaging natively via claude-mod (ListAgents / SendMessage),
-    # so /mcp/claude exposes only the extra tools (ask_advisor, list_sessions, launch_session).
+    # so /mcp/claude exposes only the extra session tools (list_sessions, launch_session).
     claude_mcp = build_mcp(bridge, include_messaging=False)
     claude_mcp_app = claude_mcp.streamable_http_app(
         streamable_http_path="/mcp/claude", stateless_http=True, json_response=True,

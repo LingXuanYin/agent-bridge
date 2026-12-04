@@ -610,7 +610,6 @@ svg{display:block}
    'dlv.sessions': '{n} sessions',
    'action.expand': 'Expand',
    'action.collapse': 'Collapse',
-   'advisor.note': 'Read-only advisor (one-off call)',
    'flag.urgent': 'Urgent',
    'flag.paused': 'Paused',
    'msg.noBody': '(no body)',
@@ -630,7 +629,6 @@ svg{display:block}
    'label.unreceivedN': 'Not received {n}',
    'label.notReceived': 'Not received',
    'peer.msgCounts': 'Sent {sent} · Received {recv} · Not received {unread}',
-   'kind.advisor': 'Read-only advisor',
    'kind.session': 'Session',
    'kind.link': 'Link',
    'kind.message': 'Message',
@@ -658,7 +656,6 @@ svg{display:block}
    'notice.outside': 'This message is outside the loaded window (latest {n})',
    'notice.closedReply': 'This session is closed, so you cannot reply directly',
    'notice.resumeFailed': 'Resume failed: {err}',
-   'send.advisorPick': 'Read-only advisor (one-off call): choose the recipient manually',
    'send.notInList': 'This target is not in the session list; choose the recipient manually',
    'send.preparing': 'Ready to send to {name}',
    'send.empty': 'Message is empty, not sent',
@@ -787,7 +784,6 @@ svg{display:block}
    'dlv.sessions': '{n} 个会话',
    'action.expand': '展开',
    'action.collapse': '收起',
-   'advisor.note': '只读顾问（单次调用，不常驻）',
    'flag.urgent': '紧急',
    'flag.paused': '已暂停',
    'msg.noBody': '（无正文）',
@@ -807,7 +803,6 @@ svg{display:block}
    'label.unreceivedN': '未收到 {n}',
    'label.notReceived': '未收到',
    'peer.msgCounts': '发出 {sent} · 收到 {recv} · 未收到 {unread}',
-   'kind.advisor': '只读顾问',
    'kind.session': '会话',
    'kind.link': '连线',
    'kind.message': '消息',
@@ -834,7 +829,6 @@ svg{display:block}
    'notice.outside': '这条消息不在当前窗口内（最近 {n} 条）',
    'notice.closedReply': '这个会话已关闭，不能直接回复',
    'notice.resumeFailed': '恢复失败：{err}',
-   'send.advisorPick': '只读顾问（单次调用，不常驻），请手动选择收件人',
    'send.notInList': '该对象不在会话列表里，请手动选择收件人',
    'send.preparing': '准备发给 {name}',
    'send.empty': '内容为空，未发送',
@@ -972,8 +966,6 @@ svg{display:block}
  }
  function displayName(name) { return name === '*' ? t('broadcast') : name; }
  var README_URL = 'https://github.com/LingXuanYin/agent-bridge#readme';
- // A name that is not a session in the list but is an advisor-<profile> record of one read-only ask_advisor call.
- function advisorOnly(name) { return String(name || '').indexOf('advisor-') === 0 && !peerByName(name); }
  function readmeLink(text) { return h('a', { class: 'ext-link', href: README_URL, target: '_blank', rel: 'noopener', text: text }); }
  function resolvedTheme() {
   if (state.theme === 'dark' || state.theme === 'light') return state.theme;
@@ -1252,7 +1244,6 @@ function attentionCount() { return state.pauses.size + state.messages.filter(isS
   var head = h('div', { class: 'card-head' }, [
    h('span', { class: 'from-dot', style: rtStyle(fromRt) }),
    h('span', { class: 'route' }, [h('span', { text: m.from }), h('span', { class: 'arr', text: '→' }), h('span', { class: 'to', text: displayName(m.to) })]),
-   [m.from, m.to].some(advisorOnly) ? h('span', { class: 'flag adv', text: t('advisor.note') }) : null,
    m.priority === 'urgent' ? h('span', { class: 'flag', text: t('flag.urgent') }) : null,
    paused ? h('span', { class: 'flag', text: t('flag.paused') }) : null,
    h('time', { class: 'time', datetime: m.created_at, title: stampTitle(m.created_at), text: msgTime(m.created_at) })
@@ -1372,7 +1363,7 @@ function attentionCount() { return state.pauses.size + state.messages.filter(isS
   var p = peerByName(name), node = state.model && state.model.byName.get(name);
   var recent = state.messages.filter(function (m) { return involves(m, name); }).slice(-8).reverse();
   var sec = h('div', { class: 'dr-sec' }, [h('h4', { text: t('drawer.recent') }), msgList(recent, t('drawer.noRecent'))]);
-  if (!p) return [h('div', { class: 'dr-empty', text: advisorOnly(name) ? t('advisor.note') : t('drawer.gone') }), sec];
+  if (!p) return [h('div', { class: 'dr-empty', text: t('drawer.gone') }), sec];
   var seen = seenBasis(p), L = launchFor(name);
   var rows = [
    [t('kv.status'), lookup('status.', p.status)],
@@ -1414,7 +1405,7 @@ function attentionCount() { return state.pauses.size + state.messages.filter(isS
   setHidden(els.drawer, !d);
   if (!d) { state.drawerKey = ''; return; }
   var kind, title, body;
-  if (d.kind === 'peer') { kind = advisorOnly(d.name) ? t('kind.advisor') : t('kind.session'); title = d.name; body = peerDrawer(d.name); }
+  if (d.kind === 'peer') { kind = t('kind.session'); title = d.name; body = peerDrawer(d.name); }
   else if (d.kind === 'edge') { kind = t('kind.link'); title = d.from + ' → ' + d.to; body = edgeDrawer(d); }
   else {
    var m = state.byId.get(d.id);
@@ -1440,8 +1431,7 @@ function attentionCount() { return state.pauses.size + state.messages.filter(isS
   if (target) els.to.value = target;
   state.reply = { id: m.id, from: m.from, target: target };
   renderComposerReply();
-  var notInList = [m.from, m.to].some(advisorOnly) ? 'send.advisorPick' : 'send.notInList';
-  setSendStatus(target ? '' : notInList, !target);
+  setSendStatus(target ? '' : 'send.notInList', !target);
   els.body.focus();
  }
  function targetPeerInComposer(name) {
@@ -1702,7 +1692,7 @@ function attentionCount() { return state.pauses.size + state.messages.filter(isS
  function tooltipFor(node) {
   var rw = t('node.sentRecv', { sent: node.sent, recv: node.recv }), p = node.peer;
   if (node.kind === 'human') return t('node.human') + '\n' + rw;
-  if (node.kind === 'unreg') return node.name + '\n' + (advisorOnly(node.name) ? t('advisor.note') : t('node.unreg')) + '\n' + rw;
+  if (node.kind === 'unreg') return node.name + '\n' + t('node.unreg') + '\n' + rw;
   return [p.peer, lookup('status.', p.status), rw, t('label.unreceivedN', { n: p.unread_count })].join('\n');
  }
  function edgeLabelLines(e, compact) {

@@ -1,8 +1,0 @@
-{
-  "default": "claude",
-  "profiles": {
-    "claude": { "runtime": "claude", "timeout_sec": 240 },
-    "codex": { "runtime": "codex", "timeout_sec": 240 },
-    "agy": { "runtime": "antigravity", "timeout_sec": 240 }
-  }
-}

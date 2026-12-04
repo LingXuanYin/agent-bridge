@@ -1,6 +1,6 @@
 """The /mcp facade driven by the real mcp Client over Streamable HTTP (spec §5.2, decision D11).
 
-/mcp exposes exactly list_peers, send_message, list_sessions, launch_session and ask_advisor.
+/mcp exposes exactly list_peers, send_message, list_sessions and launch_session.
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ from mcp.client.streamable_http import streamable_http_client
 from agent_bridge import mcp_server, service
 from conftest_http import LiveServer, live, play_dsh_host, start_server, wait_until  # noqa: F401 (fixtures)
 
-EXPECTED_TOOLS = ["ask_advisor", "launch_session", "list_peers", "list_sessions", "send_message"]
+EXPECTED_TOOLS = ["launch_session", "list_peers", "list_sessions", "send_message"]
 
 
 @pytest.fixture
@@ -71,7 +71,7 @@ def test_claude_mcp_endpoint_hides_messaging_tools(live):
         return tools, sessions
 
     tools, sessions = run_mcp(live, scenario, path="/mcp/claude")
-    assert sorted(tool.name for tool in tools) == ["ask_advisor", "launch_session", "list_sessions"]
+    assert sorted(tool.name for tool in tools) == ["launch_session", "list_sessions"]
     assert sessions == {"launches": []}
 
 

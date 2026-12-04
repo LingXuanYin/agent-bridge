@@ -69,7 +69,6 @@ def make_settings(tmp_path: Path, **overrides: Any) -> Settings:
         "db_path": str(tmp_path / "data" / "bridge.db"),
         "wake_dir": str(tmp_path / "data" / "wake"),
         "claude_dirs": [str(claude_root)],
-        "advisors_path": str(tmp_path / "advisors.json"),  # never the user's real config
     }
     values.update(overrides)
     return Settings(**values)

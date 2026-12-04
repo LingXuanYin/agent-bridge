@@ -472,20 +472,6 @@ def test_idle_peer_is_rebound_by_a_new_conversation(live, workspace):
         assert (row["handle"], row["status"]) == ("conv-new", "busy")
 
 
-@pytest.mark.parametrize("event", EVENTS)
-def test_an_advisor_child_never_registers_or_takes_a_peer(live, workspace, event):
-    """ask_advisor with agy runs this hook headless; it must leave the live peer and its mail alone."""
-    with live.client() as client:
-        send(client, PEER, "for the agy peer only")  # registers PEER as idle, under conv-earlier
-        names = {p["peer"] for p in client.get("/api/peers").json()["peers"]}
-        msg_id = next(m["id"] for m in client.get("/api/messages", params={"to": PEER, "state": "pending"}).json()["messages"])
-        proc = run_hook(event, workspace, live.base_url, env_extra={"AGENT_BRIDGE_ADVISOR_CHILD": "1"})
-        assert (proc.returncode, proc.stdout, proc.stderr) == (0, b"{}", b"")
-        assert {p["peer"] for p in client.get("/api/peers").json()["peers"]} == names
-        assert peer_row(client)["handle"] == "conv-earlier"
-        assert delivery_state(client, msg_id) == "pending"
-
-
 @pytest.mark.parametrize(("event", "seconds"), [("SessionStart", 2.5), ("PreInvocation", 1.0), ("Stop", 1.0)])
 def test_bridge_down_prints_empty_object_within_budget(workspace, event, seconds):
     with socket.socket() as probe:  # a port that nothing listens on

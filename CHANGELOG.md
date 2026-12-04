@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+- Dedicated `/mcp/claude` MCP endpoint for `claude-mod` that omits `list_peers` and `send_message` so Claude Code always uses native `ListAgents` and `SendMessage`.
+
+### Removed
+- Removed the `ask_advisor` / advisor feature completely (restoring the strict ADR-0001 boundary that the Bridge never spawns host CLIs headlessly).
+
 ## [0.1.10] - 2026-12-03
 
 ### Added

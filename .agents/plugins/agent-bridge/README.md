@@ -7,7 +7,7 @@ Makes Antigravity (AGY) conversations peers on the Agent Bridge. Tested with Ant
 The plugin has four parts:
 
 - **Hooks** (`hooks.json`, `scripts/agy_hook.py`): `SessionStart` and `PreInvocation` register the conversation as a peer and inject pending Bridge messages; `Stop` continues the turn when a message is pending. They use only the Python standard library and give up quietly when the Bridge is down.
-- **MCP server** (`mcp_config.json`): the Bridge's five tools (`list_peers`, `send_message`, `list_sessions`, `launch_session`, `ask_advisor`) at `http://127.0.0.1:7788/mcp`.
+- **MCP server** (`mcp_config.json`): the Bridge's four tools (`list_peers`, `send_message`, `list_sessions`, `launch_session`) at `http://127.0.0.1:7788/mcp`.
 - **Skill and rule** (`skills/`, `rules/AGENTS.md`): how to message peers and open sessions.
 - **Two sidecars**, for the Antigravity App only (see below).
 

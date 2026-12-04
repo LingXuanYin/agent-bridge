@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 from typing import Mapping
 
-from .advisor import default_advisors_path
 from .service import Settings
 
 HOST = "127.0.0.1"  # never configurable
@@ -61,5 +60,4 @@ def load_settings(env: Mapping[str, str] = os.environ) -> Settings:
         offline_sec=_int(env, "AGENT_BRIDGE_OFFLINE_SEC", 180),
         thread_max_msgs=_int(env, "AGENT_BRIDGE_THREAD_MAX_MSGS", 12),
         thread_window_sec=_int(env, "AGENT_BRIDGE_THREAD_WINDOW_SEC", 120),
-        advisors_path=env.get("AGENT_BRIDGE_ADVISORS") or default_advisors_path(),
     )

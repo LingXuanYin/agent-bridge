@@ -43,7 +43,6 @@ body:
         - Codex integration
         - Antigravity integration
         - DeepSeek Harness integration
-        - Advisors
         - Documentation
         - Other
   - type: textarea

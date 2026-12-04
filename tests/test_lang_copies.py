@@ -1,4 +1,4 @@
-"""Every Python copy of lang() (the hooks, the relay, codex_push, advisor, service, session_cli) must pick the
+"""Every Python copy of lang() (the hooks, the relay, codex_push, service, session_cli) must pick the
 language the same way: AGENT_BRIDGE_LANG by prefix (zh... / en..., any case, regional forms allowed), anything
 else falls through to the OS locale, and on Windows the UI language counts as Chinese when its primary id is 0x04."""
 
@@ -19,7 +19,6 @@ COPIES = {
     "relay": PLUGIN / "sidecars" / "bridge_relay" / "relay.py",
     "codex_hook": ROOT / "integrations" / "codex" / "hooks" / "codex_hook.py",
     "codex_push": "agent_bridge.codex_push",
-    "advisor": "agent_bridge.advisor",
     "service": "agent_bridge.service",
     "session_cli": "agent_bridge.session_cli",
 }

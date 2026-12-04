@@ -23,7 +23,7 @@ python3 -m venv .venv
 
 | 命令 | 覆盖范围 | 需要 |
 | --- | --- | --- |
-| `.venv/bin/python -m pytest` | Bridge、REST/SSE/MCP API、Codex 和 Antigravity 的 hooks、会话 CLI、顾问、仪表盘、安全检查 | 只需 `[test]` 额外依赖。需要 `node` 或 dsh 可执行文件的测试在缺少它们时会自动跳过；少数只适用于 Windows 或只适用于 POSIX 的测试，在另一种系统上会跳过。 |
+| `.venv/bin/python -m pytest` | Bridge、REST/SSE/MCP API、Codex 和 Antigravity 的 hooks、会话 CLI、仪表盘、安全检查 | 只需 `[test]` 额外依赖。需要 `node` 或 dsh 可执行文件的测试在缺少它们时会自动跳过；少数只适用于 Windows 或只适用于 POSIX 的测试，在另一种系统上会跳过。 |
 | `node --test integrations/dsh/test/*.test.js` | 对着假的 dsh 服务测试 dsh 插件 | Node.js，并且要先 `cd integrations/dsh && npm install`（会装 `@deepseek-ai/dsh-llm`）。在那个文件夹里运行 `npm test` 效果相同。 |
 | `claude plugin test integrations/claude-mod` | Claude Code mod（`hooks/bridge.test.ts`） | Claude Code CLI（`claude`），要支持插件测试的版本。用 2.1.333 测试过。 |
 | `claude plugin validate integrations/claude-mod` 和 `agy plugin validate .agents/plugins/agent-bridge --strict` | 插件清单 | 分别需要 Claude Code CLI（`claude`）和 Antigravity CLI（`agy`）。 |
@@ -40,7 +40,7 @@ python3 -m venv .venv
 塑造 Bridge 边界的决策放在 [`docs/adr/`](docs/adr/) 里，每条一个编号的 Markdown 文件：`NNNN-short-slug.md`。在改动消息投递、会话启动，或 Bridge 可以启动或读取什么之前，请先读现有的这些（这些 ADR 只有英文）：
 
 - [0001](docs/adr/0001-no-cli-wrapping-or-cold-wakeup.md)：Bridge 从不包装宿主 CLI，也不唤醒离线会话。
-- [0002](docs/adr/0002-session-launch-and-relay-boundaries.md)：会话如何打开，以及 relay 和顾问的边界。
+- [0002](docs/adr/0002-session-launch-and-relay-boundaries.md)：会话如何打开，以及 relay 的边界。
 - [0003](docs/adr/0003-messages-without-kind-or-thread.md)：消息没有 kind，也没有 thread。
 
 当一个改动难以回退、会让读代码的人意外，或者是在几个方案之间真正的权衡时，写一条新的 ADR。Bug 修复或常规功能不用写。照着现有文件的格式：
@@ -91,4 +91,4 @@ chore: add GitHub CI and public repository metadata
 
 - 一个 PR 只做一件事。添加或更新测试；Python 测试套件在 Ubuntu 和 Windows 上都应保持通过。
 - 当行为、命令或环境变量变化时，更新 README、对应的集成 README 和 CHANGELOG。让 `README.md` 和 `README.zh.md` 保持同步，其他每一对中英文文档（`*.zh.md`）也一样。
-- Bridge 的边界（只监听本机回环、不包装或启动宿主 CLI——有记录在案的 `ask_advisor` 例外除外、不使用宿主的 IPC 凭据）是刻意的。要动这些边界的改动需要一条 ADR。
+- Bridge 的边界（只监听本机回环、不包装或启动宿主 CLI、不使用宿主的 IPC 凭据）是刻意的。要动这些边界的改动需要一条 ADR。

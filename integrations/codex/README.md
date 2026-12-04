@@ -25,15 +25,14 @@ Then do the two manual steps the installer prints:
 1. `codex mcp add agent-bridge --url http://127.0.0.1:7788/mcp` (the installer prints the URL from `AGENT_BRIDGE_URL` if you set it).
 2. Open Codex and approve the new hooks once in `/hooks`.
 
-It also prints an optional block for `~/.codex/config.toml`, so that Bridge tools need no approval prompt and `ask_advisor` may run for minutes:
+It also prints an optional block for `~/.codex/config.toml`, so that Bridge tools need no approval prompt:
 
 ```
 [mcp_servers.agent-bridge]
-tool_timeout_sec = 600
 default_tools_approval_mode = "approve"
 ```
 
-The approval setting covers all five tools: `list_peers`, `send_message`, `list_sessions`, `launch_session`, `ask_advisor`. Raise `tool_timeout_sec` above the advisor's `timeout_sec` if you raise that (see the top-level README).
+The approval setting covers all four tools: `list_peers`, `send_message`, `list_sessions`, `launch_session`.
 
 To check it: send one prompt in Codex, then `curl http://127.0.0.1:7788/api/peers`. A peer with `"runtime":"codex"` should be listed. Codex sessions show up in `list_peers` while they are online, or with `include_offline` after a few idle minutes.
 
