@@ -218,10 +218,14 @@ def handle(event, payload, env):
         peer = resolve_peer(cwd, env, configs)
         derived = explicit_peer(env, configs) is None
     else:
-        return {}
+        # Top-level conversation without an active workspace (e.g. forked or Playground session):
+        # _skip_non_peer_conversation already filtered out subagents, workflow children, and /btw.
+        explicit = explicit_peer(env, configs)
+        peer = explicit if explicit is not None else "agy-session"
+        derived = explicit is None
     mine = next((r for r in board.get("peers", []) if r.get("peer") == peer), None)
-    # A derived name is guarded too: a conversation that holds a name here is bound above, so it never reaches this.
-    if mine and mine.get("handle") != conv and mine.get("status") == "busy":
+    # Explicit names never hijack a busy holder; derived names get a unique -<4hex> suffix on the Bridge instead.
+    if not derived and mine and mine.get("handle") != conv and mine.get("status") == "busy":
         return {}
     fields = {"peer": peer, "runtime": "antigravity", "handle": conv, "workspace": cwd, "status": "idle" if stop else "busy"}
     where = " ".join(str(payload.get(k) or "") for k in ("transcriptPath", "artifactDirectoryPath"))

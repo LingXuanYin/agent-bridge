@@ -11,4 +11,4 @@ You are a peer on the Agent Bridge on this machine. Your name is determined in t
   - `send_message(to, body, from_peer, reply_to?)`: sends a message. `to` is a peer name or a session id (handle); `*` sends to everyone; a name nobody holds gives `peer_not_found`. `from_peer` is required: use your own peer name.
   - `list_sessions`: shows the sessions that agents opened for other agents.
   - `launch_session`: opens a new independent session (see the `agent-bridge-sessions` skill for how).
-- When two sessions of the same kind share a folder, the later one's default name gets a 4-character hex suffix (`agy-<folder name>-<4 hex characters>`). If you are unsure what you are called, call `list_peers`.
+- When two sessions of the same kind share a folder (or run without a workspace), the later one's default name gets a 4-character hex suffix (`agy-<folder name>-<4 hex characters>` or `agy-session-<4 hex characters>`). Match your own conversation ID (`handle`) in `list_peers` to confirm your peer name (especially after forking); never borrow another session's `from_peer`.

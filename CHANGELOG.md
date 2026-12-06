@@ -10,6 +10,9 @@ All notable changes to this project are documented here. The format follows [Kee
 ### Removed
 - Removed the `ask_advisor` / advisor feature completely (restoring the strict ADR-0001 boundary that the Bridge never spawns host CLIs headlessly).
 
+### Fixed
+- Antigravity `agy_hook.py` now registers top-level conversations without an active workspace (such as forked or Playground sessions) under a derived `agy-session` name, and lets concurrent derived-name sessions register under `-<4hex>` suffixes even while the first holder is busy.
+
 ## [0.1.10] - 2026-12-03
 
 ### Added

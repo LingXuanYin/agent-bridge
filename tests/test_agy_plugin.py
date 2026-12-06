@@ -569,9 +569,32 @@ def test_a_conversation_registered_in_advance_keeps_its_name_without_a_workspace
         assert PEER not in [p["peer"] for p in client.get("/api/peers").json()["peers"]]  # the workspace's name is not taken
 
 
-def test_no_workspace_and_no_registration_in_advance_does_nothing(live, workspace):
-    proc = run_hook("PreInvocation", workspace, live.base_url, conv="conv-x", cwd="", workspacePaths=[])
-    assert (proc.returncode, proc.stdout) == (0, b"{}")
+def test_no_workspace_conversation_registers_as_derived_session_and_subagents_still_skip(live, workspace):
+    """A top-level conversation without a workspace (e.g. forked / Playground) still registers under a derived
+    agy-session name so other peers can reply to it, while subagents without a workspace still skip."""
+    with live.client() as client:
+        proc = run_hook("SessionStart", workspace, live.base_url, conv="54e0ede0-aaaa-bbbb-cccc-111111111111",
+                        cwd="", workspacePaths=[])
+        assert (proc.returncode, proc.stdout) == (0, b"{}")
+        # A second concurrent no-workspace conversation while the first is still busy gets a -<4hex> suffix.
+        proc2 = run_hook("SessionStart", workspace, live.base_url, conv="99ab1234-aaaa-bbbb-cccc-222222222222",
+                         cwd="", workspacePaths=[])
+        assert (proc2.returncode, proc2.stdout) == (0, b"{}")
+        # A subagent without a workspace must still be skipped.
+        sub = run_hook("PreInvocation", workspace, live.base_url, conv="sub-noworkspace",
+                       cwd="", workspacePaths=[], parentConversationId="54e0ede0-aaaa-bbbb-cccc-111111111111")
+        assert (sub.returncode, sub.stdout) == (0, b"{}")
+        peers = {p["handle"]: p for p in client.get("/api/peers").json()["peers"] if p["runtime"] == "antigravity"}
+        assert set(peers) == {"54e0ede0-aaaa-bbbb-cccc-111111111111", "99ab1234-aaaa-bbbb-cccc-222222222222"}
+        assert peers["54e0ede0-aaaa-bbbb-cccc-111111111111"]["peer"] == "agy-session"
+        assert peers["54e0ede0-aaaa-bbbb-cccc-111111111111"]["workspace"] == ""
+        assert peers["99ab1234-aaaa-bbbb-cccc-222222222222"]["peer"] == "agy-session-99ab"
+        # Mounting a workspace mid-session keeps the bound peer name and updates workspace.
+        run_hook("PreInvocation", workspace, live.base_url, conv="54e0ede0-aaaa-bbbb-cccc-111111111111",
+                 cwd=str(workspace), workspacePaths=[str(workspace)])
+        updated = next(p for p in client.get("/api/peers").json()["peers"]
+                       if p["handle"] == "54e0ede0-aaaa-bbbb-cccc-111111111111")
+        assert updated["peer"] == "agy-session" and updated["workspace"] == str(workspace)
 
 
 def test_subagent_and_ephemeral_btw_conversations_never_hijack_an_idle_peer(live, workspace):
@@ -620,13 +643,13 @@ def test_subagent_and_ephemeral_btw_conversations_never_hijack_an_idle_peer(live
 
 
 def test_two_conversations_in_one_folder_get_two_names_and_each_keeps_its_own(live, tmp_path):
-    """W1 item 4: the default name is taken by the first conversation; the second gets a suffix, which the hook
-    uses for its pull and its prompt (from_peer) on every later turn."""
+    """W1 item 4: the default name is taken by the first conversation; the second gets a suffix even while the
+    first is still busy, and the hook uses the final name for its pull and its prompt (from_peer) on every turn."""
     shared = tmp_path / "shared"
     shared.mkdir()
     with live.client() as client:
         hook_json(run_hook("SessionStart", shared, live.base_url, conv="conv-a"))
-        hook_json(run_hook("Stop", shared, live.base_url, conv="conv-a"))  # idle: a busy holder is left alone
+        # conv-a stays busy; conv-b must still register under a suffixed name without taking conv-a's name.
         hook_json(run_hook("SessionStart", shared, live.base_url, conv="conv-b"))
         names = {p["handle"]: p["peer"] for p in client.get("/api/peers").json()["peers"]
                  if p["runtime"] == "antigravity" and p["handle"] in ("conv-a", "conv-b")}
