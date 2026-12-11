@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh.md)
 
-An in-process Claude Code mod that makes a Claude session an Agent Bridge peer. The model sends with the native `SendMessage` tool: a Bridge peer name, the session id of a non-Claude Bridge peer, `bridge:<peer>`, or `*` goes to the Bridge, and a model-initiated send to a native Claude recipient is delivered as usual and reported to the Bridge (`observe_only`) for the dashboard. `ListAgents` also lists the online non-Claude peers. Messages that arrive for this session go in as a prompt, and each one is acked after the prompt is in. No shell hooks, no waiter process, no CLAUDE.md.
+An in-process Claude Code mod that makes a Claude session an Agent Bridge peer. The model sends with the native `SendMessage` tool: a Bridge peer name, the session id of a non-Claude Bridge peer, `bridge:<peer>`, or `*` goes to the Bridge, and a model-initiated send to a native Claude recipient is delivered as usual and reported to the Bridge (`observe_only`) for the dashboard. `ListAgents` also lists the online non-Claude peers. A message that arrives while the session is idle goes in as a prompt. One that arrives during a turn is appended as a note, which the model reads after its next tool result; if the turn ends first, a short prompt starts the next turn so the note is read. Each message is acked once it is in, and handed back to the Bridge (nack) when it could not be put in, so the Bridge delivers it again instead of leaving it stuck. Every message ends with a paragraph that names the Bridge peer who sent it and says how to answer. No shell hooks, no waiter process, no CLAUDE.md.
 
 The plugin also brings the Bridge's session MCP tools (`list_sessions`, `launch_session`) through its own `.mcp.json`, which points at `${AGENT_BRIDGE_URL:-http://127.0.0.1:7788}/mcp/claude`. `list_peers` and `send_message` are omitted on that endpoint so Claude always uses its native `ListAgents` and `SendMessage`. In a session the tools appear as `mcp__agent-bridge__*`. Claude Code loads them on demand, so the model finds them with its tool search. If you once ran `claude mcp add ... agent-bridge`, remove that entry (`claude mcp remove agent-bridge`) so the tools do not appear twice.
 
@@ -36,9 +36,21 @@ The peer name is resolved in this order:
 4. The session's own name: the `name` of its record in `<CLAUDE_CONFIG_DIR or ~/.claude>/sessions/` (the name `ListAgents` and `SendMessage` use). It is read once, at session start, and a name the Bridge would refuse does not count.
 5. `claude-<workspace folder name>`, only when the session's name cannot be read.
 
-Names from steps 4 and 5 are defaults. If another online session already holds the name, the Bridge gives this one `<name>-<4 hex characters of its session id>`. Names from steps 1 to 3 are used as they are.
+The name from step 5 is a default: if another online session already holds it, the Bridge gives this one `<name>-<4 hex characters of its session id>`. Names from steps 1 to 4 are used as they are. If another online session holds such a name, the Bridge refuses the registration: the session says so once in its transcript, receives no Bridge messages meanwhile, and asks again every minute, so renaming the session or closing the other one fixes it. A `/resume`, `/clear` or rename inside a running session takes its name over from the session it replaces.
 
-Both files may set `"peers": { "claude": "<name>" }` or a flat `"peer": "<name>"`, and `"bridge_url"`. The Bridge URL is `AGENT_BRIDGE_URL` if set, else `bridge_url` from the files, else `http://127.0.0.1:7788`. `AGENT_BRIDGE_RELAY_ONLY=1` turns the session into a pure message relay (peer `agent-bridge-relay`) that runs no model turns.
+Both files may set `"peers": { "claude": "<name>" }` or a flat `"peer": "<name>"`, and `"bridge_url"`. The Bridge URL is `AGENT_BRIDGE_URL` if set, else `bridge_url` from the files, else `http://127.0.0.1:7788`. `AGENT_BRIDGE_LANG` (`en` or `zh`) sets the language of the text the mod puts into the session; unset, the OS locale decides.
+
+At registration the mod reports the integrity level of its own process: on Windows the mandatory label of its token (elevated or not, read with `whoami /groups`), elsewhere `uid:<n>`. The Bridge uses it to pick a gateway.
+
+## Gateway sessions
+
+A gateway is a Claude session that runs no model turns. While one is online, the Bridge hands it the messages for the Claude sessions of the same integrity level, and the gateway sends each one natively (`$.session.send`), so the receiving session shows it as a message from a session. A native message cannot cross integrity levels, so run one gateway per level, each started at that level. A session with no gateway of its level takes its messages itself, as described above. An ordinary session never forwards.
+
+- `AGENT_BRIDGE_GATEWAY=1` makes a session a gateway (`AGENT_BRIDGE_RELAY_ONLY=1` still works). So does a session name that starts with `agent-bridge-gateway` (`claude -n agent-bridge-gateway`), for a session that does not get the environment variable.
+- Its peer name is `AGENT_BRIDGE_GATEWAY_NAME` if set, else `agent-bridge-gateway-<level>`: `medium`, `high` (elevated), or `uid<n>` outside Windows.
+- Start it as a visible interactive session, outside any folder that has `.agent-bridge*.json`, and in the same permission mode as the sessions it serves.
+- A forward that fails is handed back to the Bridge (nack). The Bridge then lets that session take its own messages for a while.
+- A gateway consumes every native message sent to it; none starts a turn. When the model answers a forwarded message at the gateway's address, the answering session's mod sends the answer to the Bridge peer instead. With two Bridge peers waiting for an answer it refuses the send and lists their names. A session with an older mod answers the gateway itself: the gateway passes that answer to the most likely sender, and what it cannot place shows on the dashboard as `[unroutable reply from ...]`.
 
 ## Test
 

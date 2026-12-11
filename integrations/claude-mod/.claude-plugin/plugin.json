@@ -1,6 +1,6 @@
 {
   "name": "agent-bridge",
-  "version": "0.1.10",
+  "version": "0.2.0",
   "description": "Machine-local message bus between Claude Code, Codex, Antigravity and DeepSeek Harness sessions, through a 127.0.0.1 Bridge.",
   "author": {
     "name": "LingXuanYin"

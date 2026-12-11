@@ -27,6 +27,7 @@ const WAIT_TIMEOUT_SEC = 50
 const LAUNCHER_TIMEOUT_SEC = 20
 const BACKOFF_MIN_MS = 1000
 const BACKOFF_MAX_MS = 15000
+const DELIVERED_MAX = 500 // message ids remembered per session, so one handed out twice is not shown twice
 
 /** Error answered by the Bridge (non-2xx). */
 export class BridgeError extends Error {
@@ -177,7 +178,7 @@ export function apply(ctx, config) {
   const launched = new Map() // session id -> peer name the Bridge asked for
   const derivedNames = new Map() // session id -> final name the Bridge gave a default (folder-free) peer name
   const identified = new WeakSet() // agents that already carry the identity section
-  const superseded = new Set() // session ids whose peer name another session took over: never relinked
+  const deliveredTo = new WeakMap() // agent -> ids of the messages put into its session (outlives a restarted link)
   const hostId = `dsh-host-${randomBytes(4).toString('hex')}`
 
   try {
@@ -224,14 +225,14 @@ export function apply(ctx, config) {
   function onAgentSeen(agent) {
     if (isSubagent(agent)) return
     addIdentity(agent, peerOf(agent))
-    if (agent.status === 'running' && !superseded.has(agent.id)) startLink(agent, peerOf(agent))
+    if (agent.status === 'running') startLink(agent, peerOf(agent))
   }
 
   function onStatus(agent, status) {
     if (isSubagent(agent)) return
     const link = links.get(agent.id)
     if (link) link.pushStatus(status)
-    else if (status === 'running' && !superseded.has(agent.id)) startLink(agent, peerOf(agent))
+    else if (status === 'running') startLink(agent, peerOf(agent))
   }
 
   function makeLink(agent, peer) {
@@ -240,6 +241,8 @@ export function apply(ctx, config) {
       agent,
       peer,
       registered: false,
+      yielded: false, // another session took the name: this link registers derived from then on, and never takes it back
+      delivered: deliveredTo.get(agent) ?? deliveredTo.set(agent, new Set()).get(agent), // see rememberDelivered
       signal: controller.signal,
       statusChain: Promise.resolve(),
       /** Mirror an `agent/status` transition to the Bridge, in order. */
@@ -265,8 +268,12 @@ export function apply(ctx, config) {
     void runLink(link)
   }
 
-  /** Register the peer; idempotent on the Bridge side. */
-  async function register(link) {
+  /**
+   * Register the peer; idempotent on the Bridge side. An explicit name the Bridge refuses (409 peer_name_taken: an
+   * online session holds it) is registered again as derived, so the Bridge gives it a suffix and this session is not
+   * left without a name; `strict` (a launch asked for exactly this name) rethrows instead.
+   */
+  async function register(link, { strict = false } = {}) {
     const header = link.agent.session?.header
     const body = {
       peer: link.peer,
@@ -277,15 +284,23 @@ export function apply(ctx, config) {
       workspace: header?.cwd ?? '',
     }
     // A name the user did not ask for (not one the Bridge launched): the Bridge may give it a suffix.
-    if (!launched.has(link.agent.id)) body.derived = true
-    const view = await request('POST', '/api/peers/register', { body, signal: link.signal })
+    if (!launched.has(link.agent.id) || link.yielded) body.derived = true
+    let view
+    try {
+      view = await request('POST', '/api/peers/register', { body, signal: link.signal })
+    } catch (error) {
+      if (strict || body.derived || !(error instanceof BridgeError && error.code === 'peer_name_taken')) throw error
+      logger.warn(`peer name ${link.peer} is held by another online session; registering with a suffix instead`)
+      body.derived = true
+      view = await request('POST', '/api/peers/register', { body, signal: link.signal })
+    }
     adoptName(link, view?.peer)
     link.registered = true
     // A status flip while the register call was in flight was dropped by pushStatus: send the current one.
     if (bridgeStatus(link.agent.status) !== body.status) link.pushStatus(link.agent.status)
   }
 
-  /** Long-poll the Bridge for this peer's messages and deliver them, until superseded or stopped. */
+  /** Long-poll the Bridge for this peer's messages and deliver them, until stopped (a superseded link registers again). */
   async function runLink(link) {
     let failures = 0
     while (!link.signal.aborted) {
@@ -297,13 +312,18 @@ export function apply(ctx, config) {
           `/api/peers/${enc(link.peer)}/wait?handle=${enc(link.agent.id)}&timeout=${WAIT_TIMEOUT_SEC}`,
           { signal: link.signal },
         )
-        failures = 0
         if (result?.status === 'superseded') {
-          logger.info(`peer ${link.peer} superseded; stopped its wait loop`)
-          superseded.add(link.agent.id)
-          link.stop()
-          break
+          // Another session registered this name (or this handle's registration was replaced). Not the end of the
+          // session's mailbox: register again after a backoff, as a derived name so the name is not taken back.
+          failures += 1
+          const delay = backoffMs(failures)
+          logger.warn(`peer ${link.peer} superseded; registering again in ${delay} ms`)
+          link.registered = false
+          link.yielded = true
+          await sleep(delay, link.signal)
+          continue
         }
+        failures = 0
         if (result?.status === 'messages' && !(await deliverAll(link, result.messages ?? []))) {
           link.stop()
           break
@@ -322,12 +342,44 @@ export function apply(ctx, config) {
   }
 
   /**
-   * Push each message into the session, then ack it. Returns false when the
-   * session is gone or the link stopped, so the caller ends the loop.
+   * Tell the Bridge a message was not delivered, so it is pending again after its backoff. Best effort: the lease is the
+   * backstop. The nack names the claim it gives back (`attempts` of the message as the Bridge handed it out): one that
+   * comes after the lease ran out and the message was claimed again is ignored by the Bridge.
+   */
+  async function nackMessage(link, message, reason) {
+    const attempt = Number.isInteger(message.attempts) ? { attempt: message.attempts } : {}
+    try {
+      await request('POST', `/api/messages/${enc(message.id)}/nack`, { body: { peer: link.peer, reason, ...attempt }, signal: lifetime.signal })
+    } catch (error) {
+      if (!lifetime.signal.aborted) logger.warn(`nack for ${message.id} failed: ${errorText(error)}`)
+    }
+  }
+
+  async function ackMessage(link, message, signal) {
+    try {
+      await request('POST', `/api/messages/${enc(message.id)}/ack`, { body: { peer: link.peer }, signal })
+    } catch (error) {
+      if (!signal.aborted) logger.warn(`ack for ${message.id} failed: ${errorText(error)}`)
+    }
+  }
+
+  /**
+   * Push each message into the session, then ack it. A message that cannot be pushed (the follow-up throws) is nacked
+   * and the rest go on. Returns false when the session is gone or the link stopped: the messages not yet handled are
+   * nacked first, so the caller ends the loop without leaving them taken-but-unacked.
    */
   async function deliverAll(link, messages) {
-    for (const message of messages) {
-      if (link.signal.aborted || !isLive(link.agent)) return false
+    for (let index = 0; index < messages.length; index += 1) {
+      const message = messages[index]
+      if (link.signal.aborted || !isLive(link.agent)) {
+        await nackRest(link, messages.slice(index), link.signal.aborted ? 'dsh link stopped' : 'dsh session is gone')
+        return false
+      }
+      if (link.delivered.has(message.id)) {
+        // Handed out again (its ack was lost, or its lease ran out): it is in the session already, so only the ack.
+        await ackMessage(link, message, link.signal)
+        continue
+      }
       try {
         link.agent.followup(createUserMessage({
           content: [{ type: 'text', text: formatBridgeMessage(message, link.peer) }],
@@ -335,16 +387,30 @@ export function apply(ctx, config) {
         }))
       } catch (error) {
         logger.warn(`message ${message.id} not delivered: ${errorText(error)}`)
+        await nackMessage(link, message, `followup failed: ${errorText(error)}`)
         continue
       }
-      if (link.signal.aborted) return false
-      try {
-        await request('POST', `/api/messages/${enc(message.id)}/ack`, { body: { peer: link.peer }, signal: link.signal })
-      } catch (error) {
-        if (!link.signal.aborted) logger.warn(`ack for ${message.id} failed: ${errorText(error)}`)
+      rememberDelivered(link, message.id)
+      if (link.signal.aborted) {
+        // The follow-up is in the session already: ack it (the link's own signal is spent), then give the rest back.
+        await ackMessage(link, message, lifetime.signal)
+        await nackRest(link, messages.slice(index + 1), 'dsh link stopped')
+        return false
       }
+      await ackMessage(link, message, link.signal)
     }
     return true
+  }
+
+  /** Delivery is at least once, so a link remembers the ids it put into its session (the latest DELIVERED_MAX). */
+  function rememberDelivered(link, id) {
+    link.delivered.delete(id)
+    link.delivered.add(id)
+    if (link.delivered.size > DELIVERED_MAX) link.delivered.delete(link.delivered.values().next().value)
+  }
+
+  async function nackRest(link, messages, reason) {
+    for (const message of messages) await nackMessage(link, message, reason)
   }
 
   /** Serve the Bridge's launch requests for this host, until the Bridge lacks the routes or the plugin is disposed. */
@@ -392,7 +458,7 @@ export function apply(ctx, config) {
       addIdentity(agent, peer)
       link = makeLink(agent, peer)
       links.set(agent.id, link) // recorded before the first await, so no second loop can start
-      await register(link)
+      await register(link, { strict: true }) // the launch asked for exactly this name: a refusal fails the launch
       if (!(await postResult({ ok: true, session_id: agent.id }))) {
         // The Bridge gave up on this launch (timeout): its opener got dsh_launch_failed, so drop the session.
         link.stop()

@@ -27,6 +27,7 @@ PYTHON = sys.executable
 PEER = "codex-test"
 SESSION = "thread-main"
 EVENTS = ("SessionStart", "UserPromptSubmit", "Stop")
+HOOK_STATE = {}  # the hook-state folder of the running test (set by the autouse fixture below)
 
 
 def load_module(name, path):
@@ -38,6 +39,14 @@ def load_module(name, path):
 
 hook = load_module("codex_hook_under_test", HOOK)
 install = load_module("codex_install_under_test", INSTALL)
+
+
+@pytest.fixture(autouse=True)
+def hook_state_dir(tmp_path):
+    """Each test gets its own hook-state folder, so no run touches ~/.agent-bridge/hook-state."""
+    HOOK_STATE["dir"] = str(tmp_path / "hook-state")
+    yield
+    HOOK_STATE.clear()
 
 
 def run_hook(event, workspace, base_url, session=SESSION, env_extra=None, **fields):
@@ -52,7 +61,8 @@ def run_hook(event, workspace, base_url, session=SESSION, env_extra=None, **fiel
         payload |= {"turn_id": "turn-1", "stop_hook_active": False, "last_assistant_message": ""}
     payload |= fields
     # A bare environment on purpose: the hook must not depend on what the shell exports (proxies, SSL, ...).
-    env = {"PATH": os.environ.get("PATH", ""), "AGENT_BRIDGE_LANG": "zh"}  # pinned: the assertions are Chinese
+    env = {"PATH": os.environ.get("PATH", ""), "AGENT_BRIDGE_LANG": "zh",  # pinned: the assertions are Chinese
+           "AGENT_BRIDGE_HOOK_STATE_DIR": HOOK_STATE["dir"]}
     if base_url is not None:
         env["AGENT_BRIDGE_URL"] = base_url
     env |= env_extra or {}
@@ -72,11 +82,17 @@ def injected(data: dict, event: str) -> str:
     return data["hookSpecificOutput"]["additionalContext"]
 
 
+def go_offline(client, peer) -> None:
+    client.post(f"/api/peers/{peer}/status", json={"status": "offline"}).raise_for_status()
+
+
 def send(client, to, body="hello", summary=None) -> str:
-    """A message to `to`. The Bridge refuses a name nobody holds, so an unknown name first gets an idle peer
-    (a different handle: the hook's own session is not this one)."""
+    """A message to `to`. The Bridge refuses a name nobody holds, so an unknown name first gets a placeholder peer
+    (a different handle: the hook's own session is not this one). The placeholder is offline: an online holder would
+    refuse the hook's session the name (409 peer_name_taken), which is its own tests' business."""
     if not any(p["peer"] == to for p in client.get("/api/peers").json()["peers"]):
         register_peer(client, "thread-earlier", "idle", peer=to)
+        go_offline(client, to)
     fields = {"from": "human", "to": to, "body": body}
     if summary is not None:
         fields["summary"] = summary
@@ -108,23 +124,25 @@ def workspace(tmp_path) -> Path:
     return ws
 
 
-def test_session_start_registers_the_session_and_injects_then_acks(live, workspace):
+def test_session_start_registers_the_session_and_injects_on_a_lease(live, workspace):
     with live.client() as client:
         msg_id = send(client, PEER, "请看 spec 第 6 节", summary="review spec")
         text = injected(hook_json(run_hook("SessionStart", workspace, live.base_url)), "SessionStart")
         assert msg_id in text and "请看 spec 第 6 节" in text and "ack_message" not in text
         row = peer_row(client)
         assert (row["handle"], row["status"], row["runtime"]) == (SESSION, "busy", "codex")
-        assert delivery_state(client, msg_id) == "acked"
+        assert delivery_state(client, msg_id) == "delivered"  # leased, not acked: the host may not have shown it
 
 
-def test_user_prompt_submit_injects_a_reply_and_acks_it(live, workspace):
+def test_user_prompt_submit_injects_a_reply_and_the_next_call_acks_it(live, workspace):
     with live.client() as client:
         msg_id = send(client, PEER, "这是一条消息")
         text = injected(hook_json(run_hook("UserPromptSubmit", workspace, live.base_url)), "UserPromptSubmit")
         assert msg_id in text and "来自 human" in text and "kind" not in text
         row = peer_row(client)
         assert (row["handle"], row["status"], row["runtime"]) == (SESSION, "busy", "codex")
+        assert delivery_state(client, msg_id) == "delivered"
+        assert hook_json(run_hook("UserPromptSubmit", workspace, live.base_url)) == {}
         assert delivery_state(client, msg_id) == "acked"
 
 
@@ -138,19 +156,21 @@ def test_user_prompt_submit_injects_english_text_when_the_language_is_en(live, w
         assert (f"send_message(from_peer='{PEER}', to='human', body=..., reply_to='{msg_id}'). If no reply is needed, "
                 "do not just say \"received\".") in text
         assert not re.search(CJK, text)
-        assert delivery_state(client, msg_id) == "acked"
+        assert delivery_state(client, msg_id) == "delivered"
 
 
-def test_stop_blocks_for_a_pending_request_and_acks_it(live, workspace):
+def test_stop_blocks_for_a_pending_request_and_the_next_call_acks_it(live, workspace):
     with live.client() as client:
         register_peer(client, SESSION, "busy")
         msg_id = send(client, PEER, "请跑一下测试")
         data = hook_json(run_hook("Stop", workspace, live.base_url))
         assert set(data) == {"decision", "reason"} and data["decision"] == "block"
         assert msg_id in data["reason"] and "请跑一下测试" in data["reason"]
-        assert delivery_state(client, msg_id) == "acked"
+        assert delivery_state(client, msg_id) == "delivered"
         row = peer_row(client)
         assert (row["handle"], row["status"]) == (SESSION, "busy")  # the turn goes on
+        assert hook_json(run_hook("Stop", workspace, live.base_url, stop_hook_active=True)) == {}  # the follow-up Stop
+        assert delivery_state(client, msg_id) == "acked"
 
 
 def test_stop_with_stop_hook_active_never_blocks_twice(live, workspace):
@@ -169,13 +189,21 @@ def test_nothing_pending_prints_exactly_an_empty_object(live, workspace, event):
 
 @pytest.mark.parametrize("event", EVENTS)
 def test_busy_peer_bound_to_another_session_is_left_alone(live, workspace, event):
+    """The holder keeps its name and its message. The newcomer (Stop: nothing to say yet) is no longer mute: it
+    registers under a suffix and the next injection names it."""
     with live.client() as client:
         register_peer(client, "thread-parent", "busy")
         msg_id = send(client, PEER, "for the parent only")
-        assert hook_json(run_hook(event, workspace, live.base_url)) == {}
+        data = hook_json(run_hook(event, workspace, live.base_url))
         row = peer_row(client)
         assert (row["handle"], row["status"]) == ("thread-parent", "busy")
         assert delivery_state(client, msg_id) == "pending"
+        (suffixed,) = peers_with_handle(client, SESSION)
+        assert suffixed.startswith(PEER + "-")
+        if event == "Stop":
+            assert data == {}
+        else:
+            assert suffixed in injected(data, event)
 
 
 @pytest.mark.parametrize(("event", "seconds"), [("SessionStart", 2.5), ("UserPromptSubmit", 1.0), ("Stop", 1.0)])
@@ -200,7 +228,7 @@ def test_peer_name_and_bridge_url_come_from_the_config_file(live, tmp_path):
     with live.client() as client:
         msg_id = send(client, "codex-flat", "via the file")
         text = injected(hook_json(run_hook("SessionStart", ws, None)), "SessionStart")  # no AGENT_BRIDGE_URL
-        assert msg_id in text and delivery_state(client, msg_id, "codex-flat") == "acked"
+        assert msg_id in text and delivery_state(client, msg_id, "codex-flat") == "delivered"
         assert peer_row(client, "codex-flat")["runtime"] == "codex"
 
 
@@ -384,7 +412,7 @@ def test_two_sessions_in_one_folder_get_two_names_and_each_gets_its_own_messages
         text = injected(hook_json(run_hook("UserPromptSubmit", ws, live.base_url, session=SESSION_B)),
                         "UserPromptSubmit")
         assert msg_id in text and f"from_peer='{second}'" in text
-        assert delivery_state(client, msg_id, second) == "acked"
+        assert delivery_state(client, msg_id, second) == "delivered"
 
 
 def test_the_same_session_keeps_its_derived_name_across_turns(live, tmp_path):
@@ -400,17 +428,24 @@ def test_the_same_session_keeps_its_derived_name_across_turns(live, tmp_path):
         assert peers_with_handle(client, SESSION) == ["codex-shared"]
 
 
-def test_an_explicit_name_still_rebinds_to_the_newer_session(live, tmp_path):
-    """An explicit name is not suffixed: a newer session takes it once the earlier one has stopped (idle). While
-    the earlier session is busy the hook leaves the name alone, as before."""
+def test_an_explicit_name_is_not_taken_from_an_online_holder_but_the_newcomer_is_told(live, tmp_path):
+    """An explicit name is not hijacked while the holder is busy or online: the newcomer gets a suffixed name and a
+    notice (it used to get {} and nothing else). Only an offline holder gives the name up."""
     ws = folder_peer(tmp_path)
     env = {"AGENT_BRIDGE_PEER": "codex-fixed"}
     with live.client() as client:
         hook_json(run_hook("SessionStart", ws, live.base_url, session=SESSION, env_extra=env))
-        assert hook_json(run_hook("SessionStart", ws, live.base_url, session=SESSION_B, env_extra=env)) == {}
+        told = injected(hook_json(run_hook("SessionStart", ws, live.base_url, session=SESSION_B, env_extra=env)),
+                        "SessionStart")
+        assert peer_row(client, "codex-fixed")["handle"] == SESSION
+        (suffixed,) = peers_with_handle(client, SESSION_B)
+        assert suffixed.startswith("codex-fixed-") and suffixed in told
         hook_json(run_hook("Stop", ws, live.base_url, session=SESSION, env_extra=env))
         hook_json(run_hook("SessionStart", ws, live.base_url, session=SESSION_B, env_extra=env))
-        assert peer_row(client, "codex-fixed")["handle"] == SESSION_B
+        assert peer_row(client, "codex-fixed")["handle"] == SESSION  # idle but online: the Bridge keeps the name there
+        go_offline(client, "codex-fixed")
+        hook_json(run_hook("SessionStart", ws, live.base_url, session=SESSION_B, env_extra=env))
+        assert peer_row(client, "codex-fixed")["handle"] == SESSION_B  # an offline holder gives the name up
         assert peers_with_handle(client, SESSION) == []
 
 

@@ -60,4 +60,9 @@ def load_settings(env: Mapping[str, str] = os.environ) -> Settings:
         offline_sec=_int(env, "AGENT_BRIDGE_OFFLINE_SEC", 180),
         thread_max_msgs=_int(env, "AGENT_BRIDGE_THREAD_MAX_MSGS", 12),
         thread_window_sec=_int(env, "AGENT_BRIDGE_THREAD_WINDOW_SEC", 120),
+        lease_sec=_int(env, "AGENT_BRIDGE_LEASE_SEC", 300),
+        max_attempts=_int(env, "AGENT_BRIDGE_MAX_ATTEMPTS", 8),
+        relay_block_sec=_int(env, "AGENT_BRIDGE_RELAY_BLOCK_SEC", 600),
+        legacy_dead_sec=_int(env, "AGENT_BRIDGE_LEGACY_DEAD_SEC", 86400),
+        reaper_interval_sec=_int(env, "AGENT_BRIDGE_REAPER_SEC", 15),
     )

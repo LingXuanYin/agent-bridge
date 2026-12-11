@@ -113,7 +113,7 @@ async def test_rebind_emits_peer_rebound_and_supersedes_active_waiter(bridge):
         tg.start_soon(wait_on_h1)
         await until(lambda: "b" in bridge._waiters)
         assert (await next_event(sub))["data"]["waiter_active"] is True  # the armed waiter announced itself
-        bridge.register_peer("b", "other", "h2", "ws")
+        bridge.register_peer("b", "other", "h2", "ws", takeover=True)
         await until(lambda: results)
     assert results == [{"status": "superseded", "messages": []}]
     rebound = await next_event(sub)
@@ -143,13 +143,16 @@ def test_agy_peers_without_a_waiter_degrade_whether_idle_or_busy(make_bridge, cl
     assert peers == {"agy-idle": "offline", "agy-busy": "offline"}  # no waiter: idle degrades too
 
 
-def test_claude_peer_without_registry_row_uses_stored_rule(make_bridge, clock, tmp_path):
+def test_a_claude_peer_without_a_registry_row_goes_offline_like_any_other_runtime(make_bridge, clock, tmp_path):
     bridge = make_bridge(offline_sec=180, claude_dirs=[str(tmp_path / "empty")])
     bridge.register_peer("cl-idle", "claude", "gone-1", "ws", status="idle")
     bridge.register_peer("cl-busy", "claude", "gone-2", "ws", status="busy")
-    clock.advance(181)
+    clock.advance(180)
     peers = {p["peer"]: p["status"] for p in bridge.list_peers()["peers"]}
-    assert peers == {"cl-idle": "idle", "cl-busy": "offline"}
+    assert peers == {"cl-idle": "idle", "cl-busy": "busy"}
+    clock.advance(1)  # no waiter and nothing heard for longer than offline_sec: idle or busy, it is offline (§3.7)
+    peers = {p["peer"]: p["status"] for p in bridge.list_peers()["peers"]}
+    assert peers == {"cl-idle": "offline", "cl-busy": "offline"}
 
 
 def test_update_status_unknown_peer_is_409(bridge):
@@ -210,7 +213,8 @@ def test_direct_send_to_registered_peer_creates_pending_delivery(bridge):
     assert set(msg) == {"id", "client_msg_id", "from", "to", "reply_to", "priority", "summary", "body", "refs",
                         "created_at", "deliveries"}
     assert msg["deliveries"] == [
-        {"peer": "ghost", "state": "pending", "delivered_at": None, "acked_at": None}
+        {"peer": "ghost", "state": "pending", "delivered_at": None, "acked_at": None, "attempts": 0,
+         "lease_until": None, "claimed_by": None, "last_error": None, "dead_at": None, "not_before": None}
     ]
     assert msg["summary"] == "hello" and msg["refs"] == [] and msg["client_msg_id"] is None
     assert msg["created_at"] == "2026-11-29T08:00:00Z"
@@ -248,7 +252,8 @@ async def test_ack_is_idempotent_and_emits_once(bridge, clock):
     # Acking a never-delivered message delivers it first; the second ack emits nothing.
     delivered = await next_event(sub)
     assert delivered == {"event": "message_delivered",
-                         "data": {"id": msg["id"], "peer": "b", "delivered_at": "2026-11-29T08:00:00Z"}}
+                         "data": {"id": msg["id"], "peer": "b", "delivered_at": "2026-11-29T08:00:00Z",
+                                  "lease_until": None, "attempts": 0}}  # no claim was made: no lease, no attempt
     acked = await next_event(sub)
     assert acked == {"event": "message_acked",
                      "data": {"id": msg["id"], "peer": "b", "acked_at": "2026-11-29T08:00:00Z"}}
@@ -771,7 +776,7 @@ def test_stats_count_messages_pauses_and_delivery_states(bridge):
     sub.close()
     assert stats == {
         "total_messages": 16, "paused_pairs": 1,
-        "deliveries": {"pending": 14, "delivered": 1, "acked": 1},
+        "deliveries": {"pending": 14, "delivered": 1, "acked": 1, "dead": 0},
         "active_waiters": 0, "sse_clients": 1,
     }
 
@@ -788,6 +793,8 @@ def test_load_settings_defaults_and_overrides(tmp_path, monkeypatch):
     assert defaults.wake_dir == str(home / ".agent-bridge" / "wake")
     assert defaults.claude_dirs == [str(home / ".claude"), str(home / ".claude-work")]
     assert (defaults.offline_sec, defaults.thread_max_msgs, defaults.thread_window_sec) == (180, 12, 120)
+    assert (defaults.lease_sec, defaults.max_attempts, defaults.relay_block_sec, defaults.legacy_dead_sec,
+            defaults.reaper_interval_sec) == (300, 8, 600, 86400, 15)
     db_path = str(tmp_path / "custom" / "b.db")
     custom = config.load_settings({
         "AGENT_BRIDGE_DB": db_path,
@@ -795,11 +802,18 @@ def test_load_settings_defaults_and_overrides(tmp_path, monkeypatch):
         "AGENT_BRIDGE_OFFLINE_SEC": "5",
         "AGENT_BRIDGE_THREAD_MAX_MSGS": "3",
         "AGENT_BRIDGE_THREAD_WINDOW_SEC": "60",
+        "AGENT_BRIDGE_LEASE_SEC": "45",
+        "AGENT_BRIDGE_MAX_ATTEMPTS": "2",
+        "AGENT_BRIDGE_RELAY_BLOCK_SEC": "7",
+        "AGENT_BRIDGE_LEGACY_DEAD_SEC": "3600",
+        "AGENT_BRIDGE_REAPER_SEC": "1",
     })
     assert custom.db_path == db_path
     assert custom.wake_dir == os.path.join(os.path.dirname(db_path), "wake")
     assert custom.claude_dirs == ["dir-a", "dir-b"]
     assert (custom.offline_sec, custom.thread_max_msgs, custom.thread_window_sec) == (5, 3, 60)
+    assert (custom.lease_sec, custom.max_attempts, custom.relay_block_sec, custom.legacy_dead_sec,
+            custom.reaper_interval_sec) == (45, 2, 7, 3600, 1)
     assert config.load_port({"AGENT_BRIDGE_PORT": "7999"}) == 7999
     assert config.load_port({}) == 7788
     assert config.HOST == "127.0.0.1"
@@ -917,7 +931,8 @@ async def test_wait_emits_message_delivered(bridge):
     created, delivered = [await next_event(sub) for _ in range(2)]
     assert created["event"] == "message_created"  # a wait that returns at once never announces a waiter
     assert delivered == {"event": "message_delivered",
-                         "data": {"id": msg["id"], "peer": "b", "delivered_at": "2026-11-29T08:00:00Z"}}
+                         "data": {"id": msg["id"], "peer": "b", "delivered_at": "2026-11-29T08:00:00Z",
+                                  "lease_until": "2026-11-29T08:05:00Z", "attempts": 1}}
     assert sub._queue.empty()  # no waiter peer_updated pair
     sub.close()
 
@@ -1194,28 +1209,109 @@ def test_observe_only_must_be_a_boolean(bridge):
     assert err.value.code == "invalid_argument"
 
 
-@pytest.mark.anyio
-async def test_relay_hands_a_claude_peers_message_to_another_waiting_claude_peer(bridge):
-    pair(bridge, "agy")
-    for name in ("ca", "cb"):
-        bridge.register_peer(name, "claude", f"{name}-sess", "/workspace/ws")
+# ------------------------------------------------- gateways and routing (§3.4)
+
+MEDIUM, HIGH = "S-1-16-8192", "S-1-16-12288"  # Windows mandatory labels, as the Claude mod reports them
+
+
+def claude(bridge, name: str, integrity: str | None = None, **meta) -> None:
+    """A Claude peer with handle <name>-sess whose mod reported `integrity` (None: an older mod, no level)."""
+    if integrity is not None:
+        meta["integrity"] = integrity
+    bridge.register_peer(name, "claude", f"{name}-sess", "/workspace/ws", meta=meta or None)
+
+
+def delivery(bridge, message_id: str, peer: str | None = None) -> dict:
+    deliveries = bridge.get_message(message_id)["deliveries"]
+    return deliveries[0] if peer is None else next(d for d in deliveries if d["peer"] == peer)
+
+
+@contextlib.asynccontextmanager
+async def waiting(bridge, *specs: tuple[str, bool | str]):
+    """Start one wait per (peer, relay) in order, each parked before the next starts; yields the results dict.
+    On exit the waits still parked are ended, so a waiter that took nothing reads "superseded"."""
     results: dict[str, dict] = {}
 
-    async def waiter(name):
-        results[name] = await bridge.wait(name, f"{name}-sess", timeout=5, relay=True)
+    async def run(name: str, relay: bool | str) -> None:
+        results[name] = await bridge.wait(name, f"{name}-sess", timeout=5, relay=relay)
 
     async with anyio.create_task_group() as tg:
-        tg.start_soon(waiter, "cb")
-        await until(lambda: "cb" in bridge._waiters)
-        tg.start_soon(waiter, "ca")
-        await until(lambda: "ca" in bridge._waiters)
+        for name, relay in specs:
+            tg.start_soon(run, name, relay)
+            await until(lambda name=name: name in bridge._waiters or name in results)
+        yield results
+        for name, _ in specs:
+            if name in bridge._waiters:
+                bridge._waiters[name].supersede()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("other", [MEDIUM, HIGH, None])
+async def test_an_ordinary_claude_waiter_never_takes_another_peers_message(bridge, other):
+    # The 2026-12-10 loss: a medium-integrity Claude session took a message for an elevated one as a relay, its
+    # native $.session.send was refused (no write-up across integrity levels), and the message stayed
+    # delivered-but-unacked forever. An ordinary session forwards for nobody now, whatever its level.
+    # Red when: the old _relay_for branch (any waiting Claude peer forwards) comes back.
+    pair(bridge, "agy")
+    claude(bridge, "cb", HIGH)
+    claude(bridge, "ca", other)
+    async with waiting(bridge, ("cb", True), ("ca", True)) as results:
+        msg, _ = bridge.send_message("agy", "cb", "for the elevated session")
+        await until(lambda: len(results) >= 1)
+    assert [m["id"] for m in results["cb"]["messages"]] == [msg["id"]]
+    assert "relay" not in results["cb"] and "relay" not in results["ca"]
+    assert results["ca"] == {"status": "superseded", "messages": []}
+    assert delivery(bridge, msg["id"])["claimed_by"] == "cb-sess"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("role", ["gateway", "relay"])  # "relay" is the old name of the role
+async def test_a_gateway_of_the_same_integrity_takes_the_message_as_a_relay_item(bridge, role):
+    # Red when: _route_for stops returning the gateway, or the gateway's wait stops answering relay items.
+    pair(bridge, "agy")
+    claude(bridge, "cb", HIGH)
+    claude(bridge, "gw-anything", HIGH, role=role)
+    async with waiting(bridge, ("cb", True), ("gw-anything", "only")) as results:
+        assert bridge._route_for("cb") == "gw-anything"
         msg, _ = bridge.send_message("agy", "cb", "for cb")
-        await until(lambda: "ca" in results)
-        bridge._waiters["cb"].supersede()  # end cb's wait: it must not have taken the message
-    forwarded = results["ca"]["relay"]
-    assert [(f["peer"], f["handle"], f["message"]["id"]) for f in forwarded] == [("cb", "cb-sess", msg["id"])]
-    assert results["ca"]["messages"] == [] and results["cb"]["status"] == "superseded"
-    assert bridge.get_message(msg["id"])["deliveries"][0]["state"] == "delivered"
+        await until(lambda: "gw-anything" in results)
+    taken = results["gw-anything"]
+    assert taken["messages"] == []
+    assert [(f["peer"], f["handle"], f["message"]["id"]) for f in taken["relay"]] == [("cb", "cb-sess", msg["id"])]
+    assert (taken["relay"][0]["message"]["attempts"], taken["relay"][0]["message"]["lease_until"]) == (
+        1, "2026-11-29T08:05:00Z")
+    assert results["cb"] == {"status": "superseded", "messages": []}  # the target left it to the gateway
+    d = delivery(bridge, msg["id"])
+    assert (d["state"], d["claimed_by"], d["attempts"]) == ("delivered", "gw:gw-anything", 1)
+
+
+@pytest.mark.anyio
+async def test_a_relay_only_waiter_without_the_gateway_role_is_not_a_gateway(bridge):
+    # Red when: _route_for stops checking meta.role.
+    pair(bridge, "agy")
+    claude(bridge, "cb", HIGH)
+    claude(bridge, "ca", HIGH)  # same level, waits with relay=only, but never registered as a gateway
+    async with waiting(bridge, ("cb", True), ("ca", "only")) as results:
+        assert bridge._route_for("cb") is None
+        msg, _ = bridge.send_message("agy", "cb", "for cb")
+        await until(lambda: "cb" in results)
+    assert [m["id"] for m in results["cb"]["messages"]] == [msg["id"]]
+    assert results["ca"] == {"status": "superseded", "messages": []}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("target, gateway", [(HIGH, MEDIUM), (None, HIGH), (HIGH, None), (None, None)])
+async def test_a_gateway_of_another_or_unknown_integrity_leaves_the_message_to_the_target(bridge, target, gateway):
+    # Red when: the "both known and equal" integrity check is dropped from _route_for.
+    pair(bridge, "agy")
+    claude(bridge, "cb", target)
+    claude(bridge, "gw", gateway, role="gateway")
+    async with waiting(bridge, ("gw", "only"), ("cb", True)) as results:
+        assert bridge._route_for("cb") is None
+        msg, _ = bridge.send_message("agy", "cb", "x")
+        await until(lambda: "cb" in results)
+    assert [m["id"] for m in results["cb"]["messages"]] == [msg["id"]]
+    assert results["gw"] == {"status": "superseded", "messages": []}
 
 
 @pytest.mark.anyio
@@ -1229,37 +1325,682 @@ async def test_a_lone_claude_peer_takes_its_own_messages(bridge):
 
 
 @pytest.mark.anyio
-async def test_the_dedicated_relay_is_preferred_and_takes_nothing_of_its_own(bridge):
+async def test_a_gateway_takes_nothing_of_its_own_and_forwards_for_claude_peers_only(bridge):
     pair(bridge, "agy")
-    for name in ("ca", "cb"):
-        bridge.register_peer(name, "claude", f"{name}-sess", "/workspace/ws")
-    bridge.register_peer("agent-bridge-relay", "claude", "relay-sess", "/workspace/ws", meta={"role": "relay"})
+    claude(bridge, "gw", HIGH, role="gateway")
+    bridge.register_peer("cx", "codex", "cx-sess", "/workspace/ws", meta={"integrity": HIGH})
+    direct, _ = bridge.send_message("agy", "gw", "to the gateway itself")
+    other, _ = bridge.send_message("agy", "cx", "to a codex peer of the same level")
+    async with waiting(bridge, ("gw", "only")):
+        assert bridge._route_for("cx") is None and bridge._route_for("gw") is None
+    result = await bridge.wait("gw", "gw-sess", timeout=0, relay="only")
+    assert result == {"status": "timeout", "messages": []}
+    assert delivery(bridge, direct["id"])["state"] == "pending"
+    assert delivery(bridge, other["id"])["state"] == "pending"
+
+
+@pytest.mark.anyio
+async def test_of_several_gateways_the_first_by_name_is_used(bridge):
+    pair(bridge, "agy")
+    claude(bridge, "cb", HIGH)
+    for name in ("gw-b", "gw-a", "gw-medium"):
+        claude(bridge, name, MEDIUM if name == "gw-medium" else HIGH, role="gateway")
+    async with waiting(bridge, ("gw-b", "only"), ("gw-medium", "only"), ("gw-a", "only")) as results:
+        msg, _ = bridge.send_message("agy", "cb", "x")
+        await until(lambda: "gw-a" in results)
+    assert [f["message"]["id"] for f in results["gw-a"]["relay"]] == [msg["id"]]
+    assert results["gw-b"]["status"] == "superseded" and results["gw-medium"]["status"] == "superseded"
+
+
+@pytest.mark.anyio
+async def test_a_new_message_wakes_the_gateway_when_the_target_is_not_waiting(bridge):
+    # Red when: _notify stops waking the routed gateway (the item would only come at the gateway's next poll).
+    pair(bridge, "agy")
+    claude(bridge, "cb", HIGH)  # registered a moment ago: online, but no waiter of its own
+    claude(bridge, "gw", HIGH, role="gateway")
+    async with waiting(bridge, ("gw", "only")) as results:
+        msg, _ = bridge.send_message("agy", "cb", "x")
+        with anyio.fail_after(1):  # the wait itself would time out after 5 s
+            await until(lambda: "gw" in results)
+    assert [(f["peer"], f["message"]["id"]) for f in results["gw"]["relay"]] == [("cb", msg["id"])]
+
+
+@pytest.mark.anyio
+async def test_a_gateway_is_not_used_for_a_target_that_is_offline(make_bridge, clock):
+    bridge = make_bridge(offline_sec=180)
+    pair(bridge, "agy")
+    claude(bridge, "cb", HIGH)
+    claude(bridge, "gw", HIGH, role="gateway")
+    msg, _ = bridge.send_message("agy", "cb", "x")
+    clock.advance(181)  # cb: no waiter and silent past offline_sec
+    result = await bridge.wait("gw", "gw-sess", timeout=0, relay="only")
+    assert result == {"status": "timeout", "messages": []}
+    assert delivery(bridge, msg["id"])["state"] == "pending"  # it waits for cb, with no attempt spent
+
+
+@pytest.mark.anyio
+async def test_a_target_takes_its_message_itself_once_the_gateway_stops_waiting(bridge):
+    pair(bridge, "agy")
+    claude(bridge, "cb", HIGH)
+    claude(bridge, "gw", HIGH, role="gateway")
     results: dict[str, dict] = {}
 
-    async def waiter(name, relay):
-        results[name] = await bridge.wait(name, f"{name}-sess" if name != "agent-bridge-relay" else "relay-sess",
-                                          timeout=5, relay=relay)
+    async def gateway_whose_client_is_gone():
+        results["gw"] = await bridge.wait("gw", "gw-sess", timeout=5, relay="only", is_disconnected=lambda: True)
+
+    async def target():
+        results["cb"] = await bridge.wait("cb", "cb-sess", timeout=5, relay=True)
 
     async with anyio.create_task_group() as tg:
-        for name, relay in (("cb", True), ("ca", True), ("agent-bridge-relay", "only")):
-            tg.start_soon(waiter, name, relay)
-            await until(lambda name=name: name in bridge._waiters)
-        direct, _ = bridge.send_message("agy", "agent-bridge-relay", "to the relay itself")
-        msg, _ = bridge.send_message("agy", "cb", "for cb")
-        await until(lambda: "agent-bridge-relay" in results)
-        for name in ("ca", "cb"):
-            bridge._waiters[name].supersede()
-    relay = results["agent-bridge-relay"]
-    assert relay["messages"] == [] and [f["message"]["id"] for f in relay["relay"]] == [msg["id"]]
-    assert results["ca"]["status"] == "superseded"  # the ordinary relay was not used
-    assert bridge.get_message(direct["id"])["deliveries"][0]["state"] == "pending"
+        tg.start_soon(gateway_whose_client_is_gone)
+        await until(lambda: "gw" in bridge._waiters)
+        tg.start_soon(target)
+        await until(lambda: "cb" in bridge._waiters)
+        msg, _ = bridge.send_message("agy", "cb", "x")
+        with anyio.fail_after(1):
+            await until(lambda: "cb" in results)
+    assert results["gw"] == {"status": "timeout", "messages": []}  # its client was gone: nothing claimed
+    assert [m["id"] for m in results["cb"]["messages"]] == [msg["id"]]
 
 
-def test_broadcast_skips_the_relay_peer(bridge):
+def test_broadcast_skips_gateway_peers_whatever_their_name(bridge):
+    # Red when: the broadcast filter goes back to one fixed name or one fixed role string.
     pair(bridge, "a", "b")
-    bridge.register_peer("agent-bridge-relay", "claude", "relay-sess", "/workspace/ws", meta={"role": "relay"})
+    claude(bridge, "any-name-at-all", HIGH, role="gateway")
+    claude(bridge, "agent-bridge-relay", MEDIUM, role="relay")
+    claude(bridge, "agent-bridge-gateway", MEDIUM)  # an ordinary peer that only has a gateway-like name
     msg, _ = bridge.send_message("a", "*", "everyone")
-    assert [d["peer"] for d in bridge.get_message(msg["id"])["deliveries"]] == ["b"]
+    assert [d["peer"] for d in bridge.get_message(msg["id"])["deliveries"]] == ["agent-bridge-gateway", "b"]
+
+
+# ------------------------------------------- leases, nack, attempts, dead (§3.3)
+
+@pytest.mark.anyio
+async def test_a_claim_opens_a_lease_and_counts_an_attempt(bridge):
+    pair(bridge, "a", "b")
+    msg, _ = bridge.send_message("a", "b", "x")
+    d = delivery(bridge, msg["id"])
+    assert d == {"peer": "b", "state": "pending", "delivered_at": None, "acked_at": None, "attempts": 0,
+                 "lease_until": None, "claimed_by": None, "last_error": None, "dead_at": None, "not_before": None}
+    sub = bridge.subscribe()
+    result = await bridge.wait("b", "b-h", timeout=0)
+    taken = result["messages"][0]
+    assert (taken["attempts"], taken["lease_until"]) == (1, "2026-11-29T08:05:00Z")  # the default lease: 300 s
+    assert taken["deliveries"][0] == {
+        "peer": "b", "state": "delivered", "delivered_at": "2026-11-29T08:00:00Z", "acked_at": None, "attempts": 1,
+        "lease_until": "2026-11-29T08:05:00Z", "claimed_by": "b-h", "last_error": None, "dead_at": None,
+        "not_before": None}
+    assert await next_event(sub) == {"event": "message_delivered", "data": {
+        "id": msg["id"], "peer": "b", "delivered_at": "2026-11-29T08:00:00Z",
+        "lease_until": "2026-11-29T08:05:00Z", "attempts": 1}}
+    acked = bridge.ack_message(msg["id"], "b")["deliveries"][0]
+    assert (acked["state"], acked["lease_until"], acked["attempts"]) == ("acked", None, 1)  # ack ends the lease
+    sub.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("asked, seconds", [(None, 300), (600, 600), (1, 30), (99999, 3600), (45.5, 45)])
+async def test_lease_sec_of_a_request_is_clamped_to_30_3600(bridge, clock, asked, seconds):
+    pair(bridge, "a", "b")
+    bridge.send_message("a", "b", "by wait")
+    until_stamp = service._stamp(clock() + service.timedelta(seconds=seconds))
+    result = await bridge.wait("b", "b-h", timeout=0, lease_sec=asked)
+    assert result["messages"][0]["lease_until"] == until_stamp
+    bridge.send_message("a", "b", "by pull")
+    pulled = bridge.get_messages(to="b", state="pending", mark_delivered=True, lease_sec=asked)["messages"]
+    assert [(m["body"], m["lease_until"], m["attempts"]) for m in pulled] == [("by pull", until_stamp, 1)]
+    assert pulled[0]["deliveries"][0]["claimed_by"] == "b-h"
+
+
+@pytest.mark.anyio
+async def test_a_bad_lease_sec_is_invalid_argument(bridge):
+    pair(bridge, "a", "b")
+    for bad in ("soon", float("nan"), True):
+        with pytest.raises(BridgeError) as info:
+            await bridge.wait("b", "b-h", timeout=0, lease_sec=bad)
+        assert_error(info, "invalid_argument", 400)
+        with pytest.raises(BridgeError) as info:
+            bridge.get_messages(to="b", mark_delivered=True, lease_sec=bad)
+        assert_error(info, "invalid_argument", 400)
+
+
+@pytest.mark.anyio
+async def test_an_expired_lease_returns_the_message_to_pending_and_the_next_wait_takes_it(make_bridge, clock):
+    # Red when: the expired-lease reclaim (reclaim_expired) is removed or stops un-claiming.
+    bridge = make_bridge(lease_sec=300)
+    pair(bridge, "a", "b")
+    msg, _ = bridge.send_message("a", "b", "x")
+    assert (await bridge.wait("b", "b-h", timeout=0))["status"] == "messages"
+    clock.advance(300)
+    assert bridge.reclaim_expired() == 0  # lease_until is this very second: not past yet
+    assert delivery(bridge, msg["id"])["state"] == "delivered"
+    clock.advance(1)
+    sub = bridge.subscribe()
+    assert bridge.reclaim_expired() == 1
+    d = delivery(bridge, msg["id"])
+    assert (d["state"], d["last_error"], d["lease_until"], d["claimed_by"], d["delivered_at"], d["attempts"]) == (
+        "pending", "lease expired", None, None, None, 1)
+    assert await next_event(sub) == {"event": "message_nacked", "data": {
+        "id": msg["id"], "peer": "b", "reason": "lease expired", "attempts": 1}}
+    sub.close()
+    again = await bridge.wait("b", "b-h", timeout=0)
+    assert [(m["id"], m["attempts"]) for m in again["messages"]] == [(msg["id"], 2)]
+    assert again["messages"][0]["deliveries"][0]["last_error"] is None  # a new claim clears the last error
+
+
+@pytest.mark.anyio
+async def test_wait_and_pull_reclaim_expired_leases_before_they_look(make_bridge, clock):
+    bridge = make_bridge(lease_sec=60)
+    pair(bridge, "a", "b")
+    msg, _ = bridge.send_message("a", "b", "x")
+    await bridge.wait("b", "b-h", timeout=0)
+    clock.advance(61)
+    again = await bridge.wait("b", "b-h", timeout=0)  # no reaper ran: the wait itself reclaims first
+    assert [(m["id"], m["attempts"]) for m in again["messages"]] == [(msg["id"], 2)]
+    clock.advance(61)
+    pulled = bridge.get_messages(to="b", state="pending", mark_delivered=True)["messages"]
+    assert [(m["id"], m["attempts"]) for m in pulled] == [(msg["id"], 3)]
+
+
+@pytest.mark.anyio
+async def test_an_expiring_lease_wakes_the_peer_that_is_waiting(make_bridge, clock):
+    bridge = make_bridge(lease_sec=60)
+    pair(bridge, "a")
+    bridge.register_peer("b", "other", "b-sess", "ws")
+    msg, _ = bridge.send_message("a", "b", "x")
+    await bridge.wait("b", "b-sess", timeout=0)  # claimed, then never acked
+    async with waiting(bridge, ("b", False)) as results:
+        clock.advance(61)
+        bridge.reclaim_expired()  # what the background reaper does
+        with anyio.fail_after(1):
+            await until(lambda: "b" in results)
+    assert [m["id"] for m in results["b"]["messages"]] == [msg["id"]]
+
+
+@pytest.mark.anyio
+async def test_nack_returns_a_claimed_delivery_to_pending_and_records_the_reason(bridge, clock):
+    pair(bridge, "a", "b")
+    msg, _ = bridge.send_message("a", "b", "x")
+    await bridge.wait("b", "b-h", timeout=0)
+    sub = bridge.subscribe()
+    view = bridge.nack_message(msg["id"], "b", reason="prompt.submit dropped it")
+    d = view["deliveries"][0]
+    assert (d["state"], d["delivered_at"], d["lease_until"], d["claimed_by"], d["last_error"], d["attempts"]) == (
+        "pending", None, None, None, "prompt.submit dropped it", 1)
+    assert await next_event(sub) == {"event": "message_nacked", "data": {
+        "id": msg["id"], "peer": "b", "reason": "prompt.submit dropped it", "attempts": 1}}
+    assert bridge.nack_message(msg["id"], "b", reason="again")["deliveries"][0]["last_error"] == (
+        "prompt.submit dropped it")  # a pending delivery: nack changes nothing
+    assert sub._queue.empty()
+    sub.close()
+    clock.advance(5)  # the backoff of a first nack (see the backoff tests below)
+    again = await bridge.wait("b", "b-h", timeout=0)
+    assert [(m["id"], m["attempts"]) for m in again["messages"]] == [(msg["id"], 2)]
+
+
+@pytest.mark.anyio
+async def test_nack_checks_its_arguments_and_leaves_pending_acked_and_dead_deliveries_alone(make_bridge):
+    bridge = make_bridge(max_attempts=1)
+    pair(bridge, "a", "b")
+    msg, _ = bridge.send_message("a", "b", "x")
+    with pytest.raises(BridgeError) as err:
+        bridge.nack_message("msg_000000000000", "b")
+    assert_error(err, "message_not_found", 404)
+    with pytest.raises(BridgeError) as err:
+        bridge.nack_message(msg["id"], "stranger")
+    assert_error(err, "invalid_argument", 400)
+    for bad in ({"peer": None}, {"peer": "b", "reason": 5}, {"peer": "b", "relay": 5}, {"peer": "b", "relay": ""}):
+        with pytest.raises(BridgeError) as err:
+            bridge.nack_message(msg["id"], **bad)
+        assert_error(err, "invalid_argument", 400)
+    assert bridge.nack_message(msg["id"], "b")["deliveries"][0]["state"] == "pending"
+    await bridge.wait("b", "b-h", timeout=0)
+    assert bridge.nack_message(msg["id"], "b")["deliveries"][0]["state"] == "dead"  # max_attempts is 1
+    assert bridge.nack_message(msg["id"], "b", reason="later")["deliveries"][0]["last_error"] == "nack"
+    bridge.ack_message(msg["id"], "b")
+    assert bridge.nack_message(msg["id"], "b")["deliveries"][0]["state"] == "acked"
+
+
+@pytest.mark.anyio
+async def test_a_long_nack_reason_is_cut_to_500_utf8_bytes(bridge):
+    pair(bridge, "a", "b")
+    msg, _ = bridge.send_message("a", "b", "x")
+    await bridge.wait("b", "b-h", timeout=0)
+    stored = bridge.nack_message(msg["id"], "b", reason="错" * 400)["deliveries"][0]["last_error"]
+    assert stored == "错" * 166  # 498 bytes: the cut never splits a character
+    assert len(stored.encode("utf-8")) <= 500
+
+
+@pytest.mark.anyio
+async def test_a_delivery_that_keeps_failing_goes_dead_and_requeue_revives_it(make_bridge, clock):
+    # Red when: the attempts >= max_attempts check is removed (the message would be handed out for ever).
+    bridge = make_bridge(max_attempts=3)
+    pair(bridge, "a", "b")
+    msg, _ = bridge.send_message("a", "b", "x")
+    for attempt in (1, 2):
+        assert (await bridge.wait("b", "b-h", timeout=0))["status"] == "messages"
+        d = bridge.nack_message(msg["id"], "b", reason=f"boom {attempt}")["deliveries"][0]
+        assert (d["state"], d["attempts"]) == ("pending", attempt)
+        clock.advance(60)  # past any backoff
+    assert (await bridge.wait("b", "b-h", timeout=0))["status"] == "messages"  # the third and last attempt
+    sub = bridge.subscribe()
+    d = bridge.nack_message(msg["id"], "b", reason="boom 3")["deliveries"][0]
+    assert (d["state"], d["dead_at"], d["last_error"], d["attempts"], d["delivered_at"], d["lease_until"]) == (
+        "dead", "2026-11-29T08:02:00Z", "boom 3", 3, None, None)
+    assert d["not_before"] is None  # a dead letter is not waiting for anything
+    events = [await next_event(sub) for _ in range(2)]
+    assert events == [
+        {"event": "message_nacked", "data": {"id": msg["id"], "peer": "b", "reason": "boom 3", "attempts": 3}},
+        {"event": "message_dead", "data": {"id": msg["id"], "peer": "b", "reason": "boom 3"}},
+    ]
+    # a dead letter is handed out by nothing
+    assert await bridge.wait("b", "b-h", timeout=0) == {"status": "timeout", "messages": []}
+    assert bridge.get_messages(to="b", state="pending", mark_delivered=True)["messages"] == []
+    assert bridge.get_messages(to="b", mark_delivered=True)["messages"][0]["deliveries"][0]["state"] == "dead"
+    assert [m["id"] for m in bridge.get_messages(to="b", state="dead")["messages"]] == [msg["id"]]
+    assert bridge.stats()["deliveries"] == {"pending": 0, "delivered": 0, "acked": 0, "dead": 1}
+    # a person brings it back
+    d = bridge.requeue_message(msg["id"], "b")["deliveries"][0]
+    assert (d["state"], d["attempts"], d["dead_at"], d["last_error"]) == ("pending", 0, None, None)
+    assert await next_event(sub) == {"event": "message_requeued", "data": {"id": msg["id"], "peer": "b"}}
+    sub.close()
+    again = await bridge.wait("b", "b-h", timeout=0)
+    assert [(m["id"], m["attempts"]) for m in again["messages"]] == [(msg["id"], 1)]
+
+
+@pytest.mark.anyio
+async def test_a_lease_that_expires_on_the_last_attempt_goes_dead(make_bridge, clock):
+    bridge = make_bridge(max_attempts=1, lease_sec=60)
+    pair(bridge, "a", "b")
+    msg, _ = bridge.send_message("a", "b", "x")
+    await bridge.wait("b", "b-h", timeout=0)
+    clock.advance(61)
+    assert bridge.reclaim_expired() == 1
+    d = delivery(bridge, msg["id"])
+    assert (d["state"], d["last_error"], d["dead_at"]) == ("dead", "lease expired", "2026-11-29T08:01:01Z")
+    assert await bridge.wait("b", "b-h", timeout=0) == {"status": "timeout", "messages": []}
+
+
+@pytest.mark.anyio
+async def test_requeue_takes_back_a_claim_wakes_the_waiter_and_refuses_an_acked_message(bridge):
+    pair(bridge, "a")
+    bridge.register_peer("b", "other", "b-sess", "ws")
+    msg, _ = bridge.send_message("a", "b", "x")
+    await bridge.wait("b", "b-sess", timeout=0)  # delivered, never acked
+    async with waiting(bridge, ("b", False)) as results:
+        d = bridge.requeue_message(msg["id"], "b")["deliveries"][0]
+        assert (d["state"], d["attempts"], d["lease_until"]) == ("pending", 0, None)
+        with anyio.fail_after(1):
+            await until(lambda: "b" in results)
+    assert [(m["id"], m["attempts"]) for m in results["b"]["messages"]] == [(msg["id"], 1)]
+    with pytest.raises(BridgeError) as err:
+        bridge.requeue_message("msg_000000000000", "b")
+    assert_error(err, "message_not_found", 404)
+    with pytest.raises(BridgeError) as err:
+        bridge.requeue_message(msg["id"], "stranger")
+    assert_error(err, "invalid_argument", 400)
+    bridge.ack_message(msg["id"], "b")
+    with pytest.raises(BridgeError) as err:
+        bridge.requeue_message(msg["id"], "b")
+    assert_error(err, "already_acked", 409)
+
+
+@pytest.mark.anyio
+async def test_a_gateway_nack_returns_the_message_and_blocks_that_gateway_for_the_target(make_bridge, clock):
+    # Red when: the (gateway, target) block is not recorded, or nack stops returning the delivery to pending.
+    bridge = make_bridge(relay_block_sec=600)
+    pair(bridge, "agy")
+    claude(bridge, "cb", HIGH)
+    claude(bridge, "cc", HIGH)
+    claude(bridge, "gw", HIGH, role="gateway")
+    async with waiting(bridge, ("cb", True), ("gw", "only")) as first:
+        msg, _ = bridge.send_message("agy", "cb", "x")
+        await until(lambda: "gw" in first)
+    assert [f["message"]["id"] for f in first["gw"]["relay"]] == [msg["id"]]
+
+    d = bridge.nack_message(msg["id"], "cb", reason="native send refused", relay="gw")["deliveries"][0]
+    assert (d["state"], d["last_error"], d["claimed_by"], d["attempts"]) == (
+        "pending", "native send refused", None, 1)
+    assert d["not_before"] is None  # the target takes it itself, another path: no backoff
+
+    # While the pair is blocked the target takes the message itself, although the gateway waits.
+    async with waiting(bridge, ("gw", "only"), ("cb", True)) as second:
+        assert bridge._route_for("cb") is None
+        assert bridge._route_for("cc") == "gw"  # the block is for this pair only
+        await until(lambda: "cb" in second)
+    assert [(m["id"], m["attempts"]) for m in second["cb"]["messages"]] == [(msg["id"], 2)]
+    assert second["gw"] == {"status": "superseded", "messages": []}
+    bridge.ack_message(msg["id"], "cb")
+
+    clock.advance(600)
+    async with waiting(bridge, ("gw", "only"), ("cb", True)):
+        assert bridge._route_for("cb") is None  # the block lasts through its last second
+    clock.advance(1)
+    async with waiting(bridge, ("cb", True), ("gw", "only")) as third:
+        again, _ = bridge.send_message("agy", "cb", "y")
+        await until(lambda: "gw" in third)
+    assert [f["message"]["id"] for f in third["gw"]["relay"]] == [again["id"]]
+
+
+@pytest.mark.anyio
+async def test_a_relay_block_ends_when_either_session_is_replaced(bridge):
+    pair(bridge, "agy")
+    claude(bridge, "cb", HIGH)
+    claude(bridge, "gw", HIGH, role="gateway")
+    msg, _ = bridge.send_message("agy", "cb", "x")
+    first = await bridge.wait("gw", "gw-sess", timeout=0, relay="only")
+    assert [f["message"]["id"] for f in first["relay"]] == [msg["id"]]
+    bridge.nack_message(msg["id"], "cb", reason="refused", relay="gw")
+    assert await bridge.wait("gw", "gw-sess", timeout=0, relay="only") == {"status": "timeout", "messages": []}
+    # cb comes back as a new session: what the gateway learned about the old one no longer holds
+    bridge.register_peer("cb", "claude", "cb-sess-2", "/workspace/ws", meta={"integrity": HIGH}, takeover=True)
+    again = await bridge.wait("gw", "gw-sess", timeout=0, relay="only")
+    assert [(f["handle"], f["message"]["id"]) for f in again["relay"]] == [("cb-sess-2", msg["id"])]
+
+
+@pytest.mark.anyio
+async def test_a_stale_gateway_nack_does_not_take_back_a_claim_the_target_holds(bridge):
+    pair(bridge, "agy")
+    claude(bridge, "cb", HIGH)
+    claude(bridge, "gw", HIGH, role="gateway")
+    msg, _ = bridge.send_message("agy", "cb", "x")
+    mine = await bridge.wait("cb", "cb-sess", timeout=0, relay=True)  # no gateway waits: cb takes it itself
+    assert [m["id"] for m in mine["messages"]] == [msg["id"]]
+    d = bridge.nack_message(msg["id"], "cb", reason="late", relay="gw")["deliveries"][0]
+    assert (d["state"], d["claimed_by"], d["last_error"]) == ("delivered", "cb-sess", None)
+
+
+@pytest.mark.anyio
+async def test_startup_reclaims_claims_left_by_the_previous_run(make_bridge, clock):
+    # Red when: the startup reclaim in Bridge.__init__ is removed (these stayed delivered for ever).
+    bridge = make_bridge(lease_sec=300, legacy_dead_sec=86400, max_attempts=5)
+    pair(bridge, "a", "b")
+    ids = {name: bridge.send_message("a", "b", name)[0]["id"]
+           for name in ("legacy-fresh", "legacy-old", "leased-expired", "leased-live", "acked", "pending")}
+    await bridge.wait("b", "b-h", timeout=0)  # all claimed at 08:00:00 with a lease to 08:05:00
+    bridge.ack_message(ids["acked"], "b")
+    settings = bridge.settings
+    raw = bridge._db.conn
+    # rows as the version before leases left them: delivered, no lease, no attempts
+    raw.execute("UPDATE deliveries SET lease_until = NULL, attempts = 0, claimed_by = NULL, "
+                "delivered_at = '2026-11-29T07:59:00Z' WHERE message_id = ?", (ids["legacy-fresh"],))
+    raw.execute("UPDATE deliveries SET lease_until = NULL, attempts = 0, claimed_by = NULL, "
+                "delivered_at = '2026-11-28T07:59:59Z' WHERE message_id = ?", (ids["legacy-old"],))
+    raw.execute("UPDATE deliveries SET lease_until = '2026-11-29T07:59:59Z' WHERE message_id = ?",
+                (ids["leased-expired"],))
+    raw.execute("UPDATE deliveries SET delivered_at = NULL, lease_until = NULL, attempts = 0, claimed_by = NULL "
+                "WHERE message_id = ?", (ids["pending"],))
+    bridge.close()
+
+    reopened = service.Bridge(settings, clock=clock)
+    try:
+        seen = {name: delivery(reopened, message_id) for name, message_id in ids.items()}
+        assert (seen["legacy-fresh"]["state"], seen["legacy-fresh"]["attempts"]) == ("pending", 1)
+        assert (seen["legacy-old"]["state"], seen["legacy-old"]["last_error"], seen["legacy-old"]["dead_at"]) == (
+            "dead", "legacy unacked", "2026-11-29T08:00:00Z")
+        assert (seen["leased-expired"]["state"], seen["leased-expired"]["last_error"]) == ("pending", "lease expired")
+        assert (seen["leased-live"]["state"], seen["leased-live"]["lease_until"]) == (
+            "delivered", "2026-11-29T08:05:00Z")
+        assert seen["acked"]["state"] == "acked" and seen["pending"]["state"] == "pending"
+        again = await reopened.wait("b", "b-h", timeout=0)
+        assert sorted(m["body"] for m in again["messages"]) == ["leased-expired", "legacy-fresh", "pending"]
+    finally:
+        reopened.close()
+
+
+@pytest.mark.anyio
+async def test_a_database_from_before_leases_is_migrated_in_place(tmp_path, clock):
+    import sqlite3
+
+    path = str(tmp_path / "old" / "bridge.db")
+    os.makedirs(os.path.dirname(path))
+    raw = sqlite3.connect(path)  # the 0.1.10 tables: no lease columns on deliveries, no status_at on peers
+    raw.executescript("""
+        CREATE TABLE peers (peer TEXT PRIMARY KEY, runtime TEXT NOT NULL, handle TEXT NOT NULL,
+            workspace TEXT NOT NULL, status TEXT NOT NULL, pid INTEGER, last_seen_at TEXT NOT NULL,
+            meta TEXT NOT NULL DEFAULT '{}');
+        CREATE TABLE messages (id TEXT PRIMARY KEY, client_msg_id TEXT, from_peer TEXT NOT NULL,
+            to_peer TEXT NOT NULL, thread TEXT NOT NULL, reply_to TEXT, kind TEXT NOT NULL, priority TEXT NOT NULL,
+            summary TEXT NOT NULL, body TEXT NOT NULL, refs TEXT NOT NULL DEFAULT '[]', created_at TEXT NOT NULL);
+        CREATE TABLE deliveries (message_id TEXT NOT NULL REFERENCES messages (id), peer TEXT NOT NULL,
+            delivered_at TEXT, acked_at TEXT, PRIMARY KEY (message_id, peer));
+        CREATE TABLE threads (thread TEXT PRIMARY KEY, paused INTEGER NOT NULL DEFAULT 0, paused_reason TEXT,
+            paused_at TEXT, breaker_reset_at TEXT, breaker_reset_seq INTEGER NOT NULL DEFAULT 0);
+        INSERT INTO peers VALUES ('b', 'other', 'b-h', 'ws', 'busy', NULL, '2026-11-29T07:00:00Z', '{}');
+        INSERT INTO threads (thread) VALUES ('a' || char(31) || 'b');
+        INSERT INTO messages VALUES ('msg_old', NULL, 'a', 'b', 'a' || char(31) || 'b', NULL, 'message', 'normal',
+            's', 'swallowed on 2026-12-10', '[]', '2026-11-29T07:00:00Z');
+        INSERT INTO deliveries VALUES ('msg_old', 'b', '2026-11-29T07:00:01Z', NULL);
+    """)
+    raw.commit()
+    raw.close()
+    settings = service.Settings(db_path=path, wake_dir=str(tmp_path / "old" / "wake"),
+                                claude_dirs=[str(tmp_path / "none")])
+    for _ in range(2):  # opening twice: the migration is idempotent
+        bridge = service.Bridge(settings, clock=clock)
+        try:
+            d = delivery(bridge, "msg_old")
+            assert (d["state"], d["attempts"], d["lease_until"], d["dead_at"]) == ("pending", 1, None, None)
+        finally:
+            bridge.close()
+    bridge = service.Bridge(settings, clock=clock)
+    try:
+        taken = await bridge.wait("b", "b-h", timeout=0)
+        assert [(m["id"], m["attempts"]) for m in taken["messages"]] == [("msg_old", 2)]
+    finally:
+        bridge.close()
+
+
+# --------------------------------------- registration: takeover, 409, meta (§3.5)
+
+def test_a_name_held_online_by_another_handle_is_refused(make_bridge, clock):
+    # Red when: register goes back to rebinding the name silently.
+    bridge = make_bridge(offline_sec=180)
+    bridge.register_peer("p", "other", "h1", "ws", status="idle")
+    with pytest.raises(BridgeError) as info:
+        bridge.register_peer("p", "other", "h2", "ws")
+    assert_error(info, "peer_name_taken", 409)
+    assert json.loads(info.value.detail) == {"holder_handle": "h1", "status": "idle"}
+    assert peer_view(bridge, "p")["handle"] == "h1"
+    assert bridge.register_peer("p", "other", "h1", "ws")["handle"] == "h1"  # the holder itself, again
+    with pytest.raises(BridgeError) as info:
+        bridge.register_peer("p", "other", "h2", "ws", takeover="yes")
+    assert_error(info, "invalid_argument", 400)
+    assert bridge.register_peer("p", "other", "h2", "ws", takeover=True)["handle"] == "h2"
+    clock.advance(181)  # the holder: no waiter, silent past offline_sec
+    assert bridge.register_peer("p", "other", "h3", "ws")["handle"] == "h3"
+    bridge.update_status("p", "offline")  # explicitly closed
+    assert bridge.register_peer("p", "other", "h4", "ws")["handle"] == "h4"
+
+
+@pytest.mark.anyio
+async def test_a_name_whose_holder_only_waits_is_still_refused(make_bridge, clock):
+    bridge = make_bridge(offline_sec=180)
+    bridge.register_peer("p", "other", "p-sess", "ws", status="busy")
+    async with waiting(bridge, ("p", False)):
+        clock.advance(10_000)  # silent for hours, but its waiter is here
+        with pytest.raises(BridgeError) as info:
+            bridge.register_peer("p", "other", "h2", "ws")
+        assert_error(info, "peer_name_taken", 409)
+        assert json.loads(info.value.detail) == {"holder_handle": "p-sess", "status": "idle"}
+
+
+def test_a_derived_name_held_online_still_gets_a_suffix_instead_of_409(bridge):
+    bridge.register_peer("codex-app", "codex", "aaaa1111", "ws", derived=True)
+    assert bridge.register_peer("codex-app", "codex", "bbbb2222", "ws", derived=True)["peer"] == "codex-app-bbbb"
+
+
+@pytest.mark.anyio
+async def test_claims_of_the_old_handle_return_to_pending_when_the_peer_takes_a_new_handle(make_bridge, clock):
+    # Red when: the rebind stops returning the old handle's unacked claims (the new session never got them).
+    bridge = make_bridge(offline_sec=180)
+    pair(bridge, "a")
+    bridge.register_peer("b", "other", "h1", "ws")
+    first, _ = bridge.send_message("a", "b", "one")
+    await bridge.wait("b", "h1", timeout=0)  # h1 claims "one" and never acks
+    sub = bridge.subscribe()
+    bridge.register_peer("b", "other", "h2", "ws", takeover=True)
+    d = delivery(bridge, first["id"])
+    assert (d["state"], d["attempts"], d["last_error"], d["claimed_by"], d["lease_until"]) == (
+        "pending", 1, None, None, None)  # not a failure: attempts stay, no error is written
+    events = [(await next_event(sub))["event"] for _ in range(3)]
+    assert events == ["peer_rebound", "message_nacked", "peer_updated"]
+    sub.close()
+    taken = await bridge.wait("b", "h2", timeout=0)
+    assert [(m["id"], m["attempts"]) for m in taken["messages"]] == [(first["id"], 2)]
+    # the same when the old holder is simply offline, and through a status update that carries a new handle
+    clock.advance(181)
+    bridge.register_peer("b", "other", "h3", "ws")
+    assert delivery(bridge, first["id"])["state"] == "pending"
+    await bridge.wait("b", "h3", timeout=0)
+    bridge.update_status("b", "idle", handle="h4")
+    assert delivery(bridge, first["id"])["state"] == "pending"
+
+
+@pytest.mark.anyio
+async def test_claims_a_gateway_holds_return_to_pending_when_the_gateway_is_replaced(bridge):
+    pair(bridge, "agy")
+    claude(bridge, "cb", HIGH)
+    claude(bridge, "gw", HIGH, role="gateway")
+    msg, _ = bridge.send_message("agy", "cb", "x")
+    first = await bridge.wait("gw", "gw-sess", timeout=0, relay="only")
+    assert [f["message"]["id"] for f in first["relay"]] == [msg["id"]]
+    bridge.register_peer("gw", "claude", "gw-sess-2", "/workspace/ws",
+                         meta={"integrity": HIGH, "role": "gateway"}, takeover=True)
+    assert delivery(bridge, msg["id"])["state"] == "pending"
+    again = await bridge.wait("gw", "gw-sess-2", timeout=0, relay="only")
+    assert [f["message"]["id"] for f in again["relay"]] == [msg["id"]]
+
+
+def test_a_new_handle_without_meta_drops_the_integrity_level_of_the_old_session(bridge):
+    # Red when: an omitted meta is copied whole to a new handle (an old mod would inherit a new mod's level).
+    claude(bridge, "cb", HIGH, role="lead")
+    bridge.register_peer("cb", "claude", "other-sess", "/workspace/ws", takeover=True)  # an older mod, a new session
+    assert peer_view(bridge, "cb")["meta"] == {"role": "lead"}
+    claude(bridge, "ca", HIGH, role="lead")
+    bridge.register_peer("ca", "claude", "ca-sess", "/workspace/ws")  # the same session again: all of it is kept
+    assert peer_view(bridge, "ca")["meta"] == {"role": "lead", "integrity": HIGH}
+
+
+# ----------------------------------------- online status and last_seen_at (§3.7)
+
+def seen(bridge, name: str) -> str:
+    return peer_view(bridge, name)["last_seen_at"]
+
+
+@pytest.mark.anyio
+async def test_wait_pull_ack_nack_and_send_refresh_last_seen(bridge, clock):
+    # Red when: last_seen_at goes back to being written by register and status only.
+    pair(bridge, "a", "b")
+    clock.advance(10)
+    first, _ = bridge.send_message("a", "b", "one")
+    assert (seen(bridge, "a"), seen(bridge, "b")) == ("2026-11-29T08:00:10Z", "2026-11-29T08:00:00Z")  # the sender
+    clock.advance(10)
+    await bridge.wait("b", "b-h", timeout=0)
+    assert seen(bridge, "b") == "2026-11-29T08:00:20Z"
+    clock.advance(10)
+    bridge.nack_message(first["id"], "b")
+    assert seen(bridge, "b") == "2026-11-29T08:00:30Z"
+    clock.advance(10)
+    bridge.get_messages(to="b")
+    assert seen(bridge, "b") == "2026-11-29T08:00:40Z"
+    clock.advance(10)
+    bridge.ack_message(first["id"], "b")
+    assert seen(bridge, "b") == "2026-11-29T08:00:50Z"
+    clock.advance(10)
+    assert await bridge.wait("b", "stale-handle", timeout=0) == {"status": "superseded", "messages": []}
+    bridge.get_messages(peer="b")
+    bridge.get_messages(from_peer="b")
+    assert seen(bridge, "b") == "2026-11-29T08:00:50Z"  # none of these is b itself asking for its messages
+    assert seen(bridge, "a") == "2026-11-29T08:00:10Z"
+
+
+@pytest.mark.anyio
+async def test_a_wait_refreshes_last_seen_when_it_starts_and_when_it_returns(bridge, clock):
+    pair(bridge, "a")
+    bridge.register_peer("b", "other", "b-sess", "ws")
+    clock.advance(10)
+    async with waiting(bridge, ("b", False)) as results:
+        assert seen(bridge, "b") == "2026-11-29T08:00:10Z"
+        clock.advance(10)
+        bridge.send_message("a", "b", "x")
+        await until(lambda: "b" in results)
+    assert seen(bridge, "b") == "2026-11-29T08:00:20Z"
+
+
+@pytest.mark.anyio
+async def test_what_a_gateway_does_for_a_target_counts_for_the_gateway_not_the_target(bridge, clock):
+    pair(bridge, "agy")
+    claude(bridge, "cb", HIGH)
+    claude(bridge, "cc", HIGH)
+    claude(bridge, "gw", HIGH, role="gateway")
+    one, _ = bridge.send_message("agy", "cb", "x")
+    two, _ = bridge.send_message("agy", "cc", "y")
+    clock.advance(10)
+    await bridge.wait("gw", "gw-sess", timeout=0, relay="only")
+    clock.advance(10)
+    bridge.ack_message(one["id"], "cb")
+    assert (seen(bridge, "gw"), seen(bridge, "cb")) == ("2026-11-29T08:00:20Z", "2026-11-29T08:00:00Z")
+    clock.advance(10)
+    bridge.nack_message(two["id"], "cc", relay="gw")
+    assert (seen(bridge, "gw"), seen(bridge, "cc")) == ("2026-11-29T08:00:30Z", "2026-11-29T08:00:00Z")
+
+
+def test_a_live_registry_row_alone_does_not_keep_a_claude_peer_online(make_bridge, clock, tmp_path, monkeypatch):
+    # Red when: "the session registry says alive" is enough again to call a Claude peer online.
+    sessions = str(tmp_path / "acct" / "sessions")
+    write_session(sessions, 123, "sess-live", "777", status="idle")
+    monkeypatch.setattr(claude_sessions, "process_creation_filetime", lambda pid: {123: 777}.get(pid))
+    bridge = make_bridge(offline_sec=180, claude_dirs=[str(tmp_path / "acct")])
+    bridge.register_peer("cl", "claude", "sess-live", "ws")  # stored status: busy (the default)
+    view = peer_view(bridge, "cl")
+    assert (view["status"], view["pid"]) == ("idle", 123)  # online by its own register; the registry refines it
+    clock.advance(180)
+    assert peer_view(bridge, "cl")["status"] == "idle"
+    clock.advance(1)
+    assert bridge.list_peers()["claude_sessions"][0]["alive"] is True
+    assert peer_view(bridge, "cl")["status"] == "offline"  # no waiter, silent past offline_sec
+    bridge._waiters["cl"] = object()  # its mod long-polls again
+    try:
+        assert peer_view(bridge, "cl")["status"] == "idle"
+    finally:
+        del bridge._waiters["cl"]
+
+
+def test_a_claude_peer_whose_process_is_gone_is_offline_at_once_even_with_a_waiter(make_bridge, tmp_path, monkeypatch):
+    sessions = str(tmp_path / "acct" / "sessions")
+    write_session(sessions, 456, "sess-dead", "999", status="busy")
+    bridge = make_bridge(claude_dirs=[str(tmp_path / "acct")])
+    bridge.register_peer("cl", "claude", "sess-dead", "ws", status="idle")
+    bridge._waiters["cl"] = object()
+    try:
+        view = peer_view(bridge, "cl")
+        assert (view["status"], view["pid"]) == ("offline", None)
+    finally:
+        del bridge._waiters["cl"]
+
+
+def test_a_closed_peer_stays_offline_whatever_else_is_known(bridge):
+    bridge.register_peer("p", "other", "h", "ws")
+    bridge.update_status("p", "offline")  # closed: the status call itself is fresh, and must not count as online
+    bridge._waiters["p"] = object()
+    try:
+        assert peer_view(bridge, "p")["status"] == "offline"
+    finally:
+        del bridge._waiters["p"]
+
+
+@pytest.mark.anyio
+async def test_a_stale_busy_still_degrades_to_idle_while_waits_keep_last_seen_fresh(bridge, clock):
+    bridge.register_peer("agy-x", "antigravity", "agy-x-sess", "/w/x", status="busy")
+    for _ in range(11):  # its relay long-polls for 16 minutes; no hook reports a status meanwhile
+        clock.advance(90)
+        await bridge.wait("agy-x", "agy-x-sess", timeout=0)
+    async with waiting(bridge, ("agy-x", False)):
+        view = peer_view(bridge, "agy-x")
+        assert (view["status"], view["last_seen_at"]) == ("idle", "2026-11-29T08:16:30Z")
+        bridge.update_status("agy-x", "busy")  # a hook reports again: busy is believed again
+        assert peer_view(bridge, "agy-x")["status"] == "busy"
 
 
 # ---------------------------------------------------------------- launches
@@ -1286,7 +2027,7 @@ def test_alive_follows_the_launch_handle_and_the_peer_status(make_bridge, clock)
     bound = bridge.record_launch("agy", "codex", "cx-new", "ws", handle="thread-1", pid=4321)
     unbound = bridge.record_launch("agy", "codex", "cx-new", "ws")  # null handle: alive while the peer is
     assert (bound["alive"], unbound["alive"]) == (True, True)
-    bridge.register_peer("cx-new", "codex", "thread-2", "ws", status="idle")  # the peer rebinds
+    bridge.register_peer("cx-new", "codex", "thread-2", "ws", status="idle", takeover=True)  # the peer rebinds
     alive = {launch["id"]: launch["alive"] for launch in bridge.list_launches()["launches"]}
     assert alive == {bound["id"]: False, unbound["id"]: True}
     clock.advance(181)  # a non-Claude peer with no waiter goes offline
@@ -1767,3 +2508,360 @@ def test_stale_busy_non_claude_peer_with_waiter_degrades_to_idle(bridge, clock):
         assert view["status"] == "idle" and view["waiter_active"] is True
     finally:
         bridge._waiters.pop("agy-x", None)
+
+
+# ------------------------------------------- nack backoff (coordinator decision a) and lease renewal (decision b)
+
+@pytest.mark.anyio
+async def test_a_nacked_delivery_is_held_back_and_no_wait_or_pull_hands_it_out_before_its_time(make_bridge, clock):
+    # Red when: _release stops setting not_before for a nack, or wait / pull stop honouring it. Without the hold a
+    # client that nacks and asks again at once spends all its attempts within a second (WP-A report, Q1).
+    bridge = make_bridge(nack_backoff_sec=2)  # a 2 s first hold keeps the loop below short; the default is 5 s
+    pair(bridge, "a", "b")
+    msg, _ = bridge.send_message("a", "b", "x")
+    await bridge.wait("b", "b-h", timeout=0)
+    d = bridge.nack_message(msg["id"], "b", reason="agentapi is down")["deliveries"][0]
+    assert (d["state"], d["attempts"], d["not_before"]) == ("pending", 1, "2026-11-29T08:00:02Z")
+    pull = {"to": "b", "state": "pending", "mark_delivered": True}
+    for _ in range(2):  # at 08:00:00 and at 08:00:01
+        assert await bridge.wait("b", "b-h", timeout=0) == {"status": "timeout", "messages": []}
+        assert await bridge.wait("b", "b-h", timeout=0, peek=True) == {"status": "timeout", "messages": []}
+        assert bridge.get_messages(**pull)["messages"] == []
+        # the hooks' Stop check asks what a pull would deliver: nothing yet, so no turn is kept going for it
+        assert bridge.get_messages(to="b", state="pending", deliverable=True)["messages"] == []
+        assert [m["id"] for m in bridge.get_messages(to="b", state="pending")["messages"]] == [msg["id"]]  # a plain read
+        assert delivery(bridge, msg["id"])["attempts"] == 1  # nothing claimed it meanwhile
+        clock.advance(1)
+    assert await bridge.wait("b", "b-h", timeout=0, peek=True) == {"status": "pending", "messages": []}
+    assert [m["id"] for m in bridge.get_messages(to="b", state="pending", deliverable=True)["messages"]] == [msg["id"]]
+    again = bridge.get_messages(**pull)["messages"]
+    assert [(m["id"], m["attempts"]) for m in again] == [(msg["id"], 2)]
+    assert again[0]["deliveries"][0]["not_before"] is None  # a claim ends the hold
+
+
+@pytest.mark.anyio
+async def test_the_hold_never_ends_before_the_backoff_when_the_clock_is_between_seconds(make_bridge, clock):
+    bridge = make_bridge(nack_backoff_sec=2)
+    pair(bridge, "a", "b")
+    msg, _ = bridge.send_message("a", "b", "x")
+    await bridge.wait("b", "b-h", timeout=0)
+    clock.advance(0.7)  # stamps have whole seconds: the hold is rounded up, never down
+    assert bridge.nack_message(msg["id"], "b")["deliveries"][0]["not_before"] == "2026-11-29T08:00:03Z"
+
+
+@pytest.mark.anyio
+async def test_only_a_nack_by_the_claimer_itself_is_held_back(make_bridge, clock):
+    # An expired lease already waited its lease out; a peer that took a new handle and a requeue by a person are
+    # not failures of this path. Red when: the hold is applied to every give-back.
+    bridge = make_bridge(lease_sec=60)
+    pair(bridge, "a", "b")
+    msg, _ = bridge.send_message("a", "b", "x")
+    await bridge.wait("b", "b-h", timeout=0)
+    clock.advance(61)
+    bridge.reclaim_expired()
+    assert delivery(bridge, msg["id"])["not_before"] is None
+    await bridge.wait("b", "b-h", timeout=0)
+    bridge.register_peer("b", "other", "b-h2", "/workspace/ws", takeover=True)
+    assert delivery(bridge, msg["id"])["not_before"] is None
+    await bridge.wait("b", "b-h2", timeout=0)
+    assert bridge.nack_message(msg["id"], "b")["deliveries"][0]["not_before"] is not None
+    d = bridge.requeue_message(msg["id"], "b")["deliveries"][0]  # a person asks for it now
+    assert (d["state"], d["attempts"], d["not_before"]) == ("pending", 0, None)
+    assert (await bridge.wait("b", "b-h2", timeout=0))["status"] == "messages"
+
+
+@pytest.mark.anyio
+async def test_a_parked_waiter_gets_a_held_back_message_when_its_time_comes(make_bridge, clock):
+    # Red when: a nack no longer wakes the waiter to time its sleep to the hold (wait: _until_due) and the timer of
+    # _renotify_when_due is gone too. Either one alone is enough here; the next test pins the timer.
+    bridge = make_bridge(nack_backoff_sec=0.2)  # rounded up to the next whole second
+    pair(bridge, "a")
+    bridge.register_peer("b", "other", "b-sess", "ws")
+    msg, _ = bridge.send_message("a", "b", "x")
+    await bridge.wait("b", "b-sess", timeout=0)
+    async with waiting(bridge, ("b", False)) as results:
+        d = bridge.nack_message(msg["id"], "b", reason="not now")["deliveries"][0]
+        assert d["not_before"] == "2026-11-29T08:00:01Z"
+        await anyio.sleep(0.2)
+        assert "b" not in results  # woken to time its sleep, but handed nothing
+        clock.advance(1)
+        with anyio.fail_after(4):
+            await until(lambda: "b" in results, timeout=4)
+    assert [(m["id"], m["attempts"]) for m in results["b"]["messages"]] == [(msg["id"], 2)]
+
+
+@pytest.mark.anyio
+async def test_the_wake_file_of_a_held_back_message_is_written_when_its_time_comes(make_bridge, clock):
+    # Nobody waits: a hook-driven peer learns of the message from its wake file (and a Codex peer from a push), so
+    # the notification is made when the hold is over, not at the nack, when a pull would still find nothing.
+    # Red when: the timer of _renotify_when_due is removed.
+    bridge = make_bridge(nack_backoff_sec=0.2)
+    pair(bridge, "a", "b")
+    msg, _ = bridge.send_message("a", "b", "x")
+    bridge.get_messages(to="b", state="pending", mark_delivered=True)
+    bridge.nack_message(msg["id"], "b", reason="not now")
+    clock.advance(1)
+    await anyio.sleep(0.3)
+    assert read_wake(bridge.settings.wake_dir, "b")["seq"] == 1  # not at the nack
+    with anyio.fail_after(4):
+        await until(lambda: read_wake(bridge.settings.wake_dir, "b")["seq"] == 2, timeout=4)
+    assert read_wake(bridge.settings.wake_dir, "b") == {
+        "seq": 2, "last_message_id": msg["id"], "updated_at": "2026-11-29T08:00:01Z"}
+
+
+@pytest.mark.anyio
+async def test_a_held_back_message_that_was_acked_meanwhile_is_not_announced_again(make_bridge, clock):
+    bridge = make_bridge(nack_backoff_sec=0.2)
+    pair(bridge, "a", "b")
+    msg, _ = bridge.send_message("a", "b", "x")
+    bridge.get_messages(to="b", state="pending", mark_delivered=True)
+    bridge.nack_message(msg["id"], "b")
+    bridge.ack_message(msg["id"], "b")  # e.g. the session had it after all (a duplicate it acks)
+    await anyio.sleep(1.4)
+    assert read_wake(bridge.settings.wake_dir, "b")["seq"] == 1
+
+
+@pytest.mark.anyio
+async def test_a_held_back_message_of_a_routed_target_reaches_the_gateway_when_its_time_comes(make_bridge, clock):
+    bridge = make_bridge(nack_backoff_sec=0.2)
+    pair(bridge, "agy")
+    claude(bridge, "cb", HIGH)
+    claude(bridge, "gw", HIGH, role="gateway")
+    msg, _ = bridge.send_message("agy", "cb", "x")
+    assert (await bridge.wait("cb", "cb-sess", timeout=0, relay=True))["status"] == "messages"  # no gateway yet
+    async with waiting(bridge, ("gw", "only")) as results:
+        bridge.nack_message(msg["id"], "cb", reason="prompt refused")
+        await anyio.sleep(0.2)
+        assert "gw" not in results
+        clock.advance(1)
+        with anyio.fail_after(4):
+            await until(lambda: "gw" in results, timeout=4)
+    assert [(f["peer"], f["message"]["id"]) for f in results["gw"]["relay"]] == [("cb", msg["id"])]
+
+
+@pytest.mark.anyio
+async def test_renew_moves_the_lease_of_a_claim_and_counts_no_attempt(make_bridge, clock):
+    # Red when: renew_message stops moving lease_until: a message appended to a busy Claude session would be
+    # handed out again every lease, and after max_attempts leases become a dead letter while it sits in the session.
+    bridge = make_bridge(lease_sec=300)
+    pair(bridge, "a", "b")
+    msg, _ = bridge.send_message("a", "b", "x")
+    await bridge.wait("b", "b-h", timeout=0)
+    clock.advance(200)
+    sub = bridge.subscribe()
+    d = bridge.renew_message(msg["id"], "b", lease_sec=3600)["deliveries"][0]
+    assert (d["state"], d["attempts"], d["claimed_by"], d["delivered_at"], d["lease_until"]) == (
+        "delivered", 1, "b-h", "2026-11-29T08:00:00Z", "2026-11-29T09:03:20Z")
+    assert await next_event(sub) == {"event": "message_delivered", "data": {
+        "id": msg["id"], "peer": "b", "delivered_at": "2026-11-29T08:00:00Z",
+        "lease_until": "2026-11-29T09:03:20Z", "attempts": 1}}
+    clock.advance(600)
+    assert bridge.reclaim_expired() == 0  # the first lease would have run out long ago
+    # a renewal never shortens a lease, and its length is kept within 30..3600 s like a claim's
+    assert bridge.renew_message(msg["id"], "b", lease_sec=30)["deliveries"][0]["lease_until"] == "2026-11-29T09:03:20Z"
+    assert bridge.renew_message(msg["id"], "b")["deliveries"][0]["lease_until"] == "2026-11-29T09:03:20Z"
+    assert sub._queue.empty()
+    assert bridge.renew_message(msg["id"], "b", lease_sec=99999)["deliveries"][0]["lease_until"] == "2026-11-29T09:13:20Z"
+    sub.close()
+    clock.advance(3601)
+    assert bridge.reclaim_expired() == 1  # a renewed lease still ends
+    assert delivery(bridge, msg["id"])["state"] == "pending"
+
+
+@pytest.mark.anyio
+async def test_renew_checks_its_arguments_and_leaves_what_is_not_claimed_alone(make_bridge, clock):
+    bridge = make_bridge(max_attempts=1)
+    pair(bridge, "a", "b")
+    msg, _ = bridge.send_message("a", "b", "x")
+    with pytest.raises(BridgeError) as err:
+        bridge.renew_message("msg_000000000000", "b")
+    assert_error(err, "message_not_found", 404)
+    with pytest.raises(BridgeError) as err:
+        bridge.renew_message(msg["id"], "stranger")
+    assert_error(err, "invalid_argument", 400)
+    for bad in ("long", float("nan"), True):
+        with pytest.raises(BridgeError) as err:
+            bridge.renew_message(msg["id"], "b", lease_sec=bad)
+        assert_error(err, "invalid_argument", 400)
+    pending = bridge.renew_message(msg["id"], "b", lease_sec=600)["deliveries"][0]
+    assert (pending["state"], pending["lease_until"]) == ("pending", None)  # nothing claimed: no lease to move
+    await bridge.wait("b", "b-h", timeout=0)
+    bridge.nack_message(msg["id"], "b")  # max_attempts is 1: dead
+    dead = bridge.renew_message(msg["id"], "b", lease_sec=600)["deliveries"][0]
+    assert (dead["state"], dead["lease_until"]) == ("dead", None)
+    bridge.ack_message(msg["id"], "b")
+    acked = bridge.renew_message(msg["id"], "b", lease_sec=600)["deliveries"][0]
+    assert (acked["state"], acked["lease_until"]) == ("acked", None)
+
+
+def test_renew_counts_as_a_sign_of_life_of_the_recipient(bridge, clock):
+    pair(bridge, "a", "b")
+    msg, _ = bridge.send_message("a", "b", "x")
+    bridge.get_messages(to="b", state="pending", mark_delivered=True)
+    clock.advance(100)
+    bridge.renew_message(msg["id"], "b")
+    assert peer_view(bridge, "b")["last_seen_at"] == "2026-11-29T08:01:40Z"
+
+
+# ------------------------------------- review fixes: backoff schedule, gateway expiry, fresh, stale claims (1-11)
+
+@pytest.mark.anyio
+async def test_the_backoff_schedule_is_5_15_45_120_300_and_then_stays_at_300(make_bridge, clock):
+    # Red when: _backoff_seconds goes back to doubling from 2 s capped at 60 s: a fault of a minute would use up
+    # every attempt (review item 2).
+    bridge = make_bridge(max_attempts=10)
+    pair(bridge, "a", "b")
+    msg, _ = bridge.send_message("a", "b", "x")
+    held = []
+    for _ in range(7):
+        assert (await bridge.wait("b", "b-h", timeout=0))["status"] == "messages"
+        not_before = bridge.nack_message(msg["id"], "b")["deliveries"][0]["not_before"]
+        held.append((service._parse_stamp(not_before) - clock()).total_seconds())
+        clock.advance(held[-1])
+    assert held == [5, 15, 45, 120, 300, 300, 300]
+
+
+def test_a_delivery_is_dead_only_after_eight_failures_which_span_about_twenty_minutes(make_bridge, tmp_path):
+    # Red when: max_attempts goes back to 5 (a 5-minute outage of a target would kill the message).
+    loaded = config.load_settings({"AGENT_BRIDGE_DB": str(tmp_path / "b.db")})
+    bridge = make_bridge()
+    assert (loaded.max_attempts, bridge.settings.max_attempts) == (8, 8)
+    # failures 1..7 are held back, the 8th is dead: seven holds
+    assert sum(bridge._backoff_seconds(n) for n in range(1, 8)) >= 18 * 60
+
+
+@pytest.mark.anyio
+async def test_a_gateway_whose_lease_ran_out_is_blocked_for_that_target(make_bridge, clock):
+    # Red when: reclaim_expired stops blocking (gateway, target) for a "gw:" claim: the same dead gateway would be
+    # picked again for every redelivery, each costing a whole lease (review item 3).
+    bridge = make_bridge(lease_sec=60, relay_block_sec=600)
+    pair(bridge, "agy")
+    claude(bridge, "cb", HIGH)
+    claude(bridge, "gw", HIGH, role="gateway")
+    msg, _ = bridge.send_message("agy", "cb", "x")
+    first = await bridge.wait("gw", "gw-sess", timeout=0, relay="only")
+    assert [f["message"]["id"] for f in first["relay"]] == [msg["id"]]
+    clock.advance(61)
+    assert bridge.reclaim_expired() == 1
+    async with waiting(bridge, ("gw", "only"), ("cb", True)) as results:
+        assert bridge._route_for("cb") is None  # blocked: the target takes it itself
+        await until(lambda: "cb" in results)
+    assert [(m["id"], m["attempts"]) for m in results["cb"]["messages"]] == [(msg["id"], 2)]
+
+
+@pytest.mark.anyio
+async def test_a_target_lease_that_ran_out_does_not_block_any_gateway(make_bridge, clock):
+    bridge = make_bridge(lease_sec=60)
+    pair(bridge, "agy")
+    claude(bridge, "cb", HIGH)
+    claude(bridge, "gw", HIGH, role="gateway")
+    msg, _ = bridge.send_message("agy", "cb", "x")
+    await bridge.wait("cb", "cb-sess", timeout=0, relay=True)  # no gateway waits yet: self-injected
+    clock.advance(61)
+    assert bridge.reclaim_expired() == 1
+    assert bridge._relay_blocks == {}
+
+
+@pytest.mark.anyio
+async def test_a_fresh_registration_gives_back_what_the_same_handle_claimed_before(bridge):
+    # Red when: `fresh` is ignored. A new process of a session has the same handle as the one that died, so the
+    # rebind rule never fires and the dead process's claims sat out their whole lease (review item 4).
+    pair(bridge, "a")
+    bridge.register_peer("b", "claude", "b-sess", "ws")
+    msg, _ = bridge.send_message("a", "b", "x")
+    await bridge.wait("b", "b-sess", timeout=0)
+    bridge.register_peer("b", "claude", "b-sess", "ws")  # the same process asks again: the claim stays
+    assert delivery(bridge, msg["id"])["state"] == "delivered"
+    bridge.register_peer("b", "claude", "b-sess", "ws", fresh=True)
+    d = delivery(bridge, msg["id"])
+    assert (d["state"], d["attempts"], d["last_error"], d["claimed_by"]) == ("pending", 1, None, None)
+    assert (await bridge.wait("b", "b-sess", timeout=0))["messages"][0]["attempts"] == 2
+
+
+def test_fresh_must_be_a_boolean(bridge):
+    with pytest.raises(BridgeError) as err:
+        bridge.register_peer("b", "claude", "b-sess", "ws", fresh="yes")
+    assert_error(err, "invalid_argument", 400)
+
+
+@pytest.mark.anyio
+async def test_a_claude_holder_without_a_waiter_does_not_hold_its_name(make_bridge, clock):
+    # Red when: the 409 check goes back to "not offline" for Claude holders: a session that exited keeps its name
+    # for offline_sec (review item 6). A Claude mod long-polls for as long as it lives.
+    bridge = make_bridge(offline_sec=180)
+    bridge.register_peer("p", "claude", "h1", "ws", status="idle")
+    assert bridge.register_peer("p", "claude", "p-sess", "ws")["handle"] == "p-sess"  # h1 never waited: gone
+    async with waiting(bridge, ("p", False)):
+        with pytest.raises(BridgeError) as info:
+            bridge.register_peer("p", "claude", "h3", "ws")
+        assert_error(info, "peer_name_taken", 409)
+    # another runtime is online while it was heard from within the window, waiter or not
+    bridge.register_peer("q", "other", "h1", "ws", status="idle")
+    with pytest.raises(BridgeError) as info:
+        bridge.register_peer("q", "other", "h2", "ws")
+    assert_error(info, "peer_name_taken", 409)
+
+
+def test_a_late_ack_nack_or_renew_of_an_earlier_claim_is_a_no_op_with_a_reason(make_bridge, clock):
+    # Red when: `attempt` is ignored: the late nack of claim 1 would undo claim 2 (review item 7).
+    bridge = make_bridge(lease_sec=60)
+    pair(bridge, "a", "b")
+    msg, _ = bridge.send_message("a", "b", "x")
+    bridge.get_messages(to="b", mark_delivered=True)  # claim 1
+    bridge.nack_message(msg["id"], "b", attempt=1, reason="first")
+    clock.advance(10)
+    bridge.get_messages(to="b", mark_delivered=True)  # claim 2
+    assert delivery(bridge, msg["id"])["attempts"] == 2
+    for late in (lambda: bridge.nack_message(msg["id"], "b", attempt=1, reason="late"),
+                 lambda: bridge.renew_message(msg["id"], "b", attempt=1, lease_sec=3600),
+                 lambda: bridge.ack_message(msg["id"], "b", attempt=1)):
+        view = late()
+        assert view["deliveries"][0]["state"] == "delivered", view
+        assert "attempt 1" in view["ignored"] and "2" in view["ignored"]
+        assert view["deliveries"][0]["lease_until"] == "2026-11-29T08:01:10Z"  # not renewed
+    assert "ignored" not in bridge.renew_message(msg["id"], "b", attempt=2, lease_sec=3600)
+    assert delivery(bridge, msg["id"])["lease_until"] == "2026-11-29T09:00:10Z"
+    assert delivery(bridge, msg["id"])["last_error"] is None
+    assert bridge.ack_message(msg["id"], "b", attempt=2)["deliveries"][0]["state"] == "acked"
+
+
+def test_attempt_must_be_a_non_negative_integer(bridge):
+    pair(bridge, "a", "b")
+    msg, _ = bridge.send_message("a", "b", "x")
+    for call in (bridge.ack_message, bridge.nack_message, bridge.renew_message):
+        for bad in ("1", 1.5, True, -1):
+            with pytest.raises(BridgeError) as err:
+                call(msg["id"], "b", attempt=bad)
+            assert_error(err, "invalid_argument", 400)
+
+
+@pytest.mark.anyio
+async def test_a_stale_gateway_nack_neither_gives_back_the_claim_nor_blocks_the_gateway(make_bridge, clock):
+    # Red when: _block_relay runs before the claimed_by / attempt check: a late nack from a gateway whose lease had
+    # run out would block it for a target it did not fail to reach (review item 7, the ordering).
+    bridge = make_bridge(lease_sec=60)
+    pair(bridge, "agy")
+    claude(bridge, "cb", HIGH)
+    claude(bridge, "gw", HIGH, role="gateway")
+    msg, _ = bridge.send_message("agy", "cb", "x")
+    await bridge.wait("gw", "gw-sess", timeout=0, relay="only")
+    clock.advance(61)
+    bridge.reclaim_expired()  # the gateway lost the claim (and is blocked by item 3; forget that block here)
+    bridge._relay_blocks.clear()
+    await bridge.wait("cb", "cb-sess", timeout=0, relay=True)  # cb claims it itself: attempt 2
+    view = bridge.nack_message(msg["id"], "cb", relay="gw", attempt=1, reason="late")  # the old gateway's nack
+    assert view["deliveries"][0]["state"] == "delivered" and bridge._relay_blocks == {}
+    view = bridge.nack_message(msg["id"], "cb", relay="gw", reason="no attempt given")  # claimed_by is cb, not gw
+    assert view["deliveries"][0]["state"] == "delivered" and bridge._relay_blocks == {}
+
+
+def test_an_offline_report_of_a_handle_that_no_longer_holds_the_name_changes_nothing(bridge):
+    # Red when: update_status treats the stale handle as a rebind: a session that exited after another had taken its
+    # name over would close the live session's name, and take it back for itself (review item 6, client side).
+    bridge.register_peer("p", "claude", "h1", "ws")
+    bridge.register_peer("p", "claude", "h2", "ws", takeover=True)
+    view = bridge.update_status("p", "offline", handle="h1")
+    assert (view["handle"], view["closed"]) == ("h2", False)
+    assert (peer_view(bridge, "p")["handle"], peer_view(bridge, "p")["closed"]) == ("h2", False)
+    assert bridge.update_status("p", "offline", handle="h2")["closed"] is True  # its own: closes
+    assert bridge.register_peer("p", "claude", "h3", "ws")["handle"] == "h3"  # and the name is free at once

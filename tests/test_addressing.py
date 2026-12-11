@@ -1,8 +1,11 @@
 """Addressing (W1 item 2): how `to` resolves to a peer; broadcasts skip closed peers (W1 addressing follow-up);
 derived peer names (W1 item 4): two sessions in one folder get two names, the same session keeps its name, an
-explicit name still rebinds. Service level first, then the HTTP answers the hooks and the MCP tool see."""
+explicit name is refused while another session holds it online. Service level first, then the HTTP answers the hooks
+and the MCP tool see."""
 
 from __future__ import annotations
+
+import json
 
 import pytest
 
@@ -138,10 +141,17 @@ def test_a_derived_name_is_free_again_once_its_holder_is_offline(bridge):
     assert reg(bridge, "codex-app", SESSION_2, derived=True)["peer"] == "codex-app"
 
 
-def test_an_explicit_name_still_rebinds_to_the_newer_handle(bridge):
+def test_an_explicit_name_held_online_is_refused_and_rebinds_only_on_takeover_or_once_the_holder_is_offline(
+        bridge, clock):
     reg(bridge, "codex-app", SESSION_1)
-    view = reg(bridge, "codex-app", SESSION_2)  # no derived flag: the rebind rule of spec section 4
+    with pytest.raises(BridgeError) as info:
+        reg(bridge, "codex-app", SESSION_2)  # no derived flag, an online holder: never rebound silently
+    assert (info.value.code, info.value.status) == ("peer_name_taken", 409)
+    assert json.loads(info.value.detail) == {"holder_handle": SESSION_1, "status": "idle"}
+    view = reg(bridge, "codex-app", SESSION_2, takeover=True)
     assert view["peer"] == "codex-app" and view["handle"] == SESSION_2
+    clock.advance(bridge.settings.offline_sec + 1)  # the holder went silent: the name is free again
+    assert reg(bridge, "codex-app", SESSION_1)["handle"] == SESSION_1
 
 
 def test_a_derived_name_held_by_an_offline_peer_is_taken_over(bridge):

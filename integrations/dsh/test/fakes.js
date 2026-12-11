@@ -97,6 +97,8 @@ export function createFakeCtx({ services = {} } = {}) {
     if (announce) ctx.emit('agent/created', { agent, source: 'startup' })
     return agent
   }
+  /** The agent leaves the registry without its `agent/disposed` event having reached the plugin yet. */
+  ctx.removeAgent = (agent) => { live.delete(agent.id) }
   ctx.setStatus = (agent, status) => {
     agent.status = status
     ctx.emit('agent/status', { agent, status })
@@ -111,7 +113,8 @@ export async function startFakeBridge({ launcher = true, waitHoldMs = 300 } = {}
   const holders = new Map() // peer -> { resolve } for the active long-poll
   const launches = [] // queued launch requests
   const launchHolders = []
-  const log = { requests: [], registers: [], statuses: [], acks: [], launchResults: [], launcherWaits: [] }
+  const log = { requests: [], registers: [], statuses: [], acks: [], nacks: [], launchResults: [], launcherWaits: [] }
+  const taken = new Set() // names an explicit (non-derived) registration is refused for: 409 peer_name_taken
   const forced = new Map() // peer -> status to answer on the next wait ('superseded' | 'peer_not_registered')
   const finalNames = new Map() // derived name asked -> the name answered (the real Bridge suffixes a taken default)
 
@@ -131,10 +134,13 @@ export async function startFakeBridge({ launcher = true, waitHoldMs = 300 } = {}
     try {
       if (req.method === 'POST' && url.pathname === '/api/peers/register') {
         const asked = body.peer
+        log.registers.push({ ...body })
+        if (!body.derived && taken.has(asked)) {
+          return send(409, { error: 'peer_name_taken', detail: JSON.stringify({ holder_handle: 'other', status: 'busy' }) })
+        }
         const peer = (body.derived && finalNames.get(asked)) || asked
         peers.set(peer, { handle: body.handle, status: body.status, workspace: body.workspace, runtime: body.runtime, meta: body.meta })
         if (!queues.has(peer)) queues.set(peer, [])
-        log.registers.push({ ...body })
         return send(200, { ...body, peer })
       }
       const statusMatch = /^\/api\/peers\/([^/]+)\/status$/.exec(url.pathname)
@@ -188,6 +194,11 @@ export async function startFakeBridge({ launcher = true, waitHoldMs = 300 } = {}
         log.acks.push({ id: decodeURIComponent(ackMatch[1]), peer: body.peer })
         return send(200, { ok: true })
       }
+      const nackMatch = /^\/api\/messages\/([^/]+)\/nack$/.exec(url.pathname)
+      if (req.method === 'POST' && nackMatch) {
+        log.nacks.push({ id: decodeURIComponent(nackMatch[1]), peer: body.peer, reason: body.reason, attempt: body.attempt })
+        return send(200, { ok: true })
+      }
       if (req.method === 'GET' && url.pathname === '/api/dsh/launcher/wait') {
         if (!launcher) return send(404, { detail: 'Not Found' })
         log.launcherWaits.push({ host: url.searchParams.get('host') })
@@ -229,6 +240,19 @@ export async function startFakeBridge({ launcher = true, waitHoldMs = 300 } = {}
       queues.set(message.to, queue)
       queue.push({ reply_to: null, ...message })
       deliverWaiting(message.to)
+    },
+    /** Refuse explicit (non-derived) registrations of `name` with 409 peer_name_taken, as the Bridge does for an online holder. */
+    takeName(name) {
+      taken.add(name)
+    },
+    /** Queue several Bridge messages for a peer at once (they arrive in one wait answer). */
+    sendBatch(messages) {
+      for (const message of messages) {
+        const queue = queues.get(message.to) ?? []
+        queues.set(message.to, queue)
+        queue.push({ reply_to: null, ...message })
+      }
+      deliverWaiting(messages[0].to)
     },
     /** Answer a derived registration of `asked` with `final` (as the Bridge does when the default name is taken). */
     finalName(asked, final) {

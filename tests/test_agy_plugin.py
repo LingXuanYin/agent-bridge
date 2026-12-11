@@ -27,7 +27,16 @@ PYTHON = sys.executable
 PEER = "agy-test"
 CONV = "conv-main"
 EVENTS = ("SessionStart", "PreInvocation", "Stop")
+HOOK_STATE = {}  # the hook-state folder of the running test (set by the autouse fixture below)
 CJK = r"[\u3000-\u303f\u4e00-\u9fff\uff00-\uffef]"  # CJK ideographs, CJK punctuation, fullwidth forms
+
+
+@pytest.fixture(autouse=True)
+def hook_state_dir(tmp_path):
+    """Each test gets its own hook-state folder, so no run touches ~/.agent-bridge/hook-state."""
+    HOOK_STATE["dir"] = str(tmp_path / "hook-state")
+    yield
+    HOOK_STATE.clear()
 
 
 def run_hook(event, workspace, base_url, conv=CONV, env_extra=None, **fields):
@@ -45,7 +54,8 @@ def run_hook(event, workspace, base_url, conv=CONV, env_extra=None, **fields):
     payload |= fields
     # A bare environment on purpose: the hook must not depend on what the shell exports (proxies, SSL, ...).
     # The language is pinned, so the same assertions hold on an English runner and on a Chinese machine.
-    env = {"PATH": os.environ.get("PATH", ""), "AGENT_BRIDGE_URL": base_url, "AGENT_BRIDGE_LANG": "zh"}
+    env = {"PATH": os.environ.get("PATH", ""), "AGENT_BRIDGE_URL": base_url, "AGENT_BRIDGE_LANG": "zh",
+           "AGENT_BRIDGE_HOOK_STATE_DIR": HOOK_STATE["dir"]}
     if env_extra:
         env.update(env_extra)
     return subprocess.run([PYTHON, str(HOOK), event], input=json.dumps(payload).encode("utf-8"),
@@ -62,12 +72,18 @@ def injected_text(data: dict) -> str:
     return data["injectSteps"][0]["systemMessage"]["systemMessage"]
 
 
+def go_offline(client, peer) -> None:
+    client.post(f"/api/peers/{peer}/status", json={"status": "offline"}).raise_for_status()
+
+
 def send(client, to, body="hello", summary=None) -> str:
-    """A message to `to`. The Bridge refuses a name nobody holds, so an unknown name first gets an idle peer
-    (a different handle: the hook's own conversation is not this one)."""
+    """A message to `to`. The Bridge refuses a name nobody holds, so an unknown name first gets a placeholder peer
+    (a different handle: the hook's own conversation is not this one). The placeholder is offline: an online holder
+    would refuse the hook's conversation the name (409 peer_name_taken), which is its own tests' business."""
     if not any(p["peer"] == to for p in client.get("/api/peers").json()["peers"]):
         client.post("/api/peers/register", json={"peer": to, "runtime": "antigravity", "handle": "conv-earlier",
                                                  "workspace": "elsewhere", "status": "idle"}).raise_for_status()
+        go_offline(client, to)
     fields = {"from": "human", "to": to, "body": body}
     if summary is not None:
         fields["summary"] = summary
@@ -107,22 +123,24 @@ def workspace(tmp_path) -> Path:
     return ws
 
 
-def test_session_start_registers_injects_nested_and_auto_acks(live, workspace):
+def test_session_start_registers_injects_nested_and_leaves_the_ack_to_the_next_call(live, workspace):
     with live.client() as client:
         msg_id = send(client, PEER, "请看 spec 第 6 节", summary="review spec")
         text = injected_text(hook_json(run_hook("SessionStart", workspace, live.base_url)))
         assert msg_id in text and "请看 spec 第 6 节" in text and "ack_message" not in text
         row = peer_row(client)
         assert (row["handle"], row["status"], row["runtime"]) == (CONV, "busy", "antigravity")
-        assert delivery_state(client, msg_id) == "acked"
+        assert delivery_state(client, msg_id) == "delivered"  # leased, not acked: the host may not have shown it
 
 
-def test_pre_invocation_injects_a_message_and_auto_acks(live, workspace):
+def test_pre_invocation_injects_a_message_and_the_next_call_acks_it(live, workspace):
     with live.client() as client:
         msg_id = send(client, PEER, "这是一条消息")
         text = injected_text(hook_json(run_hook("PreInvocation", workspace, live.base_url)))
         assert msg_id in text and "来自 human" in text and "kind" not in text
-        assert delivery_state(client, msg_id) == "acked" and peer_row(client)["status"] == "busy"
+        assert delivery_state(client, msg_id) == "delivered" and peer_row(client)["status"] == "busy"
+        assert hook_json(run_hook("PreInvocation", workspace, live.base_url)) == {}
+        assert delivery_state(client, msg_id) == "acked"
 
 
 def test_pre_invocation_injects_english_text_when_the_language_is_en(live, workspace):
@@ -135,7 +153,7 @@ def test_pre_invocation_injects_english_text_when_the_language_is_en(live, works
         assert f"send_message(from_peer='{PEER}', to=<from>, body=..., reply_to=<id>)" in text
         assert "do not just say \"received\"" in text
         assert not re.search(CJK, text)
-        assert delivery_state(client, msg_id) == "acked"
+        assert delivery_state(client, msg_id) == "delivered"
 
 
 @pytest.mark.parametrize("env_value, locale_name, windows_ui, expected", [
@@ -178,6 +196,8 @@ def test_stop_continues_for_a_pending_message_and_the_next_invocation_shows_it(l
         step = hook_json(run_hook("PreInvocation", workspace, live.base_url))["injectSteps"][0]["systemMessage"]
         assert msg_id in step["systemMessage"]
         assert "metadata" not in step  # agy CLI drops PreInvocation injectSteps when systemMessage.metadata is set
+        assert delivery_state(client, msg_id) == "delivered"
+        hook_json(run_hook("Stop", workspace, live.base_url))  # the turn ended: the injection is confirmed
         assert delivery_state(client, msg_id) == "acked"
 
 
@@ -238,7 +258,7 @@ def test_relay_delivers_app_messages_with_agentapi_and_acks_only_on_success(live
             time.sleep(0.1)
         worker.stopped.set()
         assert delivery_state(client, good) == "acked"
-        assert delivery_state(client, bad) == "delivered"  # agentapi failed: taken but not acked
+        assert delivery_state(client, bad) != "acked"  # agentapi failed: nacked (pending again) or, on an older Bridge, left delivered
     cmd = sent[0]
     assert cmd[:4] == ["agentapi-exe", "agentapi", "send-message", "--title=⇄ human"]
     assert cmd[4] == CONV and cmd[5].startswith(f"[agent-bridge] human · {good}")
@@ -451,25 +471,52 @@ def test_stop_never_continues_on_a_guard(live, workspace, guard):
         assert delivery_state(client, msg_id) == "pending"
 
 
-@pytest.mark.parametrize("event", EVENTS)
-def test_subagent_cannot_take_over_a_busy_peer(live, workspace, event):
+@pytest.mark.parametrize("event", ["SessionStart", "PreInvocation"])
+def test_a_conversation_meeting_a_busy_holder_of_its_name_gets_a_suffixed_name_and_a_notice(live, workspace, event):
+    """Another conversation that is busy holds the explicit name: it is not hijacked (the message stays with the
+    holder), and the newcomer is no longer silent: it registers under a suffix and is told so."""
+    with live.client() as client:
+        register_peer(client, "conv-parent", "busy")
+        msg_id = send(client, PEER, "for the parent only")
+        text = injected_text(hook_json(run_hook(event, workspace, live.base_url, conv="conv-sub")))
+        row = peer_row(client)
+        assert (row["handle"], row["status"]) == ("conv-parent", "busy")
+        assert delivery_state(client, msg_id) == "pending"
+        mine = next(p for p in client.get("/api/peers").json()["peers"] if p["handle"] == "conv-sub")
+        assert mine["peer"].startswith(PEER + "-") and mine["peer"] in text
+        assert hook_json(run_hook(event, workspace, live.base_url, conv="conv-sub")) == {}  # said once
+
+
+@pytest.mark.parametrize("event", ["Stop"])
+def test_a_stop_of_a_conversation_meeting_a_busy_holder_leaves_the_holder_alone(live, workspace, event):
     with live.client() as client:
         register_peer(client, "conv-parent", "busy")
         msg_id = send(client, PEER, "for the parent only")
         assert hook_json(run_hook(event, workspace, live.base_url, conv="conv-sub")) == {}
-        row = peer_row(client)
-        assert (row["handle"], row["status"]) == ("conv-parent", "busy")
-        assert delivery_state(client, msg_id) == "pending"
+        assert (peer_row(client)["handle"], delivery_state(client, msg_id)) == ("conv-parent", "pending")
 
 
-def test_idle_peer_is_rebound_by_a_new_conversation(live, workspace):
+def test_an_offline_peer_is_rebound_by_a_new_conversation(live, workspace):
     with live.client() as client:
         register_peer(client, "conv-old", "idle")
+        go_offline(client, PEER)
         msg_id = send(client, PEER, "for whoever starts next")
         text = injected_text(hook_json(run_hook("SessionStart", workspace, live.base_url, conv="conv-new")))
         assert msg_id in text
         row = peer_row(client)
         assert (row["handle"], row["status"]) == ("conv-new", "busy")
+
+
+def test_an_online_idle_holder_keeps_its_name_and_the_new_conversation_is_told_so(live, workspace):
+    """The Bridge refuses to move a name from an online holder (409 peer_name_taken). The hook falls back to a
+    suffixed name and says so, instead of stealing the name or going quiet."""
+    with live.client() as client:
+        register_peer(client, "conv-old", "idle")
+        msg_id = send(client, PEER, "for the old conversation")
+        text = injected_text(hook_json(run_hook("SessionStart", workspace, live.base_url, conv="conv-new")))
+        assert peer_row(client)["handle"] == "conv-old" and delivery_state(client, msg_id) == "pending"
+        mine = next(p for p in client.get("/api/peers").json()["peers"] if p["handle"] == "conv-new")
+        assert mine["peer"].startswith(PEER + "-") and mine["peer"] in text
 
 
 @pytest.mark.parametrize(("event", "seconds"), [("SessionStart", 2.5), ("PreInvocation", 1.0), ("Stop", 1.0)])
@@ -533,7 +580,7 @@ def test_wake_wait_default_dir_is_the_home_folder_unless_overridden(monkeypatch,
 def test_plugin_files_have_the_documented_shapes():
     manifest = json.loads((PLUGIN / "plugin.json").read_text(encoding="utf-8"))
     assert {key: manifest[key] for key in ("name", "version", "license")} == {
-        "name": "agent-bridge", "version": "0.1.10", "license": "MIT"}
+        "name": "agent-bridge", "version": "0.2.0", "license": "MIT"}
     assert manifest["description"]
     mcp = json.loads((PLUGIN / "mcp_config.json").read_text(encoding="utf-8"))
     assert mcp == {"mcpServers": {"agent-bridge": {"url": "http://127.0.0.1:7788/mcp"}}}
@@ -547,11 +594,13 @@ def test_plugin_files_have_the_documented_shapes():
         assert needle.encode() in rules
 
 
-def test_injection_stays_under_6000_chars_and_acks_every_message(live, workspace):
+def test_injection_stays_under_6000_chars_and_the_next_call_acks_every_message(live, workspace):
     with live.client() as client:
         ids = [send(client, PEER, "长正文 " * 500, summary=f"part {i}") for i in range(10)]
         text = injected_text(hook_json(run_hook("PreInvocation", workspace, live.base_url)))
         assert len(text) <= 6000 and all(msg_id in text for msg_id in ids)
+        assert all(delivery_state(client, msg_id) == "delivered" for msg_id in ids)
+        hook_json(run_hook("PreInvocation", workspace, live.base_url))
         assert all(delivery_state(client, msg_id) == "acked" for msg_id in ids)
 
 

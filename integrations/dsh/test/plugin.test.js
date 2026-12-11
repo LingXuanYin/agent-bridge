@@ -193,18 +193,147 @@ describe('plugin', () => {
     assert.deepEqual(bridge.log.acks[0], { id: 'msg_42', peer: PEER_A })
   })
 
-  it('stops the wait loop when the Bridge reports the handle superseded', async () => {
+  it('does not stop for good when the Bridge reports the handle superseded: it backs off, registers again and keeps delivering', async () => {
     await setup()
     const agent = ctx.addAgent({ id: SESSION_A, cwd: '/tmp', status: 'running' })
     await waitFor(() => bridge.log.requests.some((r) => r.wait))
     bridge.force(PEER_A, 'superseded')
-    await new Promise((resolve) => setTimeout(resolve, 200))
-    const waitsAfter = bridge.log.requests.filter((r) => r.wait).length
-    await new Promise((resolve) => setTimeout(resolve, 400))
-    assert.equal(bridge.log.requests.filter((r) => r.wait).length, waitsAfter, 'loop kept polling after superseded')
-    bridge.send({ id: 'msg_late', from: 'x', to: PEER_A, body: 'nobody should take this' })
-    await new Promise((resolve) => setTimeout(resolve, 150))
-    assert.equal(agent.followups.length, 0)
+    await waitFor(() => bridge.log.registers.length === 2, { timeoutMs: 4000, message: 'no re-registration after superseded' })
+    assert.equal(bridge.log.registers[1].derived, true, 'a default name is registered derived again')
+    bridge.send({ id: 'msg_late', from: 'x', to: PEER_A, body: 'still delivered after the takeover' })
+    await waitFor(() => agent.followups.length === 1, { timeoutMs: 4000, message: 'no delivery after superseded' })
+    await waitFor(() => bridge.log.acks.length === 1)
+  })
+
+  it('does not take a launched name back after it was superseded: the re-registration asks for a derived name', async () => {
+    const cwd = tempDirectory()
+    directories.push(cwd)
+    await setup()
+    bridge.queueLaunch({ request_id: 'req_s', opened_by: 'agy-lead', peer: 'agy-web', cwd, model: null })
+    await waitFor(() => bridge.log.launchResults.length === 1, { timeoutMs: 5000, message: 'no launch result' })
+    await waitFor(() => bridge.log.requests.some((r) => r.path === '/api/peers/agy-web/wait'))
+    bridge.finalName('agy-web', 'agy-web-9988')
+    bridge.force('agy-web', 'superseded')
+    await waitFor(() => bridge.log.registers.length === 2, { timeoutMs: 4000, message: 'no re-registration' })
+    assert.equal(bridge.log.registers[0].derived, undefined)
+    assert.equal(bridge.log.registers[1].peer, 'agy-web')
+    assert.equal(bridge.log.registers[1].derived, true)
+    await waitFor(() => bridge.log.requests.some((r) => r.path === '/api/peers/agy-web-9988/wait'), { message: 'not waiting under the final name' })
+  })
+
+  it('answers a refused explicit name (409 peer_name_taken) with a warning and a suffixed re-registration', async () => {
+    const cwd = tempDirectory()
+    directories.push(cwd)
+    await setup()
+    bridge.queueLaunch({ request_id: 'req_t', opened_by: 'agy-lead', peer: 'agy-web', cwd, model: null })
+    await waitFor(() => bridge.log.launchResults.length === 1, { timeoutMs: 5000, message: 'no launch result' })
+    await waitFor(() => bridge.log.requests.some((r) => r.path === '/api/peers/agy-web/wait'))
+    bridge.takeName('agy-web') // someone else holds it now
+    bridge.finalName('agy-web', 'agy-web-9988')
+    bridge.force('agy-web', 'peer_not_registered') // the Bridge forgot the peer: an explicit registration follows
+    await waitFor(() => bridge.log.registers.length === 3, { timeoutMs: 4000, message: 'no derived re-registration after 409' })
+    assert.deepEqual(bridge.log.registers.slice(1).map((r) => [r.peer, r.derived]), [['agy-web', undefined], ['agy-web', true]])
+    assert.ok(ctx.logs.some((l) => l.level === 'warn' && /agy-web/.test(l.message) && /suffix/.test(l.message)), 'no warning logged')
+    await waitFor(() => bridge.log.requests.some((r) => r.path === '/api/peers/agy-web-9988/wait'), { message: 'not waiting under the final name' })
+  })
+
+  it('fails a launch whose requested name is taken, instead of silently opening a session under another name', async () => {
+    const cwd = tempDirectory()
+    directories.push(cwd)
+    await setup()
+    bridge.takeName('agy-web')
+    bridge.queueLaunch({ request_id: 'req_x', opened_by: 'agy-lead', peer: 'agy-web', cwd, model: null })
+    await waitFor(() => bridge.log.launchResults.length === 1, { timeoutMs: 5000, message: 'no launch result' })
+    assert.equal(bridge.log.launchResults[0].ok, false)
+    assert.deepEqual(bridge.log.registers.map((r) => r.derived), [undefined])
+  })
+
+  it('nacks a message whose follow-up throws, and does not ack it', async () => {
+    await setup()
+    const agent = ctx.addAgent({ id: SESSION_A, cwd: '/tmp', status: 'running' })
+    agent.followup = () => { throw new Error('agent is shutting down') }
+    await waitFor(() => bridge.log.registers.length === 1)
+    bridge.send({ id: 'msg_bad', from: 'agy-lead', to: PEER_A, body: 'cannot be injected', attempts: 3 })
+    await waitFor(() => bridge.log.nacks.length === 1, { message: 'not nacked' })
+    assert.equal(bridge.log.nacks[0].id, 'msg_bad')
+    assert.equal(bridge.log.nacks[0].peer, PEER_A)
+    // The nack names the claim it gives back (review item 7). Red when `attempt` is left out of the body.
+    assert.equal(bridge.log.nacks[0].attempt, 3)
+    assert.match(bridge.log.nacks[0].reason, /agent is shutting down/)
+    assert.equal(bridge.log.acks.length, 0)
+  })
+
+  it('goes on with the rest of the batch after one follow-up failed', async () => {
+    await setup()
+    const agent = ctx.addAgent({ id: SESSION_A, cwd: '/tmp', status: 'running' })
+    let calls = 0
+    agent.followup = (message) => {
+      calls += 1
+      if (calls === 1) throw new Error('first one fails')
+      agent.followups.push(message)
+    }
+    await waitFor(() => bridge.log.registers.length === 1)
+    bridge.sendBatch([
+      { id: 'msg_1', from: 'x', to: PEER_A, body: 'one' },
+      { id: 'msg_2', from: 'x', to: PEER_A, body: 'two' },
+    ])
+    await waitFor(() => bridge.log.acks.length === 1 && bridge.log.nacks.length === 1, { message: 'batch not settled' })
+    assert.deepEqual(bridge.log.nacks.map((n) => n.id), ['msg_1'])
+    assert.deepEqual(bridge.log.acks.map((a) => a.id), ['msg_2'])
+  })
+
+  it('acks a message the Bridge hands out a second time without putting it into the session again', async () => {
+    // Delivery is at least once (a lost ack, a lease that ran out). Removing the id memory shows the message twice.
+    await setup()
+    const agent = ctx.addAgent({ id: SESSION_A, cwd: '/tmp', status: 'running' })
+    await waitFor(() => bridge.log.registers.length === 1)
+    bridge.send({ id: 'msg_1', from: 'x', to: PEER_A, body: 'one' })
+    await waitFor(() => bridge.log.acks.length === 1, { message: 'first delivery not acked' })
+    bridge.sendBatch([
+      { id: 'msg_1', from: 'x', to: PEER_A, body: 'one' },
+      { id: 'msg_2', from: 'x', to: PEER_A, body: 'two' },
+    ])
+    await waitFor(() => bridge.log.acks.length === 3, { message: 'redelivery not settled' })
+    assert.deepEqual(bridge.log.acks.map((a) => a.id), ['msg_1', 'msg_1', 'msg_2'])
+    assert.deepEqual(agent.followups.map((m) => m.source.messageId), ['msg_1', 'msg_2'])
+    assert.equal(bridge.log.nacks.length, 0)
+  })
+
+  it('puts a message into the session again when its first follow-up failed and was nacked', async () => {
+    await setup()
+    const agent = ctx.addAgent({ id: SESSION_A, cwd: '/tmp', status: 'running' })
+    let calls = 0
+    agent.followup = (message) => {
+      calls += 1
+      if (calls === 1) throw new Error('first one fails')
+      agent.followups.push(message)
+    }
+    await waitFor(() => bridge.log.registers.length === 1)
+    bridge.send({ id: 'msg_1', from: 'x', to: PEER_A, body: 'one' })
+    await waitFor(() => bridge.log.nacks.length === 1, { message: 'not nacked' })
+    bridge.send({ id: 'msg_1', from: 'x', to: PEER_A, body: 'one' }) // the Bridge hands it out again after its backoff
+    await waitFor(() => bridge.log.acks.length === 1, { message: 'redelivery not acked' })
+    assert.equal(agent.followups.length, 1)
+  })
+
+  it('nacks the rest of a batch when the session disappears in the middle of it', async () => {
+    await setup()
+    const agent = ctx.addAgent({ id: SESSION_A, cwd: '/tmp', status: 'running' })
+    const followup = agent.followup
+    agent.followup = (message) => {
+      followup(message)
+      ctx.removeAgent(agent) // the first message lands, then the session is gone
+    }
+    await waitFor(() => bridge.log.registers.length === 1)
+    bridge.sendBatch([
+      { id: 'msg_1', from: 'x', to: PEER_A, body: 'one' },
+      { id: 'msg_2', from: 'x', to: PEER_A, body: 'two' },
+      { id: 'msg_3', from: 'x', to: PEER_A, body: 'three' },
+    ])
+    await waitFor(() => bridge.log.nacks.length === 2, { message: 'the rest of the batch was not nacked' })
+    assert.deepEqual(bridge.log.acks.map((a) => a.id), ['msg_1'])
+    assert.deepEqual(bridge.log.nacks.map((n) => n.id), ['msg_2', 'msg_3'])
+    assert.match(bridge.log.nacks[0].reason, /gone/)
   })
 
   it('re-registers after the Bridge forgets the peer (409 peer_not_registered)', async () => {

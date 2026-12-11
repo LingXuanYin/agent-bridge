@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 from typing import Any, Callable
 
 WHITELIST = ("pid", "sessionId", "cwd", "name", "status", "kind", "version", "startedAt", "updatedAt")
@@ -20,6 +21,12 @@ _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _SYNCHRONIZE = 0x00100000
 _WAIT_TIMEOUT = 0x00000102
 _win32_api: tuple[Any, Any, Any] | None = None
+# scan() is called on the event loop by every wait, registration and listing: its result is kept this many seconds
+# (0 turns the cache off). A session that starts or ends is seen within that time, which the Bridge tolerates: it
+# only refines busy/idle and reports exited processes, and its other signals (waiters, last_seen_at) are live.
+CACHE_SEC = 1.5
+_monotonic = time.monotonic
+_cache: dict[tuple[str, ...], tuple[float, list[dict]]] = {}
 
 
 def _win32() -> tuple[Any, Any, Any]:
@@ -97,8 +104,24 @@ def scan(dirs: list[str], creation_filetime: Callable[[int], int | None] | None 
     """One row per readable `<digits>.json` across the account dirs, whitelisted fields
     plus `account_dir` and `alive`. Rows with alive=False are returned too. Account dirs
     whose `sessions` folder resolves to the same real path are scanned once.
-    `creation_filetime` replaces the Windows probe (tests inject one)."""
-    probe = creation_filetime if creation_filetime is not None else process_creation_filetime
+    `creation_filetime` replaces the Windows probe (tests inject one); such a call is never cached. Otherwise
+    the result of the same `dirs` is reused for CACHE_SEC seconds (callers get copies of the rows)."""
+    key = tuple(dirs)
+    if creation_filetime is None and CACHE_SEC > 0:
+        hit = _cache.get(key)
+        if hit is not None and 0 <= _monotonic() - hit[0] < CACHE_SEC:
+            return [dict(row) for row in hit[1]]
+    rows = _scan(dirs, creation_filetime if creation_filetime is not None else process_creation_filetime)
+    if creation_filetime is None and CACHE_SEC > 0:
+        _cache[key] = (_monotonic(), [dict(row) for row in rows])
+    return rows
+
+
+def clear_cache() -> None:
+    _cache.clear()
+
+
+def _scan(dirs: list[str], probe: Callable[[int], int | None]) -> list[dict]:
     rows: list[dict] = []
     seen: set[str] = set()
     for account_dir in dirs:

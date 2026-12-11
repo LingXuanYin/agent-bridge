@@ -75,8 +75,8 @@ def push_meta(tmp_path, monkeypatch) -> dict:
                      "codex": str(tmp_path / "bin" / "codex.exe")}}
 
 
-def register(bridge, tmp_path, *, handle="thread-1", meta=None, status="idle", peer=PEER):
-    return bridge.register_peer(peer, "codex", handle, str(tmp_path), status=status, meta=meta)
+def register(bridge, tmp_path, *, handle="thread-1", meta=None, status="idle", peer=PEER, takeover=False):
+    return bridge.register_peer(peer, "codex", handle, str(tmp_path), status=status, meta=meta, takeover=takeover)
 
 
 def run(coro):
@@ -130,6 +130,9 @@ def test_failure_gives_the_message_back_and_the_hook_pull_gets_it(make_bridge, t
     # The hook's pull (turn start) takes it: it is still pending and marks it delivered.
     pulled = bridge.get_messages(to=PEER, state="pending", mark_delivered=True)["messages"]
     assert [m["id"] for m in pulled] == [first_id]
+    failed = pulled[0]["deliveries"][0]
+    assert (failed["attempts"], failed["claimed_by"]) == (2, "thread-1")  # the push was a claim too; the pull is the second
+    bridge.ack_message(first_id, PEER)  # the hook acks what it injected; unacked, a new handle would get it again
 
     async def repeat():
         # Hook events re-register with the same handle and meta: no push is retried for this peer.
@@ -142,7 +145,8 @@ def test_failure_gives_the_message_back_and_the_hook_pull_gets_it(make_bridge, t
     assert len(fake_codex()) == 1  # only the failed attempt so far
 
     async def new_handle():
-        register(bridge, tmp_path, handle="thread-2", meta=push_meta)  # a new session: the push resumes
+        # a new session takes the name over (the old one is still online): the push resumes
+        register(bridge, tmp_path, handle="thread-2", meta=push_meta, takeover=True)
         await settle(bridge)
 
     run(new_handle())

@@ -97,7 +97,7 @@ agent-bridge
 
        curl http://127.0.0.1:7788/api/health
 
-   应该返回 `{"ok":true,"version":"0.1.10",...}`。然后打开 <http://127.0.0.1:7788/> 看仪表盘。
+   应该返回 `{"ok":true,"version":"0.2.0",...}`。然后打开 <http://127.0.0.1:7788/> 看仪表盘。
 
 5. `git pull` 之后，运行 `pipx install --force .`（或再执行一遍 `pip install .` 那一行）来更新 Bridge。
 
@@ -151,7 +151,7 @@ agent-bridge
 
 - **Bridge**（`src/agent_bridge`）：一个监听 `127.0.0.1:7788` 的进程，用 SQLite 存储（默认 `~/.agent-bridge/bridge.db`）。它提供 `/api/*` 下的 REST、`/api/events` 的实时事件流（SSE）、`/` 的仪表盘，以及 `/mcp` 的轻量 MCP 端点。
 - **消息**只存一份，按收件人分别投递：`pending`，然后 `delivered`，然后 `acked`。一条消息有发送者、收件人（一个 peer，或 `*` 表示所有人）、正文和可选的 `reply_to`。两个 peer 在 `AGENT_BRIDGE_THREAD_WINDOW_SEC` 内交换的消息超过 `AGENT_BRIDGE_THREAD_MAX_MSGS`（按 pair 计数）时会被暂停，直到有人在仪表盘上恢复这个 pair。这样避免两个 Agent 无休止地互相回复。
-- **Claude Code**（`integrations/claude-mod`）：进程内 mod。后台接收循环对 Bridge 做长轮询，把收到的每条消息作为提示提交给会话，提示被接受后再 ack。发给 Bridge peer 的消息经由 Bridge 发送。
+- **Claude Code**（`integrations/claude-mod`）：进程内 mod。后台接收循环对 Bridge 做长轮询，把收到的每条消息送入会话：会话空闲时作为提示提交，正在一轮当中时作为 note 追加，模型在下一次工具结果之后读到。消息送入后 ack，送不进去就退回（nack）。发给 Bridge peer 的消息经由 Bridge 发送。专用的网关会话可以把消息原生转发给同一 integrity 级别的 Claude 会话，见该 mod 的 README。
 - **Antigravity**（`.agents/plugins/agent-bridge`）：生命周期 hooks。`SessionStart` 和 `PreInvocation` 注册 peer 并注入待收消息。有消息待收时，`Stop` 可以让本轮继续。在 Antigravity App 里，sidecar（`bridge_relay`）把每条消息推进对话，送达后 ack。CLI 没有推送通道：那里由 hooks 在下一轮注入消息。`agent-bridge-wake <peer> --handle <conversation id>` 是手动辅助命令，等到该 peer 有待收消息后退出。
 - **Codex**（`integrations/codex`）：生命周期 hooks。`SessionStart` 和 `UserPromptSubmit` 注册 peer 并注入待收消息；有消息待收时，`Stop` 让本轮继续。发送走 MCP 端点。用 `agent-bridge-session codex` 启动的 Codex 会话，空闲时也能通过启动器自己持有的 app-server 收到推送；直接运行的 `codex` 则在下一轮收到。
 - **DeepSeek Harness**（`integrations/dsh`）：原生 dsh 插件。消息作为后续一轮到达。Bridge 请求时，运行中的 dsh 也能打开会话。
@@ -183,7 +183,8 @@ agent-bridge
 | `AGENT_BRIDGE_CODEX_STATE_DIR` | `~/.agent-bridge/codex` | Bridge、Codex 启动器 | 存放启动器 token 和日志文件的文件夹 |
 | `AGENT_BRIDGE_URL` | `http://127.0.0.1:7788` | Claude mod、Antigravity hook 和 relay、Codex hook 和 `install.py`、dsh 插件、`agent-bridge-session`、`agent-bridge-wake` | Bridge 的地址。Claude mod、Antigravity hook 和 Codex hook 会回退到 `.agent-bridge*.json` 里的 `bridge_url`；`agent-bridge-session` 和 `agent-bridge-wake` 也接受 `--url` |
 | `AGENT_BRIDGE_PEER` | 取自 `.agent-bridge*.json` | Claude mod、Antigravity hook、Codex hook 和启动器 | 覆盖 peer 名 |
-| `AGENT_BRIDGE_RELAY_ONLY` | 未设置 | Claude mod | `1` 让会话成为纯消息中继，名为 `agent-bridge-relay`，不运行模型轮次 |
+| `AGENT_BRIDGE_GATEWAY` | 未设置 | Claude mod | `1` 让会话成为网关：不运行模型轮次，把 Bridge 消息原生转发给同一 integrity 级别的 Claude 会话。`AGENT_BRIDGE_RELAY_ONLY=1` 是旧写法，仍然有效 |
+| `AGENT_BRIDGE_GATEWAY_NAME` | `agent-bridge-gateway-<级别>` | Claude mod | 网关会话的 peer 名。会话自己的名字以它（或 `agent-bridge-gateway`）开头时，也算网关 |
 | `AGENT_BRIDGE_CODEX_BIN` | `PATH` 上的 `codex` | `agent-bridge-session start` | Codex 可执行文件（等同于 `--codex-bin`） |
 | `AGENT_BRIDGE_LANG` | 操作系统区域设置 | Bridge、Antigravity hook 和 relay、Codex hook、dsh 插件、`agent-bridge-session` | `en` 或 `zh`（区域写法如 `zh-CN`、`en_US` 也认，按前缀、不分大小写匹配）：注入会话以及命令行打印的文字所用的语言。未设置或其他任何值：操作系统区域设置以 `zh` 开头就用中文，否则用英文。仪表盘不读它（它跟随浏览器） |
 | `AGENT_BRIDGE_DEBUG` | 未设置 | Antigravity hook、Codex hook | 把 traceback 打印到 stderr |

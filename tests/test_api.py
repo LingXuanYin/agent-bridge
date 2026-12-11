@@ -54,7 +54,7 @@ def test_health_reports_ok_version_and_uptime(live):
     assert response.status_code == 200
     body = response.json()
     assert body["ok"] is True
-    assert body["version"] == "0.1.10"
+    assert body["version"] == "0.2.0"
     assert isinstance(body["uptime_sec"], int) and body["uptime_sec"] >= 0
 
 
@@ -69,12 +69,12 @@ def test_stats_endpoint_and_health_body_carry_the_same_stats(live):
     assert fresh.status_code == 200
     assert fresh.json() == {
         "total_messages": 0, "paused_pairs": 0,
-        "deliveries": {"pending": 0, "delivered": 0, "acked": 0},
+        "deliveries": {"pending": 0, "delivered": 0, "acked": 0, "dead": 0},
         "active_waiters": 0, "sse_clients": 0,
     }
     assert stats.json() == {
         "total_messages": 1, "paused_pairs": 0,
-        "deliveries": {"pending": 1, "delivered": 0, "acked": 0},
+        "deliveries": {"pending": 1, "delivered": 0, "acked": 0, "dead": 0},
         "active_waiters": 0, "sse_clients": 0,
     }
     assert health.status_code == 200 and health.json()["stats"] == stats.json()
@@ -464,3 +464,260 @@ def test_dsh_launcher_routes_answer_as_documented(live):
     assert unknown.status_code == 200 and unknown.json() == {"accepted": False}
     assert bad_result.status_code == 400 and bad_result.json()["error"] == "invalid_argument"
     assert not_object.status_code == 400
+
+
+# ------------------------------------------------ leases, nack, requeue, gateways (delivery redesign §3.6)
+
+MEDIUM, HIGH = "S-1-16-8192", "S-1-16-12288"
+
+
+def state_of(client: httpx.Client, message_id: str) -> dict:
+    return client.get(f"/api/messages/{message_id}").json()["deliveries"][0]
+
+
+def test_wait_and_pull_answer_attempts_and_lease_until_and_take_lease_sec(live):
+    with live.client() as client:
+        register(client, AGY, "h-agy")
+        register(client, CLAUDE, "h-claude", runtime="claude")
+        one = send(client, AGY, CLAUDE, body="one").json()
+        assert state_of(client, one["id"]) == {
+            "peer": CLAUDE, "state": "pending", "delivered_at": None, "acked_at": None, "attempts": 0,
+            "lease_until": None, "claimed_by": None, "last_error": None, "dead_at": None, "not_before": None}
+        waited = wait_call(live, CLAUDE, "h-claude", timeout=2, lease_sec=120).json()["messages"]
+        two = send(client, AGY, CLAUDE, body="two").json()
+        pulled = client.get("/api/messages", params={"to": CLAUDE, "state": "pending", "mark_delivered": "true",
+                                                     "lease_sec": 99999}).json()["messages"]
+        bad_wait = client.get(f"/api/peers/{CLAUDE}/wait", params={"handle": "h-claude", "lease_sec": "long"})
+        bad_pull = client.get("/api/messages", params={"to": CLAUDE, "mark_delivered": "true", "lease_sec": "nan"})
+
+    def lease_seconds(message: dict) -> float:
+        delivery = message["deliveries"][0]
+        assert (message["attempts"], message["lease_until"]) == (delivery["attempts"], delivery["lease_until"])
+        assert (delivery["state"], delivery["attempts"], delivery["claimed_by"]) == ("delivered", 1, "h-claude")
+        return (service._parse_stamp(delivery["lease_until"]) - service._parse_stamp(delivery["delivered_at"])
+                ).total_seconds()
+
+    assert [m["id"] for m in waited] == [one["id"]] and [m["id"] for m in pulled] == [two["id"]]
+    assert lease_seconds(waited[0]) == 120
+    assert lease_seconds(pulled[0]) == 3600  # clamped to the one-hour ceiling
+    for response in (bad_wait, bad_pull):
+        assert response.status_code == 400 and response.json()["error"] == "invalid_argument"
+
+
+def test_nack_route_returns_the_delivery_to_pending_and_checks_its_arguments(start_server):
+    live = start_server(nack_backoff_sec=2)  # the shipped first hold is 5 s: the test would wait that long
+    with live.client() as client:
+        register(client, AGY, "h-agy")
+        register(client, CLAUDE, "h-claude", runtime="claude")
+        msg = send(client, AGY, CLAUDE, body="x").json()
+        path = f"/api/messages/{msg['id']}/nack"
+        wait_call(live, CLAUDE, "h-claude", timeout=2)
+        nacked = client.post(path, json={"peer": CLAUDE, "reason": "prompt.submit dropped it"})
+        again = client.post(path, json={"peer": CLAUDE})  # already pending: unchanged
+        missing = client.post("/api/messages/msg_000000000000/nack", json={"peer": CLAUDE})
+        stranger = client.post(path, json={"peer": "someone-else"})
+        no_peer = client.post(path, json={"reason": "who?"})
+        bad_reason = client.post(path, json={"peer": CLAUDE, "reason": 7})
+        held = wait_call(live, CLAUDE, "h-claude", timeout=0).json()
+        started = time.monotonic()
+        redelivered = wait_call(live, CLAUDE, "h-claude", timeout=10).json()  # parked until the backoff is over
+        waited = time.monotonic() - started
+    assert nacked.status_code == 200
+    delivery = nacked.json()["deliveries"][0]
+    assert (delivery["state"], delivery["last_error"], delivery["attempts"], delivery["lease_until"]) == (
+        "pending", "prompt.submit dropped it", 1, None)
+    # The backoff of a first nack is 2 s (rounded up to a whole second): nothing hands the message out before.
+    assert 2 <= (service._parse_stamp(delivery["not_before"]) - service._parse_stamp(nacked.json()["created_at"])
+                 ).total_seconds() <= 4
+    assert held == {"status": "timeout", "messages": []}
+    assert 0.5 < waited < 6, waited  # the parked wait answered when the hold ended, not at its own timeout
+    assert again.status_code == 200 and again.json()["deliveries"][0] == delivery
+    assert missing.status_code == 404 and missing.json()["error"] == "message_not_found"
+    for response in (stranger, no_peer, bad_reason):
+        assert response.status_code == 400 and response.json()["error"] == "invalid_argument"
+    assert [(m["id"], m["attempts"]) for m in redelivered["messages"]] == [(msg["id"], 2)]
+
+
+def test_a_dead_letter_is_listed_counted_and_requeued_over_http(start_server):
+    live = start_server(max_attempts=1)
+    with live.client() as client:
+        register(client, AGY, "h-agy")
+        register(client, CLAUDE, "h-claude", runtime="claude")
+        msg = send(client, AGY, CLAUDE, body="x").json()
+        path = f"/api/messages/{msg['id']}"
+        wait_call(live, CLAUDE, "h-claude", timeout=2)
+        dead = client.post(f"{path}/nack", json={"peer": CLAUDE, "reason": "gone"}).json()["deliveries"][0]
+        not_handed_out = wait_call(live, CLAUDE, "h-claude", timeout=0.2).json()
+        listed = client.get("/api/messages", params={"to": CLAUDE, "state": "dead"}).json()["messages"]
+        stats = client.get("/api/stats").json()["deliveries"]
+        health = client.get("/api/health").json()["stats"]["deliveries"]
+        missing = client.post("/api/messages/msg_000000000000/requeue", json={"peer": CLAUDE})
+        stranger = client.post(f"{path}/requeue", json={"peer": "someone-else"})
+        no_peer = client.post(f"{path}/requeue", json={})
+        requeued = client.post(f"{path}/requeue", json={"peer": CLAUDE})
+        twice = client.post(f"{path}/requeue", json={"peer": CLAUDE})  # idempotent: the deploy notes rely on it
+        taken = wait_call(live, CLAUDE, "h-claude", timeout=2).json()
+        client.post(f"{path}/ack", json={"peer": CLAUDE}).raise_for_status()
+        acked = client.post(f"{path}/requeue", json={"peer": CLAUDE})
+    assert (dead["state"], dead["last_error"], dead["attempts"]) == ("dead", "gone", 1) and dead["dead_at"]
+    assert not_handed_out == {"status": "timeout", "messages": []}
+    assert [m["id"] for m in listed] == [msg["id"]]
+    assert stats == health == {"pending": 0, "delivered": 0, "acked": 0, "dead": 1}
+    assert missing.status_code == 404 and missing.json()["error"] == "message_not_found"
+    for response in (stranger, no_peer):
+        assert response.status_code == 400 and response.json()["error"] == "invalid_argument"
+    for response in (requeued, twice):
+        assert response.status_code == 200
+        revived = response.json()["deliveries"][0]
+        assert (revived["state"], revived["attempts"], revived["dead_at"], revived["last_error"]) == (
+            "pending", 0, None, None)
+    assert [(m["id"], m["attempts"]) for m in taken["messages"]] == [(msg["id"], 1)]
+    assert acked.status_code == 409 and acked.json()["error"] == "already_acked"
+
+
+def test_register_answers_409_peer_name_taken_with_the_holder_and_takeover_replaces_it(live):
+    with live.client() as client:
+        register(client, CLAUDE, "sess-1", runtime="claude", status="idle", meta={"integrity": HIGH})
+        fields = {"peer": CLAUDE, "runtime": "claude", "handle": "sess-2", "workspace": "/workspace/app"}
+        with ThreadPoolExecutor(max_workers=1) as pool:  # a Claude holder holds its name while its mod long-polls
+            parked_call = pool.submit(wait_call, live, CLAUDE, "sess-1", 5)
+            assert wait_until(lambda: parked(live, CLAUDE)), "holder never parked"
+            refused = client.post("/api/peers/register", json=fields)
+            not_true = client.post("/api/peers/register", json={**fields, "takeover": "yes"})  # only JSON true counts
+            still = client.get("/api/peers").json()["peers"][0]
+            taken = client.post("/api/peers/register", json={**fields, "takeover": True})
+            parked_call.result(timeout=5)
+    for response in (refused, not_true):
+        assert response.status_code == 409 and response.json()["error"] == "peer_name_taken"
+        assert json.loads(response.json()["detail"]) == {"holder_handle": "sess-1", "status": "idle"}
+    assert still["handle"] == "sess-1"
+    assert taken.status_code == 200 and taken.json()["handle"] == "sess-2"
+    assert taken.json()["meta"] == {}  # no meta sent with the new handle: the old session's integrity is not inherited
+
+
+def test_a_gateway_gets_relay_items_over_http_and_its_nack_hands_the_message_to_the_target(live):
+    gateway = "agent-bridge-gateway-high"
+    with live.client() as client:
+        register(client, AGY, "h-agy")
+        register(client, CLAUDE, "sess-c", runtime="claude", meta={"integrity": HIGH})
+        register(client, gateway, "sess-g", runtime="claude", meta={"integrity": HIGH, "role": "gateway"})
+        peers = {p["peer"]: p for p in client.get("/api/peers").json()["peers"]}
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            parked_call = pool.submit(wait_call, live, gateway, "sess-g", 5, relay="only")
+            assert wait_until(lambda: parked(live, gateway)), "gateway never parked"
+            msg = send(client, AGY, CLAUDE, body="through the gateway").json()
+            taken = parked_call.result(timeout=5).json()
+        claimed = state_of(client, msg["id"])
+        nacked = client.post(f"/api/messages/{msg['id']}/nack",
+                             json={"peer": CLAUDE, "relay": gateway, "reason": "isDelivered:false"})
+        with ThreadPoolExecutor(max_workers=1) as pool:  # the gateway polls again; the pair is blocked now
+            parked_call = pool.submit(wait_call, live, gateway, "sess-g", 5, relay="only")
+            assert wait_until(lambda: parked(live, gateway)), "gateway never parked again"
+            own = wait_call(live, CLAUDE, "sess-c", timeout=2, relay=1).json()
+            client.post(f"/api/messages/{msg['id']}/ack", json={"peer": CLAUDE}).raise_for_status()
+            broadcast = send(client, AGY, "*", body="everyone").json()
+            # the gateway's next poll replaces the parked one, which had nothing to forward
+            next_poll = wait_call(live, gateway, "sess-g", timeout=0, relay="only").json()
+            idle_gateway = parked_call.result(timeout=5).json()
+    assert peers[gateway]["meta"] == {"integrity": HIGH, "role": "gateway"}  # meta comes back as it was sent
+    assert taken["messages"] == []
+    assert [(f["peer"], f["handle"], f["message"]["id"], f["message"]["attempts"]) for f in taken["relay"]] == [
+        (CLAUDE, "sess-c", msg["id"], 1)]
+    assert taken["relay"][0]["message"]["lease_until"] == claimed["lease_until"] is not None
+    assert claimed["claimed_by"] == f"gw:{gateway}"
+    assert nacked.status_code == 200 and nacked.json()["deliveries"][0]["state"] == "pending"
+    assert nacked.json()["deliveries"][0]["last_error"] == "isDelivered:false"
+    assert [(m["id"], m["attempts"]) for m in own["messages"]] == [(msg["id"], 2)] and "relay" not in own
+    assert idle_gateway == {"status": "superseded", "messages": []}
+    assert next_poll == {"status": "timeout", "messages": []}
+    assert [d["peer"] for d in broadcast["deliveries"]] == [CLAUDE]  # a gateway gets no broadcast
+
+
+def test_the_background_reaper_returns_an_expired_claim_without_any_request(start_server):
+    live = start_server(lease_sec=1, reaper_interval_sec=0.05)
+    with live.client() as client:
+        register(client, AGY, "h-agy")
+        register(client, "carol", "h-carol", runtime="other")
+        msg = send(client, AGY, "carol", body="x").json()
+        assert wait_call(live, "carol", "h-carol", timeout=2).json()["status"] == "messages"
+        assert state_of(client, msg["id"])["state"] == "delivered"
+        # No wait and no pull from here on: only the reaper can give the claim back.
+        assert wait_until(lambda: state_of(client, msg["id"])["state"] == "pending", timeout=10)
+        delivery = state_of(client, msg["id"])
+    assert (delivery["last_error"], delivery["attempts"], delivery["lease_until"]) == ("lease expired", 1, None)
+
+
+def test_sse_carries_nack_dead_and_requeue_events(start_server):
+    live = start_server(max_attempts=1)
+    with live.client() as client:
+        register(client, AGY, "h-agy")
+        register(client, CLAUDE, "h-claude", runtime="claude")
+        seen: list[tuple[str, dict]] = []
+        with client.stream("GET", "/api/events") as stream:
+            events = read_sse(stream)
+            assert next(events)[0] == "snapshot"
+            msg = send(client, AGY, CLAUDE, body="x").json()
+            wait_call(live, CLAUDE, "h-claude", timeout=2)
+            client.post(f"/api/messages/{msg['id']}/nack", json={"peer": CLAUDE, "reason": "boom"})
+            client.post(f"/api/messages/{msg['id']}/requeue", json={"peer": CLAUDE})
+            for name, data in events:
+                if name.startswith("message_"):
+                    seen.append((name, data))
+                if name == "message_requeued":
+                    break
+    assert [name for name, _ in seen] == ["message_created", "message_delivered", "message_nacked", "message_dead",
+                                          "message_requeued"]
+    delivered, nacked, dead, requeued = (data for _, data in seen[1:])
+    assert set(delivered) == {"id", "peer", "delivered_at", "lease_until", "attempts"} and delivered["attempts"] == 1
+    assert nacked == {"id": msg["id"], "peer": CLAUDE, "reason": "boom", "attempts": 1}
+    assert dead == {"id": msg["id"], "peer": CLAUDE, "reason": "boom"}
+    assert requeued == {"id": msg["id"], "peer": CLAUDE}
+
+
+def test_renew_route_moves_the_lease_and_checks_its_arguments(live):
+    with live.client() as client:
+        register(client, AGY, "h-agy")
+        register(client, CLAUDE, "h-claude", runtime="claude")
+        msg = send(client, AGY, CLAUDE, body="x").json()
+        path = f"/api/messages/{msg['id']}/renew"
+        not_claimed = client.post(path, json={"peer": CLAUDE, "lease_sec": 3600})
+        taken = wait_call(live, CLAUDE, "h-claude", timeout=2, lease_sec=30).json()["messages"][0]
+        renewed = client.post(path, json={"peer": CLAUDE, "lease_sec": 3600})
+        default = client.post(path, json={"peer": CLAUDE})  # the default lease is shorter: nothing changes
+        missing = client.post("/api/messages/msg_000000000000/renew", json={"peer": CLAUDE})
+        stranger = client.post(path, json={"peer": "someone-else"})
+        no_peer = client.post(path, json={"lease_sec": 60})
+        bad_lease = client.post(path, json={"peer": CLAUDE, "lease_sec": "long"})
+    assert not_claimed.status_code == 200 and not_claimed.json()["deliveries"][0]["state"] == "pending"
+    assert renewed.status_code == 200
+    delivery = renewed.json()["deliveries"][0]
+    assert (delivery["state"], delivery["attempts"], delivery["claimed_by"]) == ("delivered", 1, "h-claude")
+    seconds = (service._parse_stamp(delivery["lease_until"]) - service._parse_stamp(taken["lease_until"])).total_seconds()
+    assert 3565 <= seconds <= 3575  # from a 30 s lease to a one-hour lease
+    assert default.status_code == 200 and default.json()["deliveries"][0] == delivery
+    assert missing.status_code == 404 and missing.json()["error"] == "message_not_found"
+    for response in (stranger, no_peer, bad_lease):
+        assert response.status_code == 400 and response.json()["error"] == "invalid_argument"
+
+
+def test_ack_nack_and_renew_take_attempt_and_register_takes_fresh_over_http(live):
+    # Red when: the routes stop passing `attempt` / `fresh` on (review items 4 and 7).
+    with live.client() as client:
+        register(client, AGY, "h-agy")
+        register(client, CLAUDE, "h-claude", runtime="claude")
+        msg = send(client, AGY, CLAUDE, body="x").json()
+        wait_call(live, CLAUDE, "h-claude", timeout=2)  # claim 1
+        base = f"/api/messages/{msg['id']}"
+        stale = [client.post(f"{base}/{verb}", json={"peer": CLAUDE, "attempt": 7}) for verb in ("ack", "nack", "renew")]
+        bad = client.post(f"{base}/nack", json={"peer": CLAUDE, "attempt": "1"})
+        assert state_of(client, msg["id"])["state"] == "delivered"
+        renewed = client.post(f"{base}/renew", json={"peer": CLAUDE, "attempt": 1, "lease_sec": 600})
+        # a new process under the same handle: its first registration gives the old claim back
+        fresh = client.post("/api/peers/register", json={
+            "peer": CLAUDE, "runtime": "claude", "handle": "h-claude", "workspace": "/workspace/app", "fresh": True})
+        assert state_of(client, msg["id"])["state"] == "pending"
+    for response in stale:
+        assert response.status_code == 200 and "attempt 7" in response.json()["ignored"], response.text
+    assert bad.status_code == 400 and bad.json()["error"] == "invalid_argument"
+    assert renewed.status_code == 200 and "ignored" not in renewed.json()
+    assert fresh.status_code == 200

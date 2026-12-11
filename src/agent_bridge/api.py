@@ -8,6 +8,7 @@ rename is the edge key "from" (request body and query), which maps to `from_peer
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import time
@@ -64,7 +65,7 @@ def _int_param(params: Mapping[str, str], name: str, default: int) -> int:
         raise BridgeError("invalid_argument", 400, f"{name} must be an integer") from None
 
 
-def _float_param(params: Mapping[str, str], name: str, default: float) -> float:
+def _float_param(params: Mapping[str, str], name: str, default: float | None) -> float | None:
     raw = params.get(name)
     if raw is None:
         return default
@@ -113,6 +114,9 @@ async def register_peer(request: Request) -> JSONResponse:
         pid=payload.get("pid"),
         meta=payload.get("meta"),
         derived=payload.get("derived") is True,  # a hook's folder-based default name: the Bridge picks the final one
+        # the caller replaces the session that holds this name (else an online holder answers 409 peer_name_taken)
+        takeover=payload.get("takeover") is True,
+        fresh=payload.get("fresh") is True,  # first registration of a new process: its handle's old claims go back
     )
     return JSONResponse(view)
 
@@ -150,6 +154,7 @@ async def list_messages(request: Request) -> JSONResponse:
         limit=_int_param(params, "limit", 50),
         mark_delivered=_bool_param(params, "mark_delivered"),
         deliverable=_bool_param(params, "deliverable"),
+        lease_sec=_float_param(params, "lease_sec", None),  # the lease of what mark_delivered claims
     )
     return JSONResponse(result)
 
@@ -160,7 +165,34 @@ async def read_message(request: Request) -> JSONResponse:
 
 async def ack_message(request: Request) -> JSONResponse:
     payload = await _json_object(request)
-    view = _bridge(request).ack_message(request.path_params["message_id"], payload.get("peer"))
+    view = _bridge(request).ack_message(request.path_params["message_id"], payload.get("peer"),
+                                        attempt=payload.get("attempt"))
+    return JSONResponse(view)
+
+
+async def nack_message(request: Request) -> JSONResponse:
+    """Body {"peer": <recipient>, "reason"?: str, "relay"?: <gateway peer that failed to forward>, "attempt"?: int}.
+    attempt: the claim being given back; another number than the delivery's current attempts is a no-op."""
+    payload = await _json_object(request)
+    view = _bridge(request).nack_message(request.path_params["message_id"], payload.get("peer"),
+                                         reason=payload.get("reason"), relay=payload.get("relay"),
+                                         attempt=payload.get("attempt"))
+    return JSONResponse(view)
+
+
+async def renew_message(request: Request) -> JSONResponse:
+    """Body {"peer": <recipient>, "lease_sec"?: number, "attempt"?: int}: the claimer still holds the message and
+    needs more time. attempt: the claim being renewed; another number than the current one is a no-op."""
+    payload = await _json_object(request)
+    view = _bridge(request).renew_message(request.path_params["message_id"], payload.get("peer"),
+                                          lease_sec=payload.get("lease_sec"), attempt=payload.get("attempt"))
+    return JSONResponse(view)
+
+
+async def requeue_message(request: Request) -> JSONResponse:
+    """Body {"peer": <recipient>}: a person puts a dead or stuck delivery back in line."""
+    payload = await _json_object(request)
+    view = _bridge(request).requeue_message(request.path_params["message_id"], payload.get("peer"))
     return JSONResponse(view)
 
 
@@ -175,6 +207,7 @@ async def wait_for_peer(request: Request) -> JSONResponse:
         timeout=_float_param(params, "timeout", 60.0),
         peek=params.get("peek") in ("1", "true"),
         relay="only" if params.get("relay") == "only" else params.get("relay") in ("1", "true"),
+        lease_sec=_float_param(params, "lease_sec", None),
         # A waiter whose client has gone must not mark messages delivered.
         is_disconnected=request.is_disconnected,
     )
@@ -390,7 +423,13 @@ def create_app(settings: Settings | None = None) -> Starlette:
         try:
             # A mounted app's own lifespan never runs, so the MCP session managers are started here.
             async with mcp.session_manager.run(), claude_mcp.session_manager.run():
-                yield
+                reaper = asyncio.create_task(bridge.run_reaper())  # expired leases go back to pending
+                try:
+                    yield
+                finally:
+                    reaper.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await reaper
         finally:
             bridge.close()
 
@@ -406,6 +445,9 @@ def create_app(settings: Settings | None = None) -> Starlette:
         Route("/api/messages", list_messages),
         Route("/api/messages/{message_id}", read_message),
         Route("/api/messages/{message_id}/ack", ack_message, methods=["POST"]),
+        Route("/api/messages/{message_id}/nack", nack_message, methods=["POST"]),
+        Route("/api/messages/{message_id}/renew", renew_message, methods=["POST"]),
+        Route("/api/messages/{message_id}/requeue", requeue_message, methods=["POST"]),
         Route("/api/pauses", list_pauses),
         Route("/api/pauses/resume", resume_pause, methods=["POST"]),
         Route("/api/launches", create_launch, methods=["POST"]),

@@ -4,8 +4,38 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-11
+
+Delivery-chain redesign. Messages sent to a Claude session could be silently stuck as delivered but never acked, mostly when an elevated and a non-elevated Claude session were involved. Every delivery now has a lease, failures are reported back, and nothing stays stuck forever.
+
+### Breaking
+- **Upgrade the Bridge and every integration together** (Claude Code mod, Antigravity plugin, Codex hook, dsh plugin). A not-yet-upgraded plugin does not take over its name when it re-registers.
+- Registering a name that another online session already holds now returns `409 peer_name_taken` instead of silently moving the name to the new session. The new Claude plugin, Antigravity hook, Codex hook and dsh plugin fall back to a suffixed name and tell the session once. A session that rebinds in place (`/resume`, `/clear`, rename) is not refused. Already open Claude sessions need a restart to load the new plugin.
+- An ordinary Claude session no longer forwards messages for other Claude sessions. The dedicated relay is now a gateway and only serves sessions of the same Windows integrity level (see Changed).
+- After the upgrade, deliveries that were left delivered-unacked by older versions are returned to pending, or become dead letters when older than 24 hours.
+
 ### Added
+- Leases: every claimed delivery must be acked or nacked in time (default 300 s, `AGENT_BRIDGE_LEASE_SEC`); otherwise it returns to pending. A busy session that is still working renews its lease.
+- `POST /api/messages/{id}/nack` and `POST /api/messages/{id}/requeue`. After a nack the Bridge holds the message back for 5 s, 15 s, 45 s, 2 min and then 5 min at most before offering it again.
+- Dead letters: after 8 failed attempts (`AGENT_BRIDGE_MAX_ATTEMPTS`, about 18 minutes of backoff in all) a message is no longer delivered and shows on the dashboard until you requeue it. Deliveries carry `attempts`, `lease_until`, `claimed_by`, `last_error` and `dead_at`; `state=dead` filter; `dead` counts in stats and health; new SSE events `message_nacked`, `message_dead`, `message_requeued`.
 - Dedicated `/mcp/claude` MCP endpoint for `claude-mod` that omits `list_peers` and `send_message` so Claude Code always uses native `ListAgents` and `SendMessage`.
+- Settings `AGENT_BRIDGE_LEASE_SEC`, `AGENT_BRIDGE_MAX_ATTEMPTS`, `AGENT_BRIDGE_RELAY_BLOCK_SEC`, `AGENT_BRIDGE_LEGACY_DEAD_SEC`, `AGENT_BRIDGE_REAPER_SEC`.
+- Claude Code mod: gateway mode (`AGENT_BRIDGE_GATEWAY=1`, default peer names `agent-bridge-gateway-<level>`), reporting of the session's own integrity level, reply rerouting (answering a gateway's forward reaches the original sender), and `takeover` registration for in-place rebinds.
+- Antigravity relay and dsh plugin send a nack when pushing a message fails; Antigravity `SessionStart` nacks messages left unconfirmed by the previous run.
+
+### Changed
+- `agent-bridge-session start` fails fast (exit 5, launch marked `failed`) when no session process appears within 15 s or it exits before registering, instead of waiting out `--wait`. Typical cause: a non-elevated caller with a Windows Terminal profile set to `elevate: true`. Exit 4 now means the process is alive but did not register in time.
+- A late `ack`, `nack` or `renew` may name its claim (`attempt`, the delivery's attempts when it was claimed); the Bridge ignores one that is not the current claim (the answer carries `ignored`). The Claude mod, the relay, the hooks and the dsh plugin send it with their nacks and renewals; a gateway's nack also has to come from the gateway that holds the claim before it blocks that gateway.
+- The first registration of a Claude mod process carries `fresh`, which gives back what an earlier process with the same session id had claimed. A Claude mod that exits reports itself offline, and a Claude peer only holds its name against a newcomer while it has an active waiter, so a restarted session is no longer refused for minutes. A `/resume`, `/clear` or rename asks for `takeover` only when the 409 names the process's own previous handle.
+- Claude mod, busy sessions: a turn that raised no event for 15 minutes is taken as over, a message appended to a busy session is watched (60 s) and woken for again, a refused wake-up prompt is retried after 5 s and 15 s, and after three failures the messages are nacked and their leases no longer renewed.
+- Claude mod trusts the `[agent-bridge]` header of a native message only from a gateway the Bridge knows, and the gateway guesses a reply's recipient only when it forwarded to exactly one session in the last hour; anything else shows on the dashboard as unroutable.
+- The scan of Claude's session registry is cached for 1.5 s. Antigravity and Codex hook state files untouched for 7 days are deleted.
+- Delivery is at least once: in rare cases a message can arrive twice, and receivers deduplicate by message id. Two windows are known: a restart of the Antigravity relay (its record of pushed ids is in memory), and a `SessionStart` of the Antigravity or Codex hook, which nacks what the previous run left unconfirmed even if the host did show it. The Antigravity and Codex hooks now take a lease and ack on their next hook call instead of right after injecting, so a crash between the two re-delivers instead of losing the message (Antigravity lease 600 s, Codex 1800 s; state under `~/.agent-bridge/hook-state/`).
+- A Claude session now receives its messages itself (injected as a new prompt when idle, appended after the next tool result while a turn is running) unless a gateway of the same integrity level is online. A failed gateway forward is nacked and that gateway is skipped for the target for 10 minutes (`AGENT_BRIDGE_RELAY_BLOCK_SEC`). Gateway and target must run in the same permission mode.
+- Online status and `last_seen_at` now follow the Bridge's own signals (register, status, wait, pull, ack, send); Claude's local session registry alone no longer keeps a peer online. A peer explicitly marked offline stays offline.
+- A peer that takes a new handle gets its unacked claims of the old handle returned to pending immediately. Broadcasts skip peers by gateway role instead of by the name `agent-bridge-relay`.
+- Antigravity and Codex hooks no longer go silent when their name is held by a busy session: they register under a suffixed name and tell the session.
+- Dashboard shows attempts, last error and dead letters.
 
 ### Removed
 - Removed the `ask_advisor` / advisor feature completely (restoring the strict ADR-0001 boundary that the Bridge never spawns host CLIs headlessly).

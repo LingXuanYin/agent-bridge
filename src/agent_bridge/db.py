@@ -22,7 +22,8 @@ CREATE TABLE IF NOT EXISTS peers (
     status        TEXT NOT NULL,
     pid           INTEGER,
     last_seen_at  TEXT NOT NULL,
-    meta          TEXT NOT NULL DEFAULT '{}'
+    meta          TEXT NOT NULL DEFAULT '{}',
+    status_at     TEXT                -- when `status` was last reported (register, status); NULL: use last_seen_at
 );
 CREATE TABLE IF NOT EXISTS messages (
     id             TEXT PRIMARY KEY,
@@ -44,8 +45,14 @@ CREATE INDEX IF NOT EXISTS messages_thread ON messages (thread);
 CREATE TABLE IF NOT EXISTS deliveries (
     message_id    TEXT NOT NULL REFERENCES messages (id),
     peer          TEXT NOT NULL,
-    delivered_at  TEXT,
+    delivered_at  TEXT,               -- the current claim; NULL again once the claim is given back
     acked_at      TEXT,
+    lease_until   TEXT,               -- the claim must be acked or nacked by then; NULL when not claimed
+    attempts      INTEGER NOT NULL DEFAULT 0,  -- claims so far
+    claimed_by    TEXT,               -- the claimer: the peer's handle, or "gw:<gateway peer>"
+    last_error    TEXT,               -- reason of the last nack or expiry
+    dead_at       TEXT,               -- dead letter: handed out by nothing until a person requeues it
+    not_before    TEXT,               -- held back after a nack: pending, but handed out by nothing before this
     PRIMARY KEY (message_id, peer)
 );
 CREATE INDEX IF NOT EXISTS deliveries_peer ON deliveries (peer, delivered_at);
@@ -76,10 +83,31 @@ CREATE TABLE IF NOT EXISTS launches (
 );
 """
 
+# Columns added after the first release. An older database gets them through ALTER TABLE at start
+# (Store._migrate); a new one has them from SCHEMA. Both lists must stay the same.
+_ADDED_COLUMNS = {
+    "peers": (("status_at", "TEXT"),),
+    "deliveries": (
+        ("lease_until", "TEXT"),
+        ("attempts", "INTEGER NOT NULL DEFAULT 0"),
+        ("claimed_by", "TEXT"),
+        ("last_error", "TEXT"),
+        ("dead_at", "TEXT"),
+        ("not_before", "TEXT"),
+    ),
+}
+# Indexes on added columns: created after the migration, because SCHEMA runs before the columns exist.
+_LATE_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS deliveries_lease ON deliveries (lease_until) WHERE lease_until IS NOT NULL",
+)
+
+# A delivery is in exactly one of pending / delivered / acked / dead (service._state_of: acked > dead > delivered).
+_CLAIMED = "d.delivered_at IS NOT NULL AND d.acked_at IS NULL AND d.dead_at IS NULL"
 _STATE_SQL = {
-    "pending": "d.delivered_at IS NULL",
-    "delivered": "d.delivered_at IS NOT NULL AND d.acked_at IS NULL",
+    "pending": "d.delivered_at IS NULL AND d.acked_at IS NULL AND d.dead_at IS NULL",
+    "delivered": _CLAIMED,
     "acked": "d.acked_at IS NOT NULL",
+    "dead": "d.dead_at IS NOT NULL AND d.acked_at IS NULL",
     "unacked": "d.acked_at IS NULL",
 }
 
@@ -97,6 +125,17 @@ class Store:
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.conn.executescript(SCHEMA)
+        self._migrate()
+
+    def _migrate(self) -> None:
+        """Add the columns an older database lacks. Idempotent: a column that is already there is left alone."""
+        for table, columns in _ADDED_COLUMNS.items():
+            have = {row["name"] for row in self.conn.execute(f"PRAGMA table_info({table})")}
+            for name, definition in columns:
+                if name not in have:
+                    self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+        for statement in _LATE_INDEXES:
+            self.conn.execute(statement)
 
     def close(self) -> None:
         self.conn.close()
@@ -120,20 +159,24 @@ class Store:
 
     def upsert_peer(self, row: dict[str, Any]) -> None:
         self.conn.execute(
-            "INSERT INTO peers (peer, runtime, handle, workspace, status, pid, last_seen_at, meta) "
-            "VALUES (:peer, :runtime, :handle, :workspace, :status, :pid, :last_seen_at, :meta) "
+            "INSERT INTO peers (peer, runtime, handle, workspace, status, pid, last_seen_at, meta, status_at) "
+            "VALUES (:peer, :runtime, :handle, :workspace, :status, :pid, :last_seen_at, :meta, :last_seen_at) "
             "ON CONFLICT(peer) DO UPDATE SET runtime = excluded.runtime, handle = excluded.handle, "
             "workspace = excluded.workspace, status = excluded.status, pid = excluded.pid, "
-            "last_seen_at = excluded.last_seen_at, meta = excluded.meta",
+            "last_seen_at = excluded.last_seen_at, meta = excluded.meta, status_at = excluded.status_at",
             row,
         )
 
     def update_peer(self, peer: str, *, handle: str, workspace: str, status: str,
                     last_seen_at: str) -> None:
         self.conn.execute(
-            "UPDATE peers SET handle = ?, workspace = ?, status = ?, last_seen_at = ? WHERE peer = ?",
-            (handle, workspace, status, last_seen_at, peer),
+            "UPDATE peers SET handle = ?, workspace = ?, status = ?, last_seen_at = ?, status_at = ? WHERE peer = ?",
+            (handle, workspace, status, last_seen_at, last_seen_at, peer),
         )
+
+    def touch_peer(self, peer: str, at: str) -> None:
+        """The Bridge heard from this peer (wait, pull, ack, nack, send): last_seen_at only, the status stays."""
+        self.conn.execute("UPDATE peers SET last_seen_at = ? WHERE peer = ?", (at, peer))
 
     def next_wake_seq(self, peer: str) -> int:
         """Increment the peer's wake sequence in one statement and return the new value."""
@@ -220,7 +263,10 @@ class Store:
         return int(self.conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM messages").fetchone()[0])
 
     def select_message_ids(self, *, to: str | None, from_peer: str | None, peer: str | None,
-                           state: str | None, limit: int, exclude_paused: bool) -> list[str]:
+                           state: str | None, limit: int, exclude_paused: bool,
+                           exclude_held: str | None = None) -> list[str]:
+        """exclude_held (a time stamp; needs `to`): leave out the messages whose delivery to `to` is pending but
+        held back past that time (not_before, set by a nack), as a claim would."""
         clauses: list[str] = []
         params: list[Any] = []
         if to is not None:
@@ -238,6 +284,10 @@ class Store:
             params.extend([peer, peer])
         if exclude_paused:
             clauses.append("NOT EXISTS (SELECT 1 FROM threads t WHERE t.thread = m.thread AND t.paused = 1)")
+        if exclude_held is not None and to is not None:
+            clauses.append("NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.message_id = m.id AND d.peer = ? "
+                           f"AND {_STATE_SQL['pending']} AND d.not_before > ?)")
+            params.extend([to, exclude_held])
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         params.append(limit)
         rows = self.conn.execute(f"SELECT m.id FROM messages m{where} ORDER BY m.rowid LIMIT ?", params)
@@ -260,44 +310,114 @@ class Store:
             list(ids),
         ).fetchall()
 
-    def mark_delivered(self, message_id: str, peer: str, at: str) -> bool:
+    def claim(self, message_id: str, peer: str, at: str, lease_until: str, claimed_by: str | None) -> bool:
+        """Claim a pending delivery: delivered now, a lease, one more attempt, and the last error forgotten.
+        One held back past `at` (not_before) is not claimed."""
         cur = self.conn.execute(
-            "UPDATE deliveries SET delivered_at = ? WHERE message_id = ? AND peer = ? AND delivered_at IS NULL",
-            (at, message_id, peer),
+            "UPDATE deliveries SET delivered_at = ?, lease_until = ?, attempts = attempts + 1, claimed_by = ?, "
+            "last_error = NULL, not_before = NULL WHERE message_id = ? AND peer = ? "
+            "AND delivered_at IS NULL AND acked_at IS NULL AND dead_at IS NULL "
+            "AND (not_before IS NULL OR not_before <= ?)",
+            (at, lease_until, claimed_by, message_id, peer, at),
         )
         return cur.rowcount == 1
 
-    def unmark_delivered(self, message_id: str, peer: str) -> bool:
-        """Undo a claim made by mark_delivered for a delivery that was not handed over: pending again."""
+    def renew(self, message_id: str, peer: str, lease_until: str) -> bool:
+        """Move the lease of a claimed, unacked delivery to `lease_until`, when that is later than it has now."""
         cur = self.conn.execute(
-            "UPDATE deliveries SET delivered_at = NULL WHERE message_id = ? AND peer = ? "
-            "AND delivered_at IS NOT NULL AND acked_at IS NULL",
+            "UPDATE deliveries SET lease_until = ? WHERE message_id = ? AND peer = ? "
+            "AND delivered_at IS NOT NULL AND acked_at IS NULL AND dead_at IS NULL "
+            "AND (lease_until IS NULL OR lease_until < ?)",
+            (lease_until, message_id, peer, lease_until),
+        )
+        return cur.rowcount == 1
+
+    def release(self, message_id: str, peer: str, *, error: str | None = None, dead_at: str | None = None,
+                keep_error: bool = False, not_before: str | None = None) -> bool:
+        """Give a claimed, unacked delivery back: pending again, or a dead letter when dead_at is given.
+        `error` becomes last_error, unless keep_error (a give-back that is not a failure) leaves it as it is.
+        `not_before`: the delivery is pending but handed out by nothing before that time (the backoff of a nack)."""
+        cur = self.conn.execute(
+            "UPDATE deliveries SET delivered_at = NULL, lease_until = NULL, claimed_by = NULL, dead_at = ?, "
+            "not_before = ?, last_error = CASE WHEN ? THEN last_error ELSE ? END "
+            "WHERE message_id = ? AND peer = ? "
+            "AND delivered_at IS NOT NULL AND acked_at IS NULL AND dead_at IS NULL",
+            (dead_at, not_before, 1 if keep_error else 0, error, message_id, peer),
+        )
+        return cur.rowcount == 1
+
+    def requeue(self, message_id: str, peer: str) -> bool:
+        """An unacked delivery (claimed, dead or pending) starts over: pending, no attempts, no error."""
+        cur = self.conn.execute(
+            "UPDATE deliveries SET delivered_at = NULL, lease_until = NULL, claimed_by = NULL, dead_at = NULL, "
+            "last_error = NULL, not_before = NULL, attempts = 0 WHERE message_id = ? AND peer = ? AND acked_at IS NULL",
             (message_id, peer),
         )
         return cur.rowcount == 1
 
+    def set_attempts(self, message_id: str, peer: str, attempts: int) -> None:
+        self.conn.execute("UPDATE deliveries SET attempts = ? WHERE message_id = ? AND peer = ?",
+                          (attempts, message_id, peer))
+
+    def claimed_deliveries(self) -> list[sqlite3.Row]:
+        """Every claimed, unacked delivery (the startup reclaim looks at each one)."""
+        return self.conn.execute(
+            f"SELECT d.* FROM deliveries d WHERE {_CLAIMED} ORDER BY d.rowid"
+        ).fetchall()
+
+    def expired_deliveries(self, now: str) -> list[sqlite3.Row]:
+        """Claimed, unacked deliveries whose lease ended before `now` (the stamps compare as text)."""
+        return self.conn.execute(
+            f"SELECT d.* FROM deliveries d WHERE {_CLAIMED} AND d.lease_until IS NOT NULL AND d.lease_until < ? "
+            "ORDER BY d.rowid",
+            (now,),
+        ).fetchall()
+
+    def deliveries_claimed_by(self, claimed_by: str, peer: str | None = None) -> list[sqlite3.Row]:
+        """Claimed, unacked deliveries held by `claimed_by`; with `peer`, only that recipient's."""
+        sql = f"SELECT d.* FROM deliveries d WHERE {_CLAIMED} AND d.claimed_by = ?"
+        params: list[Any] = [claimed_by]
+        if peer is not None:
+            sql += " AND d.peer = ?"
+            params.append(peer)
+        return self.conn.execute(sql + " ORDER BY d.rowid", params).fetchall()
+
     def ack(self, message_id: str, peer: str, at: str) -> None:
         self.conn.execute(
-            "UPDATE deliveries SET acked_at = ?, delivered_at = COALESCE(delivered_at, ?) "
+            "UPDATE deliveries SET acked_at = ?, delivered_at = COALESCE(delivered_at, ?), lease_until = NULL "
             "WHERE message_id = ? AND peer = ? AND acked_at IS NULL",
             (at, at, message_id, peer),
         )
 
-    def pending_message_ids(self, peer: str) -> list[str]:
+    def pending_message_ids(self, peer: str, now: str | None = None) -> list[str]:
+        """The peer's pending deliveries on pairs that are not paused, oldest first. With `now`, only those that
+        may be handed out at that time: one held back by a nack (not_before later than `now`) is left out."""
+        held = "" if now is None else " AND (d.not_before IS NULL OR d.not_before <= ?)"
         rows = self.conn.execute(
             "SELECT m.id FROM deliveries d "
             "JOIN messages m ON m.id = d.message_id "
             "JOIN threads t ON t.thread = m.thread "
-            "WHERE d.peer = ? AND d.delivered_at IS NULL AND t.paused = 0 ORDER BY m.rowid",
-            (peer,),
+            f"WHERE d.peer = ? AND d.delivered_at IS NULL AND d.dead_at IS NULL AND t.paused = 0{held} "
+            "ORDER BY m.rowid",
+            (peer,) if now is None else (peer, now),
         ).fetchall()
         return [row[0] for row in rows]
+
+    def next_not_before(self, now: str, peer: str | None = None) -> str | None:
+        """The earliest time a pending delivery held back past `now` may be handed out again (of `peer`, or of
+        anyone), or None when nothing is held back."""
+        sql = (f"SELECT MIN(d.not_before) FROM deliveries d WHERE {_STATE_SQL['pending']} AND d.not_before > ?")
+        params: list[Any] = [now]
+        if peer is not None:
+            sql += " AND d.peer = ?"
+            params.append(peer)
+        return self.conn.execute(sql, params).fetchone()[0]
 
     def pending_on_pair(self, pair: str) -> list[sqlite3.Row]:
         return self.conn.execute(
             "SELECT d.peer AS peer, m.id AS message_id FROM deliveries d "
             "JOIN messages m ON m.id = d.message_id "
-            "WHERE m.thread = ? AND d.delivered_at IS NULL ORDER BY m.rowid",
+            "WHERE m.thread = ? AND d.delivered_at IS NULL AND d.dead_at IS NULL ORDER BY m.rowid",
             (pair,),
         ).fetchall()
 
@@ -388,6 +508,6 @@ class Store:
             "paused_pairs": count("SELECT COUNT(*) FROM threads WHERE paused = 1"),
             "deliveries": {
                 state: count(f"SELECT COUNT(*) FROM deliveries d WHERE {_STATE_SQL[state]}")
-                for state in ("pending", "delivered", "acked")
+                for state in ("pending", "delivered", "acked", "dead")
             },
         }

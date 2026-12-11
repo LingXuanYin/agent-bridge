@@ -37,6 +37,13 @@ def no_real_process_probe(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(claude_sessions, "process_creation_filetime", lambda pid: None)
 
 
+@pytest.fixture(autouse=True)
+def no_session_scan_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    """scan() keeps its result for a moment in production; tests write session files and read them back at once."""
+    monkeypatch.setattr(claude_sessions, "CACHE_SEC", 0)
+    claude_sessions.clear_cache()
+
+
 @pytest.fixture
 def clock() -> FakeClock:
     return FakeClock()

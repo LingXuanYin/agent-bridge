@@ -321,3 +321,21 @@ def test_launch_session_dsh_opens_the_session_in_a_running_dsh(live):
         assert future.result(timeout=15) == {"accepted": True}
     assert launched["status"] == "launched" and launched["runtime"] == "dsh"
     assert launched["peer"] == "dsh-helper" and launched["handle"] == "session-mcp-1" and launched["alive"] is True
+
+
+def test_list_peers_passes_the_gateway_role_and_integrity_through_and_no_tool_was_added(live):
+    """Delivery redesign §3.6: MCP gets no new tool; a peer's meta (role, integrity) comes back as registered."""
+    with live.client() as http:
+        http.post("/api/peers/register", json={
+            "peer": "agent-bridge-gateway-high", "runtime": "claude", "handle": "sess-g", "workspace": "/workspace/app",
+            "meta": {"integrity": "S-1-16-12288", "role": "gateway"}}).raise_for_status()
+
+    async def scenario(client: Client):
+        tools = (await client.list_tools()).tools
+        peers = payload(await client.call_tool("list_peers", {}))["peers"]
+        return tools, peers
+
+    tools, peers = run_mcp(live, scenario)
+    assert sorted(tool.name for tool in tools) == EXPECTED_TOOLS
+    assert [(p["peer"], p["meta"]) for p in peers] == [
+        ("agent-bridge-gateway-high", {"integrity": "S-1-16-12288", "role": "gateway"})]

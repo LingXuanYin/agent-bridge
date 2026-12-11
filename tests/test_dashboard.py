@@ -102,6 +102,14 @@ def test_page_wires_the_pair_pause_endpoints_and_events(live: LiveServer) -> Non
     assert [word for word in PAUSE_WIRING if word not in served] == []
 
 
+def test_page_shows_dead_letters_and_handles_the_give_back_events(live: LiveServer) -> None:
+    """Delivery redesign: a delivery can be dead, and a claim can be given back (nack, expired lease, requeue)."""
+    _, _, text = _served_root(live)
+    for token in ("message_nacked", "message_dead", "message_requeued", ".dlv.dead", "st-dead",
+                  "未送达，已停止重试", "Not delivered, stopped retrying", "d.attempts", "d.last_error"):
+        assert token in text, token
+
+
 def test_page_carries_the_graph_panel_labels(live: LiveServer) -> None:
     _, _, served = _served_root(live)
     assert [label for label in GRAPH_LABELS if label not in served] == []
@@ -193,7 +201,7 @@ def test_every_key_the_page_references_exists_in_both_tables(live: LiveServer) -
     code = served.replace(_i18n_block(served), "")
     refs = {key for key in re.findall(r"""'([a-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+)'""", code) if not key.startswith("agentBridge.")}
     refs |= set(re.findall(r'data-i18n(?:-aria|-title|-ph)?="([^"]+)"', code))
-    refs |= {"status.busy", "status.idle", "status.offline", "dlv.pending", "dlv.delivered", "dlv.acked",
+    refs |= {"status.busy", "status.idle", "status.offline", "dlv.pending", "dlv.delivered", "dlv.acked", "dlv.dead",
              "launch.launched", "launch.registered", "launch.timeout", "launch.failed"}  # looked up by a computed key
     assert sorted(refs - set(table["en"])) == []
     assert sorted(refs - set(table["zh"])) == []

@@ -2,7 +2,8 @@
 
 For every Antigravity peer registered from the App (meta.surface == "app") it holds the peer's Bridge
 waiter (GET /api/peers/<peer>/wait), and delivers each message it takes with
-`agentapi send-message`, then acks it. A failed delivery is logged and not acked.
+`agentapi send-message`, then acks it. A failed delivery is logged and nacked (POST /api/messages/<id>/nack): the
+Bridge puts it back to pending at once, instead of leaving it taken-but-unacked until the lease runs out.
 
 Stdlib only. Logs go to stderr (the App keeps them in the sidecar log).
 """
@@ -22,6 +23,8 @@ BRIDGE = os.environ.get("AGENT_BRIDGE_URL") or "http://127.0.0.1:7788"
 DISCOVER_SEC = 5
 WAIT_SEC = 25
 BODY_MAX = 5500  # keeps the whole command line well inside Windows' limit
+FAILURE_PAUSE_SEC = 5  # after a failed push: the nacked message is pending again, so do not take it straight back
+PUSHED_MAX = 500  # (peer, message id) pairs remembered, so a message handed out twice is not pushed twice
 # Runtime text in English or Chinese (see lang()). The envelope and the ids never change.
 TEXT = {
     "en": {
@@ -209,18 +212,58 @@ def format_message(m, peer):
 
 
 def deliver(argv, handle, m, peer):
+    """None when the message was pushed, else the reason it was not (also logged)."""
     title = f"⇄ {one(m.get('from'))}"
     cmd = argv + ["send-message", f"--title={title}", handle, format_message(m, peer)]
     try:
         done = subprocess.run(cmd, capture_output=True, timeout=30)
     except (OSError, subprocess.SubprocessError) as exc:
-        log(f"{peer}: agentapi failed for {m.get('id')}: {exc}")
-        return False
+        reason = f"agentapi failed: {exc}"
+        log(f"{peer}: {reason} for {m.get('id')}")
+        return reason
     if done.returncode != 0:
-        log(f"{peer}: agentapi exit {done.returncode} for {m.get('id')}: "
-            f"{done.stderr.decode('utf-8', 'replace').strip()[:300]}")
-        return False
-    return True
+        reason = f"agentapi exit {done.returncode}: {done.stderr.decode('utf-8', 'replace').strip()[:300]}"
+        log(f"{peer}: {reason} for {m.get('id')}")
+        return reason
+    return None
+
+
+class Pushed:
+    """The (peer, message id) pairs this relay pushed, the most recent PUSHED_MAX. Delivery is at least once: the
+    Bridge hands a message out again when its ack was lost or its lease ran out, and a conversation must not get
+    it twice. One instance for the process: a peer's Worker is replaced when its handle changes."""
+
+    def __init__(self, limit):
+        self.limit, self.keys, self.lock = limit, {}, threading.Lock()
+
+    def has(self, peer, message_id):
+        with self.lock:
+            return (peer, message_id) in self.keys
+
+    def add(self, peer, message_id):
+        with self.lock:
+            self.keys.pop((peer, message_id), None)
+            self.keys[(peer, message_id)] = True
+            while len(self.keys) > self.limit:
+                del self.keys[next(iter(self.keys))]
+
+
+PUSHED = Pushed(PUSHED_MAX)
+
+
+def nack(peer, m, reason):
+    """Tell the Bridge this delivery did not happen. Best effort: when it fails (an older Bridge without /nack, a
+    transport error) the lease expiry still returns the message."""
+    try:
+        attempts = m.get("attempts")  # the claim being given back: a late nack of an older claim is ignored by the Bridge
+        code, _ = call("POST", f"/api/messages/{urllib.parse.quote(str(m.get('id')), safe='')}/nack",
+                       {"peer": peer, "reason": reason[:500],
+                        **({"attempt": attempts} if isinstance(attempts, int) and not isinstance(attempts, bool) else {})})
+    except OSError as exc:
+        log(f"{peer}: nack of {m.get('id')} failed: {exc}")
+        return
+    if code != 200:
+        log(f"{peer}: nack of {m.get('id')} answered {code}")
 
 
 class Worker(threading.Thread):
@@ -252,14 +295,18 @@ class Worker(threading.Thread):
                 log(f"{self.peer}: handle {self.handle[:8]} superseded; worker ends")
                 return
             for m in res.get("messages") or []:
-                if deliver(self.argv, self.handle, m, self.peer):
+                again = PUSHED.has(self.peer, str(m.get("id")))  # pushed before: ack it again, never push it twice
+                failure = None if again else deliver(self.argv, self.handle, m, self.peer)
+                if failure is None:
+                    PUSHED.add(self.peer, str(m.get("id")))
                     try:
                         call("POST", f"/api/messages/{urllib.parse.quote(str(m.get('id')), safe='')}/ack",
                              {"peer": self.peer})
                     except OSError as exc:
                         log(f"{self.peer}: ack of {m.get('id')} failed: {exc}")
-                else:  # left delivered-unacked; it shows on the dashboard for the human
-                    self.stopped.wait(5)
+                else:  # back to pending at once; the Bridge counts the attempt and finally parks it as dead
+                    nack(self.peer, m, failure)
+                    self.stopped.wait(FAILURE_PAUSE_SEC)
 
 
 def app_peers(board):

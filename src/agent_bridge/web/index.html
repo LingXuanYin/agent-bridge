@@ -210,6 +210,8 @@ svg{display:block}
 .dlv i{width:6px;height:6px;border-radius:50%;flex:0 0 auto;background:var(--text-3)}
 .dlv.delivered i{background:var(--warn)}
 .dlv.acked i{background:var(--ok)}
+.dlv.dead{color:var(--danger)}
+.dlv.dead i{background:var(--danger)}
 .card-extra{margin-left:auto;display:flex;align-items:center;gap:10px;min-width:0;opacity:0;transition:opacity 140ms ease-out}
 .card:hover .card-extra,.card:focus-within .card-extra{opacity:1}
 .lnk{font-size:12px;color:var(--text-2);white-space:nowrap;text-decoration:underline;text-underline-offset:3px}
@@ -332,6 +334,7 @@ svg{display:block}
 .sw-state.st-pending{fill:var(--surface);stroke:var(--text-3)}
 .sw-state.st-delivered{fill:var(--warn);stroke:var(--warn)}
 .sw-state.st-acked{fill:var(--ok);stroke:var(--ok)}
+.sw-state.st-dead{fill:var(--danger);stroke:var(--danger)}
 .sw-reply{fill:none;stroke:var(--text-3);stroke-width:1.3;stroke-dasharray:4 3}
 .sw-reply-arrow{fill:var(--text-3)}
 
@@ -605,6 +608,9 @@ svg{display:block}
    'dlv.pending': 'Pending',
    'dlv.delivered': 'Delivered',
    'dlv.acked': 'Received',
+   'dlv.dead': 'Not delivered, stopped retrying',
+   'dlv.tries': '{label}, attempt {n}',
+   'dlv.error': '{label} ({error})',
    'dlv.stale': 'Waiting too long',
    'dlv.title': '{label}: {time}',
    'dlv.sessions': '{n} sessions',
@@ -779,6 +785,9 @@ svg{display:block}
    'dlv.pending': '待接收',
    'dlv.delivered': '已送达',
    'dlv.acked': '已收到',
+   'dlv.dead': '未送达，已停止重试',
+   'dlv.tries': '{label}，第 {n} 次投递',
+   'dlv.error': '{label}（{error}）',
    'dlv.stale': '等待过久',
    'dlv.title': '{label}：{time}',
    'dlv.sessions': '{n} 个会话',
@@ -897,7 +906,8 @@ svg{display:block}
  function lookup(prefix, value) { return Object.prototype.hasOwnProperty.call(I18N.en, prefix + value) ? t(prefix + value) : value; }
  // ---- end i18n
  var EVENT_NAMES =['snapshot', 'peer_updated', 'peer_rebound', 'message_created',
-  'message_delivered', 'message_acked', 'pair_paused', 'pair_resumed', 'launch_updated'];
+  'message_delivered', 'message_acked', 'message_nacked', 'message_dead', 'message_requeued',
+  'pair_paused', 'pair_resumed', 'launch_updated'];
  var RUNTIME_KEYS = ['antigravity', 'claude', 'codex', 'dsh', 'human'];
  var STREAM_LIMIT = 200, SWIM_LATEST = 24, SWIM_FILTER_MAX = 60, TICK_MS = 30000;
  var PEER_DEBOUNCE_MS = 200, RECONNECT_MS = 3000, PULSE_MS = 1400, FLASH_MS = 1800;
@@ -1217,18 +1227,21 @@ function attentionCount() { return state.pauses.size + state.messages.filter(isS
  }
  function deliveryNode(m, d) {
   var stale = isStaleDelivery(m, d), label = stale ? t('dlv.stale') : lookup('dlv.', d.state);
-  var when = d.state === 'acked' ? d.acked_at : (d.state === 'delivered' ? d.delivered_at : null);
-  return h('span', { class: 'dlv ' + d.state + (stale ? ' stale' : ''), title: when ? t('dlv.title', { label: label, time: msgTime(when) }) : label }, [
+  var when = d.state === 'acked' ? d.acked_at : (d.state === 'delivered' ? d.delivered_at : (d.state === 'dead' ? d.dead_at : null));
+  // A delivery that was claimed more than once, or failed: the hover text says how often and why.
+  var tip = d.state !== 'acked' && d.attempts > 1 ? t('dlv.tries', { label: label, n: d.attempts }) : label;
+  if (d.state !== 'acked' && d.last_error) tip = t('dlv.error', { label: tip, error: d.last_error });
+  return h('span', { class: 'dlv ' + d.state + (stale ? ' stale' : ''), title: when ? t('dlv.title', { label: tip, time: msgTime(when) }) : tip }, [
    h('i'), d.peer + ' · ' + label
   ]);
  }
  // More than three recipients: one summary line, the per-recipient list only when expanded.
  function deliveryFoot(m, list) {
   if (list.length <= 3) return list.map(function (d) { return deliveryNode(m, d); });
-  var counts = { acked: 0, delivered: 0, pending: 0 };
+  var counts = { acked: 0, delivered: 0, pending: 0, dead: 0 };
   list.forEach(function (d) { if (counts[d.state] !== undefined) counts[d.state] += 1; });
   var open = state.dlvOpen.has(m.id), parts = [h('span', { class: 'dlv-n', text: t('dlv.sessions', { n: list.length }) })];
-  [['acked', t('dlv.acked')], ['delivered', t('dlv.delivered')], ['pending', t('dlv.pending')]].forEach(function (kv) {
+  [['acked', t('dlv.acked')], ['delivered', t('dlv.delivered')], ['pending', t('dlv.pending')], ['dead', t('dlv.dead')]].forEach(function (kv) {
    if (!counts[kv[0]]) return;
    parts.push(h('span', { class: 'dlv ' + kv[0] }, [h('i'), kv[1] + ' ' + counts[kv[0]]]));
   });
@@ -1543,6 +1556,9 @@ function attentionCount() { return state.pauses.size + state.messages.filter(isS
   else if (name === 'message_created') { if (applyCreated(data)) { if (!state.follow) state.newSinceFollow += 1; scheduleRender(); } schedulePeers(); }
   else if (name === 'message_delivered') { applyDelivered(data); scheduleRender(); }
   else if (name === 'message_acked') { applyAcked(data); scheduleRender(); schedulePeers(); }
+  else if (name === 'message_nacked') { applyReturned(data, 'pending'); scheduleRender(); }
+  else if (name === 'message_dead') { applyReturned(data, 'dead'); scheduleRender(); }
+  else if (name === 'message_requeued') { applyReturned(data, 'requeued'); scheduleRender(); }
   else if (name === 'pair_paused') { applyPause(data, true); scheduleRender(); }
   else if (name === 'pair_resumed') { applyPause(data, false); scheduleRender(); }
   else if (name === 'launch_updated') { applyLaunch(data); scheduleRender(); }
@@ -2450,7 +2466,20 @@ function renderSendStatus() {
  function applyDelivered(d) {
   var m = state.byId.get(d.id);
   if (!m) return;
-  (m.deliveries || []).forEach(function (x) { if (x.peer === d.peer && x.state === 'pending') { x.state = 'delivered'; x.delivered_at = d.delivered_at; } });
+  (m.deliveries || []).forEach(function (x) { if (x.peer === d.peer && x.state === 'pending') { x.state = 'delivered'; x.delivered_at = d.delivered_at; x.lease_until = d.lease_until || null; if (typeof d.attempts === 'number') x.attempts = d.attempts; x.last_error = null; } });
+ }
+ // A claim was given back (nack, expired lease), the delivery became a dead letter, or a person requeued it.
+ function applyReturned(d, kind) {
+  var m = state.byId.get(d.id);
+  if (!m) return;
+  (m.deliveries || []).forEach(function (x) {
+   if (x.peer !== d.peer || x.state === 'acked') return;
+   x.delivered_at = null; x.lease_until = null; x.claimed_by = null;
+   if (kind === 'requeued') { x.state = 'pending'; x.attempts = 0; x.last_error = null; x.dead_at = null; return; }
+   x.state = kind; x.last_error = d.reason || x.last_error || null;
+   if (typeof d.attempts === 'number') x.attempts = d.attempts;
+   if (kind === 'dead') x.dead_at = new Date().toISOString();
+  });
  }
  function applyAcked(a) {
   var m = state.byId.get(a.id);

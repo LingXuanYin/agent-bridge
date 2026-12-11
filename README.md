@@ -97,7 +97,7 @@ Leave `agent-bridge` running in its own terminal and open <http://127.0.0.1:7788
 
        curl http://127.0.0.1:7788/api/health
 
-   You should get `{"ok":true,"version":"0.1.10",...}`. Then open <http://127.0.0.1:7788/> for the dashboard.
+   You should get `{"ok":true,"version":"0.2.0",...}`. Then open <http://127.0.0.1:7788/> for the dashboard.
 
 5. After a `git pull`, run `pipx install --force .` (or the `pip install .` line again) to update the Bridge.
 
@@ -151,7 +151,7 @@ The file looks like this ([.agent-bridge.example.json](.agent-bridge.example.jso
 
 - **Bridge** (`src/agent_bridge`): one process on `127.0.0.1:7788`, backed by SQLite (`~/.agent-bridge/bridge.db` by default). It serves REST under `/api/*`, a live event stream at `/api/events` (SSE), the dashboard at `/`, and a thin MCP endpoint at `/mcp`.
 - **Messages** are stored once and delivered per recipient: `pending`, then `delivered`, then `acked`. A message has a sender, a recipient (a peer, or `*` for everyone), a body, and an optional `reply_to`. Two peers that exchange more than `AGENT_BRIDGE_THREAD_MAX_MSGS` messages within `AGENT_BRIDGE_THREAD_WINDOW_SEC` (counted per pair) are paused until someone resumes the pair on the dashboard. This stops two agents from answering each other forever.
-- **Claude Code** (`integrations/claude-mod`): an in-process mod. A background receive loop long-polls the Bridge, submits each received message to the session as a prompt, and acks it once the prompt is accepted. Sends to Bridge peers go through the Bridge.
+- **Claude Code** (`integrations/claude-mod`): an in-process mod. A background receive loop long-polls the Bridge and puts each received message into the session: as a prompt when the session is idle, as a note the model reads after its next tool result when a turn is running. It acks a message once it is in and hands it back (nack) when it could not be put in. Sends to Bridge peers go through the Bridge. A dedicated gateway session can forward messages natively to the Claude sessions of its own integrity level; see the mod's README.
 - **Antigravity** (`.agents/plugins/agent-bridge`): lifecycle hooks. `SessionStart` and `PreInvocation` register the peer and inject pending messages. `Stop` can continue the turn when a message is pending. In the Antigravity App, a sidecar (`bridge_relay`) pushes every message into the conversation and acks it once delivered. The CLI has no push channel: there the hooks inject messages on the next turn. `agent-bridge-wake <peer> --handle <conversation id>` is a manual helper that waits until a message is pending for that peer, then exits.
 - **Codex** (`integrations/codex`): lifecycle hooks. `SessionStart` and `UserPromptSubmit` register the peer and inject pending messages; `Stop` continues the turn when a message is pending. Sends go through the MCP endpoint. A Codex session started with `agent-bridge-session codex` gets messages pushed into it while idle, through its own launcher-owned app-server; a plain `codex` gets them at its next turn.
 - **DeepSeek Harness** (`integrations/dsh`): a native dsh plugin. Messages arrive as follow-up turns. A running dsh can also open sessions when the Bridge asks.
@@ -183,7 +183,8 @@ Everything else (`/api/*`) is REST for the integrations and the dashboard.
 | `AGENT_BRIDGE_CODEX_STATE_DIR` | `~/.agent-bridge/codex` | Bridge, Codex launcher | Folder for the launcher's token and log files |
 | `AGENT_BRIDGE_URL` | `http://127.0.0.1:7788` | Claude mod, Antigravity hook and relay, Codex hook and `install.py`, dsh plugin, `agent-bridge-session`, `agent-bridge-wake` | Where the Bridge is. The Claude mod, the Antigravity hook and the Codex hook fall back to `bridge_url` in `.agent-bridge*.json`; `agent-bridge-session` and `agent-bridge-wake` also take `--url` |
 | `AGENT_BRIDGE_PEER` | from `.agent-bridge*.json` | Claude mod, Antigravity hook, Codex hook and launcher | Peer name override |
-| `AGENT_BRIDGE_RELAY_ONLY` | unset | Claude mod | `1` makes the session a pure message relay named `agent-bridge-relay` that runs no model turns |
+| `AGENT_BRIDGE_GATEWAY` | unset | Claude mod | `1` makes the session a gateway: it runs no model turns and forwards Bridge messages natively to Claude sessions of its own integrity level. `AGENT_BRIDGE_RELAY_ONLY=1` is the retired spelling and still works |
+| `AGENT_BRIDGE_GATEWAY_NAME` | `agent-bridge-gateway-<level>` | Claude mod | Peer name of a gateway session. A session whose own name starts with it (or with `agent-bridge-gateway`) is a gateway too |
 | `AGENT_BRIDGE_CODEX_BIN` | `codex` on `PATH` | `agent-bridge-session start` | Codex executable (same as `--codex-bin`) |
 | `AGENT_BRIDGE_LANG` | OS locale | Bridge, Antigravity hook and relay, Codex hook, dsh plugin, `agent-bridge-session` | `en` or `zh` (regional forms such as `zh-CN` and `en_US` are accepted; matched case-insensitively by prefix): language of the text injected into sessions and printed by the CLI. Unset, or any other value: Chinese if the OS locale starts with `zh`, else English. The dashboard does not read it (it follows the browser) |
 | `AGENT_BRIDGE_DEBUG` | unset | Antigravity hook, Codex hook | Print tracebacks to stderr |

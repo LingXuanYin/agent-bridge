@@ -38,7 +38,7 @@ from . import claude_sessions, codex_push, db
 Runtime = Literal["antigravity", "claude", "codex", "dsh", "human", "other"]
 Status = Literal["busy", "idle", "offline"]
 Priority = Literal["normal", "urgent"]
-StateFilter = Literal["pending", "delivered", "acked", "unacked"]
+StateFilter = Literal["pending", "delivered", "acked", "unacked", "dead"]
 LaunchStatus = Literal["launched", "registered", "timeout", "failed"]
 
 BODY_MAX_BYTES = 32768
@@ -75,6 +75,20 @@ DSH_LAUNCH_TIMEOUT = 30  # seconds a launch waits for the host's answer
 DSH_HOST_STALE_SEC = 30  # a host with no open long-poll stays available this long after its last poll
 HOLDER_SILENT_SEC = 12 * 3600  # a non-Claude peer silent this long no longer holds its derived name
 DSH_DISCONNECT_CHECK_SEC = 1.0  # how often an idle launcher long-poll checks that its dsh is still connected
+# Delivery leases (see Bridge._claim): a request may ask for its own lease, kept within these bounds.
+LEASE_MIN_SEC = 30
+LEASE_MAX_SEC = 3600
+# A nacked delivery is held back nack_backoff_sec times these, one step per claim already made (see _backoff_seconds).
+BACKOFF_STEPS = (1, 3, 9, 24, 60)
+LAST_ERROR_MAX_BYTES = 500  # a nack reason is cut to this many UTF-8 bytes
+EXPIRED_REASON = "lease expired"
+LEGACY_REASON = "legacy unacked"
+REBOUND_REASON = "peer rebound to a new handle"
+# A gateway is a Claude session that runs no model turn and only forwards Bridge messages natively to Claude
+# sessions of its own integrity level (ADR 0002). It is known by meta.role, never by its name; "relay" is the
+# role's old name.
+GATEWAY_ROLES = ("gateway", "relay")
+GATEWAY_CLAIM_PREFIX = "gw:"  # claimed_by of a delivery a gateway took: "gw:<gateway peer name>"
 _log = logging.getLogger(__name__)
 
 # Runtime text in English or Chinese (see lang()). The envelope, ids and error detail strings never change.
@@ -137,6 +151,9 @@ class BridgeError(Exception):
 #   summary_too_long        400  summary > 200 chars
 #   message_not_found       404
 #   peer_not_registered     409  wait() on a peer that never registered
+#   peer_name_taken         409  register_peer(): the name is held by another handle that is online; detail is
+#                                the JSON text {"holder_handle": ..., "status": "busy"|"idle"}
+#   already_acked           409  requeue_message() on a delivery that was acked
 #   launch_not_found        404  update_launch() on an unknown launch id
 #   peer_online             409  launch_antigravity() / launch_dsh() / launch_session (MCP) for a peer name that is online now
 #   antigravity_unavailable 503  launch_antigravity() when the Bridge is not the Antigravity App sidecar
@@ -154,6 +171,13 @@ class Settings:
     thread_max_msgs: int = 12         # AGENT_BRIDGE_THREAD_MAX_MSGS: per peer pair (see send_message)
     thread_window_sec: int = 120      # AGENT_BRIDGE_THREAD_WINDOW_SEC: the per-pair window in seconds
     wait_max_sec: int = 600           # cap for wait(timeout)
+    lease_sec: int = 300              # AGENT_BRIDGE_LEASE_SEC: a claim must be acked or nacked within this
+    max_attempts: int = 8             # AGENT_BRIDGE_MAX_ATTEMPTS: a failure at this many claims makes a dead letter
+    relay_block_sec: int = 600        # AGENT_BRIDGE_RELAY_BLOCK_SEC: a gateway that nacked a target is not used for it this long
+    legacy_dead_sec: int = 86400      # AGENT_BRIDGE_LEGACY_DEAD_SEC: at start, a lease-less claim older than this is dead
+    reaper_interval_sec: float = 15   # AGENT_BRIDGE_REAPER_SEC: how often expired leases are reclaimed in the background
+    nack_backoff_sec: float = 5       # a nacked delivery is held back this long after its 1st claim (BACKOFF_STEPS)
+    nack_backoff_max_sec: float = 300  # the longest a nacked delivery is held back
 
 
 # ------------------------------------------------------------------ helpers
@@ -249,17 +273,49 @@ def _auto_summary(body: str) -> str:
     return ""
 
 
-def _state_of(delivered_at: str | None, acked_at: str | None) -> str:
+def _state_of(delivered_at: str | None, acked_at: str | None, dead_at: str | None = None) -> str:
     if acked_at is not None:
         return "acked"
+    if dead_at is not None:
+        return "dead"
     if delivered_at is not None:
         return "delivered"
     return "pending"
 
 
+def _cut_utf8(text: str, limit: int) -> str:
+    """`text` cut to at most `limit` UTF-8 bytes, never in the middle of a character."""
+    raw = text.encode("utf-8", "replace")
+    return text if len(raw) <= limit else raw[:limit].decode("utf-8", "ignore")
+
+
+def _meta_of(row: Any) -> dict:
+    meta = json.loads(row["meta"])
+    return meta if isinstance(meta, dict) else {}
+
+
+def _is_gateway(meta: dict) -> bool:
+    return meta.get("role") in GATEWAY_ROLES
+
+
 def _pair_key(a: str, b: str) -> str:
     """Circuit-breaker key of a conversation: the two peer names sorted and joined. A broadcast from X is (X, "*")."""
     return PAIR_SEP.join(sorted((a, b)))
+
+
+def _delivery_view(d: Any) -> dict:
+    return {
+        "peer": d["peer"],
+        "state": _state_of(d["delivered_at"], d["acked_at"], d["dead_at"]),
+        "delivered_at": d["delivered_at"],
+        "acked_at": d["acked_at"],
+        "attempts": d["attempts"],
+        "lease_until": d["lease_until"],
+        "claimed_by": d["claimed_by"],
+        "last_error": d["last_error"],
+        "dead_at": d["dead_at"],
+        "not_before": d["not_before"],
+    }
 
 
 def _message_view(row: Any, deliveries: list[Any]) -> dict:
@@ -274,15 +330,7 @@ def _message_view(row: Any, deliveries: list[Any]) -> dict:
         "body": row["body"],
         "refs": json.loads(row["refs"]),
         "created_at": row["created_at"],
-        "deliveries": [
-            {
-                "peer": d["peer"],
-                "state": _state_of(d["delivered_at"], d["acked_at"]),
-                "delivered_at": d["delivered_at"],
-                "acked_at": d["acked_at"],
-            }
-            for d in deliveries
-        ],
+        "deliveries": [_delivery_view(d) for d in deliveries],
     }
 
 
@@ -423,11 +471,11 @@ class _DshHost:
 class _Waiter:
     """The single active waiter of a peer: a wake event plus a superseded flag."""
 
-    def __init__(self, relay: bool = False, only: bool = False) -> None:
+    def __init__(self, claude: bool = False, only: bool = False) -> None:
         self.event = asyncio.Event()
         self.superseded = False
-        self.relay = relay  # a Claude waiter that also forwards messages to other online Claude peers
-        self.only = only  # the dedicated relay session: forwards only, never takes messages of its own
+        self.claude = claude  # the waiter of a Claude peer: it leaves its messages to a gateway when one is routed
+        self.only = only  # a gateway's waiter (relay=only): forwards only, never takes messages of its own
 
     def wake(self) -> None:
         self.event.set()
@@ -456,16 +504,28 @@ class Bridge:
         self._push_tasks: dict[str, asyncio.Task] = {}  # peer -> its Codex push drain (at most one per peer)
         self._push_claims: dict[str, str] = {}  # peer -> message id claimed by a push still in flight
         self._push_blocked: dict[str, tuple[str, str]] = {}  # peer -> (handle, meta) of its last failed push
+        # (gateway, target) -> (gateway handle, target handle, blocked through): a gateway that nacked a target
+        # is not routed for it until then, or until either session is replaced. In memory only.
+        self._relay_blocks: dict[tuple[str, str], tuple[str, str, datetime]] = {}
+        self._held_timers: set[asyncio.TimerHandle] = set()  # one per held-back delivery: tells its peer when it is due
+        self._closed = False
+        self._reclaim_at_start()  # no claim of the previous run stays delivered-unacked for ever
 
     def close(self) -> None:
         """Close the DB connection; resolve every open waiter with status "superseded". Codex pushes in flight
         give their claimed messages back to pending first, so the hooks still deliver them."""
+        if self._closed:
+            return
+        self._closed = True
         for peer, message_id in self._push_claims.items():
-            self._db.unmark_delivered(message_id, peer)
+            self._db.release(message_id, peer, keep_error=True)
         self._push_claims.clear()
         for task in self._push_tasks.values():
             task.cancel()
         self._push_tasks.clear()
+        for timer in self._held_timers:
+            timer.cancel()
+        self._held_timers.clear()
         for waiter in self._waiters.values():
             waiter.supersede()
         self._waiters.clear()
@@ -475,9 +535,12 @@ class Bridge:
     def subscribe(self) -> "Subscription":
         """Register an SSE subscriber. Returns an object with `async get() -> dict`
         (next event) and `close()`. Each event is {"event": <name>, "data": <dict>}.
-        Event names: peer_updated, peer_rebound, message_created, message_delivered,
-        message_acked, pair_paused, pair_resumed, launch_updated. (`snapshot` is built by the
-        SSE route from `snapshot()` below, not pushed through here.)"""
+        Event names: peer_updated, peer_rebound, message_created, message_delivered
+        {"id", "peer", "delivered_at", "lease_until", "attempts"}, message_acked, message_nacked
+        {"id", "peer", "reason", "attempts"} (a claim was given back: pending again, or dead when message_dead
+        follows), message_dead {"id", "peer", "reason"}, message_requeued {"id", "peer"}, pair_paused,
+        pair_resumed, launch_updated. (`snapshot` is built by the SSE route from `snapshot()` below, not pushed
+        through here.)"""
         subscription = Subscription(self._unsubscribe)
         self._subscriptions.append(subscription)
         return subscription
@@ -505,7 +568,7 @@ class Bridge:
 
     def stats(self) -> dict:
         """Bridge-wide counters: {"total_messages", "paused_pairs",
-        "deliveries": {"pending", "delivered", "acked"}, "active_waiters", "sse_clients"}."""
+        "deliveries": {"pending", "delivered", "acked", "dead"}, "active_waiters", "sse_clients"}."""
         return {
             **self._db.stats_counts(),
             "active_waiters": len(self._waiters),
@@ -541,29 +604,59 @@ class Bridge:
         return f"{base}-{digits[:len(digits) // 4 * 4]}"  # only reached when every length is held online
 
     def _holder_gone(self, row: Any, now: str) -> bool:
-        """Whether a derived name held by `row` is free for a newcomer. A Claude holder: its registry liveness
-        (computed status). Any other: only a stored offline status, or silence past HOLDER_SILENT_SEC. The computed
-        status alone is not enough: an idle Codex peer reads offline after offline_sec and still takes its messages."""
+        """Whether a derived name held by `row` is free for a newcomer. A Claude holder: its computed status (its
+        mod long-polls for as long as the session lives, so offline means gone). Any other: only a stored offline
+        status, or silence past HOLDER_SILENT_SEC. The computed status alone is not enough there: an idle Codex
+        peer reads offline after offline_sec and still takes its messages."""
         if row["runtime"] == "claude":
             return self._compute_peer(row, now)["status"] == "offline"
         return row["status"] == "offline" or _age_seconds(now, row["last_seen_at"]) > HOLDER_SILENT_SEC
 
+    def _holder_online(self, row: Any, computed: dict) -> bool:
+        """Whether the holder of a name still holds it against a newcomer (register_peer, 409). Not offline by
+        _compute_peer, and for a Claude peer also an active waiter: the registry and last_seen_at alone keep an
+        exited Claude session "online" for offline_sec."""
+        if computed["status"] == "offline":
+            return False
+        return row["runtime"] != "claude" or row["peer"] in self._waiters
+
     def register_peer(self, peer: str, runtime: Runtime, handle: str, workspace: str,
                       status: Status | None = None, pid: int | None = None,
-                      meta: dict | None = None, derived: bool = False) -> dict:
+                      meta: dict | None = None, derived: bool = False, takeover: bool = False,
+                      fresh: bool = False) -> dict:
         """Create or rebind a Peer. Returns the Peer dict (see list_peers).
         If the peer existed with a different handle: emit peer_rebound
-        {"peer", "old_handle", "new_handle"} and resolve that peer's active waiter
-        with "superseded". Always emit peer_updated. Sets last_seen_at=now.
+        {"peer", "old_handle", "new_handle"}, resolve that peer's active waiter
+        with "superseded", and give the old handle's unacked claims back to pending (_return_claims).
+        Always emit peer_updated. Sets last_seen_at=now.
         Default status when omitted: "busy".
         derived=True means `peer` is a default name a hook computed from the folder (not one the user chose):
-        the Bridge picks the final name (_derived_name) and the returned Peer carries it."""
+        the Bridge picks the final name (_derived_name) and the returned Peer carries it.
+        A name is never taken from a live holder silently: when another handle holds `peer` and is online
+        (_compute_peer), the call fails with peer_name_taken (409) and changes nothing, unless derived (a
+        suffix is given instead) or takeover=True (the caller knows it replaces the holder: the same Claude
+        process after /resume, /clear or a rename). An offline holder is replaced without asking.
+        A holder is online (_holder_online) when a non-Claude peer was heard from within offline_sec, or a Claude
+        peer has an active waiter: a Claude mod long-polls for as long as its session lives, so one without a
+        waiter has exited, and must not keep its name for minutes.
+        fresh=True: this is the first registration of a new process of the session, which may carry the handle
+        of a process that has died (a resumed Claude session keeps its id). What that handle had claimed and
+        not acked goes back to pending now, as on a rebind, instead of after its lease.
+        meta carries what the peer's integration reports about itself, among them integrity (the process's
+        integrity level, e.g. "S-1-16-12288" or "uid:1000") and role ("gateway", old name "relay"); see
+        _route_for. An omitted meta keeps the stored one, minus integrity when the handle changes: the new
+        session may run at another level, and an older integration would otherwise inherit a level it never
+        reported."""
         _peer_name(peer)
         _choice(runtime, "runtime", RUNTIMES)
         _text(handle, "handle")
         _workspace(workspace)
         status = "busy" if status is None else _choice(status, "status", STATUSES)
         _pid(pid)
+        if not isinstance(takeover, bool):
+            raise _invalid("takeover must be a boolean")
+        if not isinstance(fresh, bool):
+            raise _invalid("fresh must be a boolean")
         if meta is not None and not isinstance(meta, dict):
             raise _invalid("meta must be an object")
         if meta is not None and "push" in meta:
@@ -577,8 +670,16 @@ class Bridge:
             if derived:
                 peer = self._derived_name(peer, handle, now)
             old = self._db.get_peer(peer)
-            if meta_text is None:  # not listed in the rebind rule, so an omitted meta keeps the stored one
-                meta_text = old["meta"] if old is not None else "{}"
+            if old is not None and old["handle"] != handle and not takeover and not derived:
+                holder = self._compute_peer(old, now)
+                if self._holder_online(old, holder):  # raising here rolls the (still empty) transaction back
+                    raise BridgeError("peer_name_taken", 409, json.dumps(
+                        {"holder_handle": old["handle"], "status": holder["status"]}, ensure_ascii=False))
+            if meta_text is None:  # an omitted meta keeps the stored one
+                kept = _meta_of(old) if old is not None else {}
+                if old is not None and old["handle"] != handle:
+                    kept.pop("integrity", None)  # the level belongs to the old session's process
+                meta_text = _meta_json(kept)
             self._db.upsert_peer({
                 "peer": peer,
                 "runtime": runtime,
@@ -590,6 +691,8 @@ class Bridge:
                 "meta": meta_text,
             })
         self._announce_rebind(peer, old, handle)
+        if fresh and old is not None and old["handle"] == handle:
+            self._return_claims(peer, handle)  # a new process under the handle of one that is gone
         view = self._compute_peer(self._db.get_peer(peer), now)
         self._emit("peer_updated", view)
         self._schedule_push(peer)  # a Codex peer that registers again may take its pending messages now
@@ -598,7 +701,11 @@ class Bridge:
     def update_status(self, peer: str, status: Status, handle: str | None = None,
                       workspace: str | None = None) -> dict:
         """Heartbeat/status update. Unknown peer -> BridgeError peer_not_registered (409).
-        Sets last_seen_at=now, emits peer_updated, returns the Peer dict."""
+        Sets last_seen_at=now, emits peer_updated, returns the Peer dict.
+        A new handle rebinds as register_peer does (peer_rebound, waiter superseded, claims given back), but
+        without the peer_name_taken check: only a hook that already holds the name sends its handle here.
+        Except for "offline": a session that reports itself gone under a handle that no longer holds the name
+        (another session took it) changes nothing, and does not rebind the name back to itself."""
         _text(peer, "peer")
         old = self._db.get_peer(peer)
         if old is None:
@@ -608,6 +715,8 @@ class Bridge:
         if workspace is not None:
             _workspace(workspace)
         now = _stamp(self._clock())
+        if status == "offline" and new_handle != old["handle"]:
+            return self._compute_peer(old, now)  # a stale report: the name belongs to another session now
         self._db.update_peer(
             peer,
             handle=new_handle,
@@ -623,10 +732,9 @@ class Bridge:
     def list_peers(self, runtime: str | None = None, workspace: str | None = None) -> dict:
         """{"peers": [<Peer, with computed status/pid/unread_count>],
             "claude_sessions": [<claude_sessions.scan() rows>]}
-        Status computation: for runtime "claude", a live session row
-        whose sessionId == handle gives status and pid, and a matching row whose
-        process is gone gives "offline" at once; otherwise a stored "busy" older
-        than offline_sec -> "offline"; a stored "idle" never degrades.
+        Status computation (_compute_peer): a peer is online while it has an active waiter or the Bridge
+        heard from it within offline_sec; Claude's session registry only refines busy/idle and pid, and
+        reports a process that is gone.
         runtime and workspace (both optional) filter "peers" only; a workspace matches
         after _workspace_key normalising. "claude_sessions" is never filtered."""
         if runtime is not None:
@@ -644,33 +752,46 @@ class Bridge:
         return {"peers": peers, "claude_sessions": sessions}
 
     def _compute_peer(self, row: Any, now: str, sessions: list[dict] | None = None) -> dict:
+        """The Peer dict with its computed status. Online is decided by the Bridge's own signals, the same for
+        every runtime: the peer has an active waiter, or the Bridge heard from it (last_seen_at: register,
+        status, wait, pull, ack, nack, send) within offline_sec. On top of that:
+        - a stored "offline" (the session was closed or retired) stays offline whatever else is known;
+        - a Claude peer whose session registry row names a process that is gone is offline at once;
+        - the registry row of a live Claude session refines busy/idle and gives the pid, but alone it never
+          makes the peer online (the mod may not be loaded, or may have stopped receiving);
+        - a non-Claude peer with a waiter whose "busy" was reported long ago (status_at; e.g. a turn that
+          ended without a Stop hook) reads "idle"."""
         status, pid = row["status"], row["pid"]
-        live = None
+        waiting = row["peer"] in self._waiters
+        live, dead = None, False
         if row["runtime"] == "claude":
             if sessions is None:
                 sessions = claude_sessions.scan(self.settings.claude_dirs)
             live = _live_session(sessions, row["handle"])
+            dead = live is None and _dead_session(sessions, row["handle"])
         if live is not None:
-            # Native status is only used when it is one of ours; otherwise the stored one stays.
-            if live.get("status") in STATUSES:
-                status = live["status"]
             pid = live.get("pid")
-        elif row["runtime"] == "claude" and _dead_session(sessions or [], row["handle"]):
-            # The registry still names this handle but its process is gone.
-            status, pid = "offline", None
-        elif row["runtime"] != "claude" and row["peer"] in self._waiters:
-            # A non-Claude peer with a live waiter (e.g. bridge_relay) stays reachable,
-            # but a stale "busy" (e.g. turn ended without a Stop hook) degrades back to "idle".
-            if status == "busy" and _age_seconds(now, row["last_seen_at"]) > max(self.settings.offline_sec, 900):
-                status = "idle"
-        elif row["runtime"] != "claude" and _age_seconds(now, row["last_seen_at"]) > self.settings.offline_sec:
-            status = "offline"  # no waiter and no hook for a while: busy or idle, it is not reachable
-        elif status == "busy" and _age_seconds(now, row["last_seen_at"]) > self.settings.offline_sec:
-            # A Claude peer without a registry row that went silent mid-turn.
-            status = "offline"
+        if status == "offline":
+            pass  # closed: the status call that closed it also refreshed last_seen_at, which must not count
+        elif dead:
+            status, pid = "offline", None  # the registry still names this handle but its process is gone
+        elif not waiting and _age_seconds(now, row["last_seen_at"]) > self.settings.offline_sec:
+            status = "offline"  # no waiter and nothing heard for a while: busy or idle, it is not reachable
+        elif live is not None:
+            if live.get("status") in ("busy", "idle"):  # a native status that is not ours leaves the stored one
+                status = live["status"]
+        elif (row["runtime"] != "claude" and waiting and status == "busy"
+              and _age_seconds(now, row["status_at"] or row["last_seen_at"]) > max(self.settings.offline_sec, 900)):
+            status = "idle"  # waits keep last_seen_at fresh, so the age of the status report itself is used
         return _peer_dict(row, self._db.unread_count(row["peer"]), status, pid,
-                          row["peer"] in self._waiters, self._db.current_wake_seq(row["peer"]),
+                          waiting, self._db.current_wake_seq(row["peer"]),
                           self._db.direct_unread_count(row["peer"]))
+
+    def _touch(self, peer: str | None) -> None:
+        """The Bridge heard from `peer` just now: refresh last_seen_at. No event (a long-poll would flood the
+        dashboard); an unknown name is ignored."""
+        if peer:
+            self._db.touch_peer(peer, _stamp(self._clock()))
 
     def _announce_rebind(self, peer: str, old: Any, new_handle: str) -> None:
         if old is None or old["handle"] == new_handle:
@@ -679,6 +800,16 @@ class Bridge:
         waiter = self._waiters.pop(peer, None)
         if waiter is not None:
             waiter.supersede()
+        self._return_claims(peer, old["handle"])
+
+    def _return_claims(self, peer: str, old_handle: str) -> None:
+        """`peer` moved to a new handle: the unacked deliveries its old handle had claimed go back to pending at
+        once, so the new session takes them (not a failure: attempts stay, no error is written). When the peer
+        is a gateway, so do the deliveries it had claimed for its targets: the new process knows nothing of them."""
+        held = list(self._db.deliveries_claimed_by(old_handle, peer))
+        held += self._db.deliveries_claimed_by(GATEWAY_CLAIM_PREFIX + peer)
+        for row in held:
+            self._release(row["message_id"], row["peer"], REBOUND_REASON, failure=False)
 
     def _announce_peer(self, peer: str) -> None:
         """Emit peer_updated with the peer's current view; used when its waiter starts or ends.
@@ -793,7 +924,8 @@ class Bridge:
         if model is not None:
             body["model"] = model
         cid = await asyncio.to_thread(_create_conversation, addr, token, body)
-        self.register_peer(peer, "antigravity", cid, cwd, status="idle", meta={"surface": "app"})
+        # takeover: the name was offline when checked above, and this conversation was opened for it.
+        self.register_peer(peer, "antigravity", cid, cwd, status="idle", meta={"surface": "app"}, takeover=True)
         task_id = None
         if task is not None:
             message, _ = self.send_message(opened_by, peer, task)
@@ -987,8 +1119,9 @@ class Bridge:
     # -------------------------------------------------------------- messages
     def _closed_for_broadcast(self, row: Any, now: str) -> bool:
         """A peer a broadcast should skip: stored as offline (session end, relay retire, launcher exit), or a Claude
-        peer whose session registry says it is gone. Not the computed status alone: an idle Codex peer goes
-        "offline" after offline_sec and still takes its messages at its next turn."""
+        peer that is computed offline (its mod long-polls while the session lives, so that means gone). Not the
+        computed status for the others: an idle Codex peer goes "offline" after offline_sec and still takes its
+        messages at its next turn."""
         if row["status"] == "offline":
             return True
         return row["runtime"] == "claude" and self._compute_peer(row, now)["status"] == "offline"
@@ -1092,7 +1225,7 @@ class Bridge:
         if to == "*":
             now_for_broadcast = _stamp(self._clock())
             recipients = [row["peer"] for row in self._db.list_peers()
-                          if row["peer"] != from_peer and json.loads(row["meta"]).get("role") != "relay"
+                          if row["peer"] != from_peer and not _is_gateway(_meta_of(row))  # by role, not by name
                           and not self._closed_for_broadcast(row, now_for_broadcast)]
         else:
             recipients = [to]
@@ -1139,6 +1272,7 @@ class Bridge:
             if duplicate is None:
                 raise
             return self._messages([duplicate["id"]])[0], False
+        self._touch(from_peer)  # the sender is alive
         message = self._messages([message_id])[0]
         # Event order for one send: message_created, pair_paused.
         self._emit("message_created", message)
@@ -1151,12 +1285,15 @@ class Bridge:
 
     def get_messages(self, to: str | None = None, from_peer: str | None = None,
                      peer: str | None = None, state: StateFilter | None = None,
-                     limit: int = 50, mark_delivered: bool = False, deliverable: bool = False) -> dict:
+                     limit: int = 50, mark_delivered: bool = False, deliverable: bool = False,
+                     lease_sec: float | None = None) -> dict:
         """{"messages": [...]} oldest first (by insertion order), limit 1..200.
         `peer` keeps the messages that peer sent or received. `state` filters on the delivery of `to`
-        (requires `to`; without `to`, invalid_argument). mark_delivered=True requires `to`; it sets
-        delivered_at on the returned messages' deliveries for `to` that were pending and emits
-        message_delivered {"id", "peer", "delivered_at"} for each. Returned dicts reflect the post-update state."""
+        (requires `to`; without `to`, invalid_argument). mark_delivered=True requires `to`; it claims the
+        returned messages' deliveries for `to` that were pending (delivered, a lease of lease_sec, one more
+        attempt: see _claim) and emits message_delivered for each. Returned dicts reflect the post-update state.
+        With `to`, each message also carries that delivery's "attempts" and "lease_until" at the top level, and
+        the call counts as `to` being alive (last_seen_at)."""
         if to is not None:
             _text(to, "to")
         if state is not None:
@@ -1171,20 +1308,25 @@ class Bridge:
             _text(peer, "peer")
         if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 200:
             raise _invalid("limit must be an integer from 1 to 200")
+        lease = self._lease_seconds(lease_sec)
+        if to is not None:
+            self._touch(to)
+        if mark_delivered:
+            self.reclaim_expired()  # a claim whose lease ran out is pending again before this pull looks
         # D10: with mark_delivered=True, messages on paused pairs are neither returned
         # nor marked (the hooks' pull path must not bypass the breaker). Plain reads keep them,
         # unless deliverable=True: the hooks' Stop check asks only for what a pull would deliver.
+        # The same two calls leave out what a nack holds back for now (not_before): it is not claimable yet, and a
+        # Stop check that counted it would keep a turn going for a message the next pull does not hand out.
         ids = self._db.select_message_ids(
             to=to, from_peer=from_peer, peer=peer, state=state,
             limit=limit, exclude_paused=mark_delivered or deliverable,
+            exclude_held=_stamp(self._clock()) if mark_delivered or deliverable else None,
         )
         if mark_delivered:
-            now = _stamp(self._clock())
-            with self._db.tx():
-                marked = [mid for mid in ids if self._db.mark_delivered(mid, to, now)]
-            for message_id in marked:
-                self._emit("message_delivered", {"id": message_id, "peer": to, "delivered_at": now})
-        return {"messages": self._messages(ids)}
+            row = self._db.get_peer(to)
+            self._claim(to, row["handle"] if row is not None else None, lease, ids)
+        return {"messages": self._messages(ids, to)}
 
     def get_message(self, message_id: str) -> dict:
         """Full message dict with all deliveries, or message_not_found (404)."""
@@ -1193,11 +1335,9 @@ class Bridge:
             raise BridgeError("message_not_found", 404, f"message {message_id!r} not found")
         return self._messages([message_id])[0]
 
-    def ack_message(self, message_id: str, peer: str) -> dict:
-        """Set acked_at (and delivered_at if null) on (message_id, peer). Idempotent:
-        acking again returns the same message, no new event. Unknown message ->
-        message_not_found; peer not a recipient -> invalid_argument. Emits
-        message_acked {"id", "peer", "acked_at"} on first ack. Returns the message."""
+    def _delivery(self, message_id: Any, peer: Any) -> Any:
+        """The delivery row of (message_id, peer). Unknown message -> message_not_found (404);
+        peer not a recipient -> invalid_argument (400)."""
         _text(message_id, "message_id")
         _text(peer, "peer")
         if self._db.get_message(message_id) is None:
@@ -1205,18 +1345,351 @@ class Bridge:
         delivery = self._db.get_delivery(message_id, peer)
         if delivery is None:
             raise _invalid(f"peer {peer!r} is not a recipient of message {message_id!r}")
+        return delivery
+
+    def _touch_actor(self, delivery: Any, relay: str | None = None) -> None:
+        """An ack or nack counts as a sign of life of whoever made it: the gateway that holds the claim (or is
+        named in the nack), else the recipient itself. A gateway's work says nothing about its target."""
+        claimed_by = delivery["claimed_by"] or ""
+        if relay is not None:
+            self._touch(relay)
+        elif claimed_by.startswith(GATEWAY_CLAIM_PREFIX):
+            self._touch(claimed_by[len(GATEWAY_CLAIM_PREFIX):])
+        else:
+            self._touch(delivery["peer"])
+
+    def _stale_attempt(self, message_id: str, delivery: Any, attempt: Any) -> dict | None:
+        """The message view with "ignored": <reason> when the caller names a claim (`attempt`, the delivery's
+        attempts when it made the claim) that is not the current one, else None. A late ack, nack or renew of a
+        claim already given back must not act on the claim that came after it. attempt=None: not checked."""
+        if attempt is None:
+            return None
+        if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 0:
+            raise _invalid("attempt must be a non-negative integer")
+        if attempt == delivery["attempts"]:
+            return None
+        view = self._messages([message_id])[0]
+        view["ignored"] = (f"attempt {attempt} is not the current claim (attempts is {delivery['attempts']}): "
+                           "nothing was changed")
+        return view
+
+    def ack_message(self, message_id: str, peer: str, attempt: int | None = None) -> dict:
+        """Set acked_at (and delivered_at if null) on (message_id, peer) and end its lease. Idempotent:
+        acking again returns the same message, no new event. Unknown message ->
+        message_not_found; peer not a recipient -> invalid_argument. Emits
+        message_acked {"id", "peer", "acked_at"} on first ack. Returns the message.
+        Any state can be acked, a dead letter too (that closes it).
+        attempt (optional): the claim being acked, i.e. the delivery's attempts when it was claimed. Another
+        number than the current one is a no-op that returns the message with "ignored" saying why."""
+        delivery = self._delivery(message_id, peer)
+        stale = self._stale_attempt(message_id, delivery, attempt)
+        if stale is not None:
+            return stale
+        self._touch_actor(delivery)
         if delivery["acked_at"] is None:
             now = _stamp(self._clock())
             self._db.ack(message_id, peer, now)
             if delivery["delivered_at"] is None:  # acking an undelivered message delivers it first
-                self._emit("message_delivered", {"id": message_id, "peer": peer, "delivered_at": now})
+                self._emit("message_delivered", {"id": message_id, "peer": peer, "delivered_at": now,
+                                                 "lease_until": None, "attempts": delivery["attempts"]})
             self._emit("message_acked", {"id": message_id, "peer": peer, "acked_at": now})
         return self._messages([message_id])[0]
+
+    def nack_message(self, message_id: str, peer: str, reason: str | None = None,
+                     relay: str | None = None, attempt: int | None = None) -> dict:
+        """The claimer of (message_id, peer) reports that the message did not reach the session. A delivery that
+        is delivered and not acked goes back to pending at once (delivered_at, lease and claimer cleared,
+        last_error = reason cut to 500 bytes), or becomes a dead letter when this was its max_attempts-th
+        claim. Emits message_nacked, then message_dead when it died. A pending, acked or dead delivery is left
+        as it is: the call is idempotent.
+        Unknown message -> message_not_found; peer not a recipient -> invalid_argument. Returns the message.
+        Backoff: without `relay`, the pending delivery is held back (not_before, see _backoff_seconds: 2 s
+        after the first claim, doubling with each one, 60 s at most). Until then no wait and no pull hands it
+        out, so a client that nacks and asks again at once cannot spend all its attempts on one short fault.
+        The recipient's waiter, wake file and routed gateway are told when the time has come.
+        relay: the gateway peer that failed to forward. That gateway is then not routed for this recipient
+        for relay_block_sec (while both keep their handles), so the recipient takes its messages itself; that
+        is another path, so there is no backoff and the recipient is woken at once.
+        A gateway's nack gives back only a claim that gateway holds: one that comes after its lease ran out
+        must not undo a claim the recipient has made since. That check comes first: only a nack that is
+        accepted blocks the gateway.
+        attempt (optional): the claim being given back (the delivery's attempts when it was claimed). Another
+        number than the current one means the claim is not the caller's any more (its lease ran out and the
+        message was claimed again): a no-op that returns the message with "ignored" saying why."""
+        delivery = self._delivery(message_id, peer)
+        if reason is not None:
+            if not isinstance(reason, str):
+                raise _invalid("reason must be a string")
+            _utf8_len(reason, "reason")
+        if relay is not None:
+            _peer_name(relay, "relay")
+        stale = self._stale_attempt(message_id, delivery, attempt)
+        if stale is not None:
+            return stale
+        self._touch_actor(delivery, relay)
+        mine = relay is None or delivery["claimed_by"] == GATEWAY_CLAIM_PREFIX + relay
+        if mine:
+            if relay is not None:
+                self._block_relay(relay, peer)
+            self._release(message_id, peer, reason or "nack", backoff=relay is None)
+        return self._messages([message_id])[0]
+
+    def renew_message(self, message_id: str, peer: str, lease_sec: float | None = None,
+                      attempt: int | None = None) -> dict:
+        """The claimer of (message_id, peer) is still at work on it (the message is in a session whose turn has
+        not sent a model request since): its lease now ends lease_sec from now (default settings.lease_sec,
+        kept within 30..3600 s like a claim's), unless it already ends later. Attempts stay as they are.
+        Only a delivered, unacked delivery has a lease: a pending, acked or dead one is left as it is, and the
+        returned message shows that state (the caller lost its claim). Emits message_delivered with the new
+        lease_until. Unknown message -> message_not_found; peer not a recipient -> invalid_argument.
+        attempt (optional): the claim being renewed; another number than the current one is a no-op that
+        returns the message with "ignored" saying why."""
+        delivery = self._delivery(message_id, peer)
+        lease = self._lease_seconds(lease_sec)
+        stale = self._stale_attempt(message_id, delivery, attempt)
+        if stale is not None:
+            return stale
+        self._touch_actor(delivery)
+        lease_until = _stamp(self._clock() + timedelta(seconds=lease))
+        if self._db.renew(message_id, peer, lease_until):
+            self._emit("message_delivered", {"id": message_id, "peer": peer, "delivered_at": delivery["delivered_at"],
+                                             "lease_until": lease_until, "attempts": delivery["attempts"]})
+        return self._messages([message_id])[0]
+
+    def requeue_message(self, message_id: str, peer: str) -> dict:
+        """A person puts (message_id, peer) back in line: a dead letter or a claimed, unacked delivery becomes
+        pending with attempts 0 and no error, lease or claimer, and its recipient's waiter and routed gateway
+        are woken. Emits message_requeued {"id", "peer"}. A pending delivery only loses its attempts and error.
+        An acked one -> already_acked (409). Unknown message -> message_not_found; peer not a recipient ->
+        invalid_argument. Returns the message."""
+        delivery = self._delivery(message_id, peer)
+        if delivery["acked_at"] is not None:
+            raise BridgeError("already_acked", 409, f"message {message_id!r} was already acked by {peer!r}")
+        self._db.requeue(message_id, peer)
+        self._emit("message_requeued", {"id": message_id, "peer": peer})
+        self._renotify(peer, message_id)
+        return self._messages([message_id])[0]
+
+    # ---------------------------------------------------- leases and reclaim
+    # Every claim has a lease. A delivery leaves "delivered" only by an ack, a nack, its lease running out,
+    # its claimer being replaced, or a requeue: nothing stays delivered-unacked for ever.
+    def _lease_seconds(self, requested: Any) -> int:
+        """The lease of one claim: settings.lease_sec, or what the request asks, kept within 30..3600 s."""
+        if requested is None:
+            return int(self.settings.lease_sec)
+        if isinstance(requested, bool) or not isinstance(requested, (int, float)) or math.isnan(requested):
+            raise _invalid("lease_sec must be a number of seconds")
+        return int(min(max(requested, LEASE_MIN_SEC), LEASE_MAX_SEC))
+
+    def _backoff_seconds(self, attempts: int) -> float:
+        """How long a delivery nacked after its `attempts`-th claim is held back: nack_backoff_sec times
+        BACKOFF_STEPS[attempts - 1] (1, 3, 9, 24, 60), nack_backoff_max_sec at most: 5 s, 15 s, 45 s, 2 min, 5 min
+        by default, then 5 min. With max_attempts 8 the seven holds add up to 18 minutes, so an outage of a
+        target of some 20 minutes does not make dead letters."""
+        base = max(float(self.settings.nack_backoff_sec), 0.0)
+        step = BACKOFF_STEPS[min(max(attempts - 1, 0), len(BACKOFF_STEPS) - 1)]
+        return min(base * step, max(float(self.settings.nack_backoff_max_sec), 0.0))
+
+    def _release(self, message_id: str, peer: str, reason: str, failure: bool = True, backoff: bool = False) -> bool:
+        """Give the claim on (message_id, peer) back. failure=True (nack, expired lease, failed push): the
+        reason is stored as last_error, and a delivery already claimed max_attempts times becomes a dead
+        letter instead of pending. failure=False (the claimer was replaced): pending, nothing else changes.
+        backoff=True (a nack by the claimer itself): the pending delivery is held back for _backoff_seconds;
+        its recipient is told when that is over (_renotify_when_due) instead of now.
+        False when the delivery is not claimed (pending, acked or dead): nothing happens."""
+        delivery = self._db.get_delivery(message_id, peer)
+        if (delivery is None or delivery["delivered_at"] is None or delivery["acked_at"] is not None
+                or delivery["dead_at"] is not None):
+            return False
+        now = _stamp(self._clock())
+        reason = _cut_utf8(reason, LAST_ERROR_MAX_BYTES)
+        dead = failure and delivery["attempts"] >= self.settings.max_attempts
+        hold = self._backoff_seconds(delivery["attempts"]) if backoff and not dead else 0.0
+        # Stamps have whole seconds: rounded up, so the delivery is never handed out earlier than the backoff says.
+        not_before = _stamp(self._clock() + timedelta(seconds=hold, microseconds=999_999)) if hold > 0 else None
+        self._db.release(message_id, peer, error=reason, dead_at=now if dead else None, keep_error=not failure,
+                         not_before=not_before)
+        self._emit("message_nacked", {"id": message_id, "peer": peer, "reason": reason,
+                                      "attempts": delivery["attempts"]})
+        if dead:
+            self._emit("message_dead", {"id": message_id, "peer": peer, "reason": reason})
+        elif not_before is not None:
+            self._renotify_when_due(peer, message_id, not_before)
+        else:
+            self._renotify(peer, message_id)
+        return True
+
+    def _renotify_when_due(self, peer: str, message_id: str, not_before: str) -> None:
+        """A delivery is pending but held back until `not_before`. The waiters concerned are woken now, only so
+        that they time their sleep to it (wait); the full notification (_renotify: wake file, waiters, routed
+        gateway, Codex push) is made when the time has come, by a timer on the running loop. Without a loop
+        (a synchronous caller) there is no timer: the next wait or pull that comes after not_before takes it."""
+        waiter = self._waiters.get(peer)
+        if waiter is not None:
+            waiter.wake()
+        for other in self._waiters.values():
+            if getattr(other, "only", False):
+                other.wake()  # a gateway this peer is routed to (or will be, by then) times its sleep too
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        delay = max((_parse_stamp(not_before) - self._clock()).total_seconds(), 0.0) + 0.05
+        timer: asyncio.TimerHandle | None = None
+
+        def due() -> None:
+            self._held_timers.discard(timer)
+            if self._closed:
+                return
+            delivery = self._db.get_delivery(message_id, peer)
+            if (delivery is not None and delivery["delivered_at"] is None and delivery["acked_at"] is None
+                    and delivery["dead_at"] is None):
+                self._renotify(peer, message_id)
+
+        timer = loop.call_later(delay, due)
+        self._held_timers.add(timer)
+
+    def _until_due(self, peer: str | None) -> float | None:
+        """Seconds until the next held-back delivery (of `peer`, or of anyone when None) may be handed out, by
+        the Bridge clock; None when nothing is held back. A waiter sleeps no longer than this."""
+        now = self._clock()
+        not_before = self._db.next_not_before(_stamp(now), peer)
+        if not_before is None:
+            return None
+        return max((_parse_stamp(not_before) - now).total_seconds(), 0.05)
+
+    def _renotify(self, peer: str, message_id: str) -> None:
+        """A delivery is pending again: tell its recipient as a new message would (wake file, waiter, routed
+        gateway, Codex push), unless its pair is paused."""
+        message = self._db.get_message(message_id)
+        state = self._db.thread_state(message["thread"]) if message is not None else None
+        if state is not None and not state["paused"]:
+            self._notify(peer, message_id, _stamp(self._clock()))
+
+    def reclaim_expired(self) -> int:
+        """Give back every claim whose lease ran out, as a nack with reason "lease expired" would. Returns how
+        many. Called by the background reaper (run_reaper) and before every wait and pull looks for messages."""
+        expired = self._db.expired_deliveries(_stamp(self._clock()))
+        given_back = 0
+        for row in expired:
+            claimed_by = row["claimed_by"] or ""
+            if self._release(row["message_id"], row["peer"], EXPIRED_REASON):
+                given_back += 1
+                if claimed_by.startswith(GATEWAY_CLAIM_PREFIX):
+                    # A gateway took the message and neither acked nor nacked in a whole lease: it is stuck or gone.
+                    # Not routing that pair for a while sends the redelivery to the target itself.
+                    self._block_relay(claimed_by[len(GATEWAY_CLAIM_PREFIX):], row["peer"])
+        return given_back
+
+    async def run_reaper(self) -> None:
+        """Reclaim expired leases every reaper_interval_sec until cancelled (api.py runs this for the app's
+        lifetime). The interval runs on loop time; whether a lease is over is decided by the Bridge clock."""
+        while True:
+            await asyncio.sleep(max(float(self.settings.reaper_interval_sec), 0.01))
+            try:
+                self.reclaim_expired()
+            except Exception:
+                _log.exception("reclaiming expired leases failed")
+
+    def _reclaim_at_start(self) -> None:
+        """Claims the previous run left behind. One with a lease: given back if the lease is over, else left to
+        run. One without a lease was claimed before leases existed, and nothing would ever return it: older
+        than legacy_dead_sec it becomes a dead letter ("legacy unacked"), else it is pending again with one
+        attempt on record."""
+        now = self._clock()
+        stamp = _stamp(now)
+        legacy_before = _stamp(now - timedelta(seconds=self.settings.legacy_dead_sec))
+        for row in self._db.claimed_deliveries():
+            message_id, peer = row["message_id"], row["peer"]
+            if row["lease_until"] is not None:
+                if row["lease_until"] < stamp:
+                    self._release(message_id, peer, EXPIRED_REASON)
+                continue
+            if row["delivered_at"] < legacy_before:
+                self._db.release(message_id, peer, error=LEGACY_REASON, dead_at=stamp)
+                _log.warning("message %s for %r was claimed before leases and never acked: dead letter",
+                             message_id, peer)
+                continue
+            self._db.release(message_id, peer, keep_error=True)
+            self._db.set_attempts(message_id, peer, 1)
+            self._renotify(peer, message_id)
+
+    # ---------------------------------------------------------------- routing
+    def _relay_blocked(self, gateway_row: Any, target_row: Any, now: datetime) -> bool:
+        key = (gateway_row["peer"], target_row["peer"])
+        block = self._relay_blocks.get(key)
+        if block is None:
+            return False
+        gateway_handle, target_handle, through = block
+        if now > through or gateway_handle != gateway_row["handle"] or target_handle != target_row["handle"]:
+            del self._relay_blocks[key]  # over, or one of the two sessions was replaced: learn again
+            return False
+        return True
+
+    def _block_relay(self, gateway: str, target: str) -> None:
+        """`gateway` could not forward to `target`: do not route that pair for relay_block_sec."""
+        gateway_row, target_row = self._db.get_peer(gateway), self._db.get_peer(target)
+        if gateway_row is None or target_row is None:
+            return
+        through = self._clock() + timedelta(seconds=self.settings.relay_block_sec)
+        self._relay_blocks[(gateway, target)] = (gateway_row["handle"], target_row["handle"], through)
+
+    def _route_for(self, target: str, sessions: list[dict] | None = None) -> str | None:
+        """The gateway peer that forwards `target`'s messages natively, or None: the target takes them itself
+        (self-inject), which is always the safe path. Only Claude targets are routed. A gateway G qualifies when
+        - G registered meta.role "gateway" (or the old "relay") and its waiter is active with relay=only;
+        - meta.integrity is known on both G and the target and is equal: a native send does not cross
+          integrity levels (an elevated session's pipe refuses a medium process), and an unknown level is
+          never guessed;
+        - G did not nack this target within relay_block_sec (the Bridge may not probe another session's
+          pipe, ADR 0002, so it learns from failures instead);
+        - the target is online: a gateway must not spend attempts on a session that is gone.
+        Of several, the first by peer name. An ordinary Claude session never forwards for another.
+        `sessions` is a claude_sessions.scan() result to reuse; it is read here when omitted and needed."""
+        row = self._db.get_peer(target)
+        if row is None or row["runtime"] != "claude":
+            return None
+        meta = _meta_of(row)
+        integrity = meta.get("integrity")
+        if not isinstance(integrity, str) or not integrity or _is_gateway(meta):
+            return None
+        now = self._clock()
+        for name in sorted(self._waiters):
+            if name == target or not getattr(self._waiters[name], "only", False):
+                continue
+            gateway_row = self._db.get_peer(name)
+            if gateway_row is None or gateway_row["runtime"] != "claude":
+                continue
+            gateway_meta = _meta_of(gateway_row)
+            if not _is_gateway(gateway_meta) or gateway_meta.get("integrity") != integrity:
+                continue
+            if self._relay_blocked(gateway_row, row, now):
+                continue
+            # The costly check comes last and once: it reads Claude's session registry.
+            if self._compute_peer(row, _stamp(now), sessions)["status"] == "offline":
+                return None
+            return name
+        return None
+
+    def _routed_to(self, gateway: str) -> list[tuple[str, str]]:
+        """(peer, handle) of the Claude peers with pending messages that are routed to `gateway`."""
+        out = []
+        sessions = None  # the session registry is read once, and only when some Claude peer has pending messages
+        for row in self._db.list_peers():
+            if row["peer"] == gateway or row["runtime"] != "claude" or not row["handle"]:
+                continue
+            if not self._due_ids(row["peer"]):
+                continue
+            if sessions is None:
+                sessions = claude_sessions.scan(self.settings.claude_dirs)
+            if self._route_for(row["peer"], sessions) == gateway:
+                out.append((row["peer"], row["handle"]))
+        return out
 
     # ------------------------------------------------------------------ wait
     async def wait(self, peer: str, handle: str, timeout: float = 60,
                    is_disconnected: Callable[[], Any] | None = None,
-                   peek: bool = False, relay: bool | str = False) -> dict:
+                   peek: bool = False, relay: bool | str = False, lease_sec: float | None = None) -> dict:
         """Blocking long-poll.
         Returns {"status": "messages"|"superseded"|"timeout", "messages": [...]}.
         - peek=True: when eligible messages exist, return {"status": "pending", "messages": []}
@@ -1225,21 +1698,25 @@ class Bridge:
         - handle != the peer's current handle -> immediately "superseded" (the current waiter is not evicted).
         - Otherwise this call becomes the peer's single active waiter; an earlier
           active waiter for the peer resolves "superseded".
-        - Eligible messages: deliveries for `peer` that are pending, on pairs that
+        - Eligible messages: deliveries for `peer` that are pending (not dead), on pairs that
           are not paused. If any exist now, or when one
-          arrives before `timeout` (clamped to 0..wait_max_sec), they are marked
-          delivered (message_delivered events) and returned.
-        - Before marking delivered, `await is_disconnected()` (if given); if the
+          arrives before `timeout` (clamped to 0..wait_max_sec), they are claimed (_claim: delivered, a
+          lease of lease_sec, one more attempt; message_delivered events) and returned. Each returned
+          message carries the claimed delivery's "attempts" and "lease_until" at the top level.
+        - Before claiming, `await is_disconnected()` (if given); if the
           client is gone, return without marking anything, so the messages stay
           pending for the next waiter.
-        - Delivered-but-unacked messages are never returned again by wait.
-        - relay=True (a Claude peer's waiter): also takes the pending messages of every other
-          Claude peer that is waiting now, marked delivered to that peer and returned under
-          "relay": [{"peer", "handle", "message"}]; the caller forwards each to that session
-          and acks it as that peer. A Claude peer's own waiter leaves its messages to such a
-          relay while one is waiting, and takes them itself otherwise.
-        - relay="only" (the dedicated relay session): forwards as above, takes nothing of its own, and
-          while it waits the other Claude waiters forward nothing.
+        - A claimed message is not returned again while its lease runs. The claimer acks it, or nacks it
+          (nack_message); a lease that runs out gives it back as a nack would (reclaim_expired, also done here
+          before looking).
+        - A Claude peer's waiter (relay=True or not: the flag is accepted from older mods and means nothing
+          more) leaves its messages to the gateway _route_for picks, when there is one, and takes them itself
+          otherwise. It never takes another peer's messages.
+        - relay="only" (a gateway's waiter): takes nothing of its own. It claims, as "gw:<peer>", the pending
+          messages of the Claude peers routed to it and returns them under
+          "relay": [{"peer", "handle", "message"}]; the caller forwards each to that session, then acks it
+          as that peer, or nacks it with relay=<itself>.
+        - The call refreshes the peer's last_seen_at when it starts and when it returns.
         - waiter_active is announced (peer_updated) only when the waiter actually blocks, and
           announced off when that blocking waiter ends; waits that return at once emit nothing.
         """
@@ -1254,32 +1731,34 @@ class Bridge:
         if math.isnan(requested):  # NaN compares false with everything, so the deadline would never pass
             raise _invalid("timeout must be a number, not NaN")
         # +inf and -inf are accepted and clamped to 0..wait_max_sec like any other value.
+        lease = self._lease_seconds(lease_sec)
         if handle != row["handle"]:
             return {"status": "superseded", "messages": []}  # no eviction of the current waiter
         budget = min(max(requested, 0.0), float(self.settings.wait_max_sec))
         loop = asyncio.get_running_loop()  # the deadline runs on loop time, not on the injected clock
         deadline = loop.time() + budget
-        only = relay == "only"
-        relay = bool(relay) and row["runtime"] == "claude"
-        waiter = _Waiter(relay, only and relay)
+        claude = row["runtime"] == "claude"
+        waiter = _Waiter(claude, claude and relay == "only")
         previous = self._waiters.get(peer)
         self._waiters[peer] = waiter
         if previous is not None:
             previous.supersede()
+        self._touch(peer)
         announced = False
         try:
             while True:
                 waiter.event.clear()
                 if waiter.superseded:
                     return {"status": "superseded", "messages": []}
-                relayed = self._relayable(peer) if relay else []
-                mine = [] if waiter.only else self._db.pending_message_ids(peer)
-                if mine and not peek:
-                    relay_peer = self._relay_for(peer)
-                    if relay_peer is not None:
-                        self._waiters[relay_peer].wake()
-                        mine = []  # another Claude session forwards them natively
-                if mine or relayed:
+                self.reclaim_expired()
+                routed = self._routed_to(peer) if waiter.only else []
+                mine = [] if waiter.only else self._due_ids(peer)
+                if mine and claude and not peek:
+                    gateway = self._route_for(peer)
+                    if gateway is not None:
+                        self._waiters[gateway].wake()
+                        mine = []  # a gateway of this peer's integrity level forwards them natively
+                if mine or routed:
                     gone = is_disconnected() if is_disconnected is not None else False
                     if inspect.isawaitable(gone):
                         gone = await gone
@@ -1289,12 +1768,13 @@ class Bridge:
                         return {"status": "superseded", "messages": []}
                     if peek:
                         return {"status": "pending", "messages": []}
-                    claimed = self._claim(peer) if mine else []
-                    forwards = [{"peer": target, "handle": handle, "message": message}
-                                for target, handle in relayed
-                                for message in self._messages(self._claim(target))]
+                    claimed = self._claim(peer, handle, lease) if mine else []
+                    forwards = [{"peer": target, "handle": target_handle, "message": message}
+                                for target, target_handle in routed
+                                for message in self._messages(
+                                    self._claim(target, GATEWAY_CLAIM_PREFIX + peer, lease), target)]
                     if claimed or forwards:
-                        result = {"status": "messages", "messages": self._messages(claimed)}
+                        result = {"status": "messages", "messages": self._messages(claimed, peer)}
                         if forwards:
                             result["relay"] = forwards
                         return result
@@ -1304,47 +1784,45 @@ class Bridge:
                 if not announced:
                     announced = True
                     self._announce_peer(peer)  # waiter_active is on now
+                # A delivery a nack holds back is not woken for by anything the waiter can rely on (the timer of
+                # _renotify_when_due runs on real time, the hold on the Bridge clock): sleep no longer than to it.
+                held = self._until_due(None if waiter.only else peer)
                 try:
-                    await asyncio.wait_for(waiter.event.wait(), remaining)
+                    await asyncio.wait_for(waiter.event.wait(), remaining if held is None else min(remaining, held))
                 except TimeoutError:
-                    return {"status": "timeout", "messages": []}
+                    if held is None or deadline - loop.time() <= 0:
+                        return {"status": "timeout", "messages": []}
         finally:
             if self._waiters.get(peer) is waiter:
                 del self._waiters[peer]
+                with contextlib.suppress(Exception):  # the Bridge may be closing
+                    self._touch(peer)
+                if waiter.only:
+                    # No gateway waits now: the Claude peers that left their messages to it look again, and
+                    # take them themselves unless the gateway's next poll is there first.
+                    for other in self._waiters.values():
+                        if getattr(other, "claude", False):
+                            other.wake()
                 if announced:
                     self._announce_peer(peer)  # waiter_active is off now
 
-    def _relay_for(self, peer: str) -> str | None:
-        """Another Claude peer whose relay waiter is active, when `peer` is a Claude peer waiting now."""
-        own = self._waiters.get(peer)
-        if own is None or not own.relay or own.only:
-            return None
-        relays = [other for other, w in self._waiters.items() if other != peer and w.relay]
-        return next((o for o in relays if self._waiters[o].only), relays[0] if relays else None)
+    def _due_ids(self, peer: str) -> list[str]:
+        """The peer's pending messages that may be handed out now: not on a paused pair, not held back by a nack."""
+        return self._db.pending_message_ids(peer, _stamp(self._clock()))
 
-    def _relayable(self, relay_peer: str) -> list[tuple[str, str]]:
-        """(peer, handle) of the other waiting Claude peers that have pending messages: none for an
-        ordinary relay while the dedicated one waits."""
-        mine = self._waiters.get(relay_peer)
-        if mine is not None and not mine.only and any(w.only for w in self._waiters.values()):
-            return []
-        out = []
-        for other, w in list(self._waiters.items()):
-            if other == relay_peer or not w.relay or w.only or not self._db.pending_message_ids(other):
-                continue
-            row = self._db.get_peer(other)
-            if row is not None and row["handle"]:
-                out.append((other, row["handle"]))
-        return out
-
-    def _claim(self, peer: str) -> list[str]:
-        """Mark the eligible pending deliveries of `peer` as delivered; return their ids."""
-        now = _stamp(self._clock())
+    def _claim(self, peer: str, claimed_by: str | None, lease_sec: int, ids: list[str] | None = None) -> list[str]:
+        """Claim pending deliveries of `peer` (all the eligible ones, or those among `ids`): delivered now, a
+        lease until now + lease_sec, one more attempt, claimed_by recorded, the last error cleared. Returns the
+        ids claimed and emits message_delivered {"id", "peer", "delivered_at", "lease_until", "attempts"} for each."""
+        moment = self._clock()
+        now, lease_until = _stamp(moment), _stamp(moment + timedelta(seconds=lease_sec))
         with self._db.tx():
-            claimed = [mid for mid in self._db.pending_message_ids(peer)
-                       if self._db.mark_delivered(mid, peer, now)]
+            claimed = [mid for mid in (self._db.pending_message_ids(peer, now) if ids is None else ids)
+                       if self._db.claim(mid, peer, now, lease_until, claimed_by)]
         for message_id in claimed:
-            self._emit("message_delivered", {"id": message_id, "peer": peer, "delivered_at": now})
+            self._emit("message_delivered", {
+                "id": message_id, "peer": peer, "delivered_at": now, "lease_until": lease_until,
+                "attempts": self._db.get_delivery(message_id, peer)["attempts"]})
         return claimed
 
     # ---------------------------------------------------------------- pauses
@@ -1376,12 +1854,24 @@ class Bridge:
         return view
 
     # ------------------------------------------------------------- internals
-    def _messages(self, ids: list[str]) -> list[dict]:
+    def _messages(self, ids: list[str], for_peer: str | None = None) -> list[dict]:
+        """Message dicts for `ids`, in that order. With for_peer (a wait or a pull by that peer), each also
+        carries "attempts" and "lease_until" of that peer's own delivery at the top level."""
         rows = self._db.messages_by_ids(ids)
         grouped: dict[str, list[Any]] = {}
         for delivery in self._db.deliveries_for(ids):
             grouped.setdefault(delivery["message_id"], []).append(delivery)
-        return [_message_view(rows[mid], grouped.get(mid, [])) for mid in ids if mid in rows]
+        views = []
+        for mid in ids:
+            if mid not in rows:
+                continue
+            view = _message_view(rows[mid], grouped.get(mid, []))
+            if for_peer is not None:
+                own = next((d for d in view["deliveries"] if d["peer"] == for_peer), None)
+                view["attempts"] = own["attempts"] if own is not None else 0
+                view["lease_until"] = own["lease_until"] if own is not None else None
+            views.append(view)
+        return views
 
     def _pair_snapshot(self, key: str) -> dict:
         return _pair_view(key, self._db.thread_state(key))
@@ -1397,10 +1887,9 @@ class Bridge:
         waiter = self._waiters.get(peer)
         if waiter is not None:
             waiter.wake()
-            if waiter.relay:  # the dedicated relay takes it, else any other Claude relay
-                relays = [w for other, w in self._waiters.items() if other != peer and w.relay]
-                for w in [w for w in relays if w.only] or relays:
-                    w.wake()
+        gateway = self._route_for(peer)  # whether or not the peer itself waits: the gateway forwards natively
+        if gateway is not None:
+            self._waiters[gateway].wake()
         self._schedule_push(peer)
 
     def _notify_pending(self, key: str, now: str) -> None:
@@ -1441,7 +1930,7 @@ class Bridge:
         if self._push_blocked.get(peer) == (row["handle"], row["meta"]):
             return
         self._push_blocked.pop(peer, None)
-        if self._push_target(peer) is None or not self._db.pending_message_ids(peer):
+        if self._push_target(peer) is None or not self._due_ids(peer):
             return
         try:
             loop = asyncio.get_running_loop()
@@ -1453,15 +1942,17 @@ class Bridge:
         try:
             while True:
                 target = self._push_target(peer)
-                pending = self._db.pending_message_ids(peer) if target is not None else []
+                pending = self._due_ids(peer) if target is not None else []
                 if not pending:
                     return
                 message_id = pending[0]  # oldest first; paused pairs are already excluded
                 message = self._db.get_message(message_id)
                 row = self._db.get_peer(peer)
                 handle, meta = row["handle"], row["meta"]
-                with self._db.tx():
-                    if not self._db.mark_delivered(message_id, peer, _stamp(self._clock())):
+                moment = self._clock()
+                lease_until = _stamp(moment + timedelta(seconds=self._lease_seconds(None)))
+                with self._db.tx():  # a claim like any other: if this process dies mid-push, the lease returns it
+                    if not self._db.claim(message_id, peer, _stamp(moment), lease_until, handle):
                         return
                 text = codex_push.envelope(message_id, message["from_peer"], message["body"], peer)
                 self._push_claims[peer] = message_id
@@ -1470,13 +1961,14 @@ class Bridge:
                 finally:
                     self._push_claims.pop(peer, None)
                 if queued:
-                    self._emit("message_delivered", {"id": message_id, "peer": peer,
-                                                     "delivered_at": _stamp(self._clock())})
+                    self._emit("message_delivered", {
+                        "id": message_id, "peer": peer, "delivered_at": _stamp(self._clock()),
+                        "lease_until": lease_until,
+                        "attempts": self._db.get_delivery(message_id, peer)["attempts"]})
                     self.ack_message(message_id, peer)
                     continue
-                with self._db.tx():
-                    self._db.unmark_delivered(message_id, peer)
-                self._push_blocked[peer] = (handle, meta)
+                self._push_blocked[peer] = (handle, meta)  # before the give-back, which notifies the peer again
+                self._release(message_id, peer, f"codex push failed: {detail}")
                 _log.warning("codex push to %s failed; the message stays pending for the hooks: %s", peer, detail)
                 return
         finally:

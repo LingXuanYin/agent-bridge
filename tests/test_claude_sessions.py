@@ -173,3 +173,26 @@ def test_exited_session_process_is_not_alive_even_with_a_matching_start_time(tmp
     finally:
         child.kill()
         child.wait()
+
+
+def test_scan_results_are_cached_for_a_moment_and_rescanned_after(account, monkeypatch):
+    # Red when: the cache is removed: list_peers / wait / register would read every session file on each call, on
+    # the event loop (review item 11).
+    clock = [100.0]
+    monkeypatch.setattr(claude_sessions, "CACHE_SEC", 1.5)
+    monkeypatch.setattr(claude_sessions, "_monotonic", lambda: clock[0])
+    monkeypatch.setattr(claude_sessions, "process_creation_filetime", lambda pid: 777)
+    claude_sessions.clear_cache()
+    assert [r["pid"] for r in claude_sessions.scan([str(account)])] == [123]
+    other = json.loads((account / "sessions" / "123.json").read_text(encoding="utf-8"))
+    other.update(pid=124, sessionId="sess-b")
+    (account / "sessions" / "124.json").write_text(json.dumps(other), encoding="utf-8")
+    clock[0] += 1.0
+    first = claude_sessions.scan([str(account)])
+    assert [r["pid"] for r in first] == [123]  # cached
+    first[0]["status"] = "tampered"  # a caller's edit must not reach the cache
+    assert claude_sessions.scan([str(account)])[0]["status"] == "busy"
+    clock[0] += 1.0  # 2 s since the scan
+    assert [r["pid"] for r in claude_sessions.scan([str(account)])] == [123, 124]
+    # another set of directories is another cache entry
+    assert claude_sessions.scan([str(account / "missing")]) == []
