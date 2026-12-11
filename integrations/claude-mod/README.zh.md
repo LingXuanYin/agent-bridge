@@ -44,11 +44,21 @@ peer 名按以下顺序决定：
 
 ## 网关会话
 
-网关是一个不运行任何模型轮次的 Claude 会话。网关在线时，Bridge 把发给同一 integrity 级别的 Claude 会话的消息交给它，网关用原生方式（`$.session.send`）逐条转发，收件会话里显示为来自会话的消息。原生消息不能跨 integrity 级别，所以每个级别各开一个网关，并以该级别启动。没有同级网关的会话按上文所述自己收取消息。普通会话从不转发。
+网关是一个不运行任何模型轮次的 Claude 会话。网关在线时，Bridge 把发给同一 integrity 级别的 Claude 会话的消息交给它，网关用原生方式（`$.session.send`）逐条转发，收件会话里显示为来自会话的消息。原生消息不能跨 integrity 级别，所以每个级别各有一个网关。没有同级网关的会话按上文所述自己收取消息。普通会话从不转发。
+
+### 按需启动
+
+不需要在开机时或手动启动网关。普通会话（自己不是网关，并且读到了自己的 integrity 级别）在注册时，以及发现自己在收取自己的消息时，向 Bridge 发 `POST /api/gateways/ensure`（带上 peer 名和级别），最多每 30 秒一次。Bridge 对每个级别只对一个会话回答 `launch: true`，对其他会话回答 `launch: false`（该级别已有网关在线，或别的会话持有启动租约）。租约 90 秒（Bridge 端的 `AGENT_BRIDGE_GATEWAY_LEASE_SEC`），网关注册或租约到期时结束，之后别的会话可以再试。租约期间，Bridge 让该级别的 Claude 消息保持待投递，这样网关起来后消息走网关，而不是显示成 “Prompt from the agent-bridge plugin”；如果网关始终没起来，各会话又会自己收取消息。
+
+被指派启动的会话在后台运行：
+
+    agent-bridge-session start --runtime claude --name agent-bridge-gateway-<级别> --cwd <Bridge 数据目录>/gateway --from <自己的 peer 名> --model haiku --permission-mode bypassPermissions --wait 60 --url <Bridge URL>
+
+子进程环境里带 `AGENT_BRIDGE_GATEWAY=1`。mod 按名字在 `PATH` 上找启动器，和所有 Agent 运行 `agent-bridge-session` 的方式一致（根 README 要求把 Bridge 的 `Scripts` 或 `bin` 目录放进 `PATH`，用 pipx 则自动如此），不会去猜 Python 路径。网关作为新的 Windows Terminal 会话打开，integrity 级别与发起会话相同，工作目录是 Bridge 数据目录下的 `gateway` 文件夹（不存在就创建）。失败（启动器不在 `PATH`、没有 Windows Terminal、会话始终没注册）只写入 mod 的 debug 日志，租约内不会重试。启动器本身也拒绝已在线的名字（退出码 3）；被 `peer_name_taken` 拒绝的网关保持空闲、只对自己的会话提示一次、不注册，所以第二个网关不会换成带后缀的名字。你手动启动的网关效果相同，同样让这件事结束。
 
 - `AGENT_BRIDGE_GATEWAY=1` 让会话成为网关（`AGENT_BRIDGE_RELAY_ONLY=1` 仍然有效）。会话名以 `agent-bridge-gateway` 开头（`claude -n agent-bridge-gateway`）也算，用于拿不到环境变量的会话。
 - 网关的 peer 名：设置了 `AGENT_BRIDGE_GATEWAY_NAME` 就用它，否则是 `agent-bridge-gateway-<级别>`：`medium`、`high`（提权），Windows 以外是 `uid<n>`。
-- 以可见的交互式会话启动，不要放在带 `.agent-bridge*.json` 的文件夹里，权限模式要与它服务的会话一致。
+- 想手动启动时：开一个可见的交互式会话，不要放在带 `.agent-bridge*.json` 的文件夹里，权限模式要与它服务的会话一致（按需启动的那个以 `bypassPermissions` 运行）。
 - 转发失败的消息会退回 Bridge（nack）。之后一段时间内 Bridge 让该会话自己收取消息。
 - 网关会吃掉所有发给它的原生消息，不会因此开启任何一轮。模型把回复发到网关地址时，回复方会话的 mod 会改发给对应的 Bridge peer；如果有两个 Bridge peer 在等回复，它会拒绝这次发送并列出名字。使用旧版 mod 的会话会直接回复到网关：网关把这条回复转给最可能的发件人，判断不了的会以 `[unroutable reply from ...]` 显示在仪表盘上。
 

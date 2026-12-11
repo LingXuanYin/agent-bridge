@@ -24,6 +24,7 @@ import locale
 import logging
 import math
 import os
+import re
 import secrets
 import sqlite3
 import tempfile
@@ -89,6 +90,10 @@ REBOUND_REASON = "peer rebound to a new handle"
 # role's old name.
 GATEWAY_ROLES = ("gateway", "relay")
 GATEWAY_CLAIM_PREFIX = "gw:"  # claimed_by of a delivery a gateway took: "gw:<gateway peer name>"
+# The default gateway name is agent-bridge-gateway-<level>, one per integrity level. The Claude mod spells it the
+# same way (hooks/index.ts gatewayName); ensure_gateway answers with it.
+GATEWAY_NAME_PREFIX = "agent-bridge-gateway"
+INTEGRITY_LEVELS = {"4096": "low", "8192": "medium", "8448": "medium-plus", "12288": "high", "16384": "system"}
 _log = logging.getLogger(__name__)
 
 # Runtime text in English or Chinese (see lang()). The envelope, ids and error detail strings never change.
@@ -174,7 +179,8 @@ class Settings:
     lease_sec: int = 300              # AGENT_BRIDGE_LEASE_SEC: a claim must be acked or nacked within this
     max_attempts: int = 8             # AGENT_BRIDGE_MAX_ATTEMPTS: a failure at this many claims makes a dead letter
     relay_block_sec: int = 600        # AGENT_BRIDGE_RELAY_BLOCK_SEC: a gateway that nacked a target is not used for it this long
-    legacy_dead_sec: int = 86400      # AGENT_BRIDGE_LEGACY_DEAD_SEC: at start, a lease-less claim older than this is dead
+    gateway_lease_sec: int = 90       # AGENT_BRIDGE_GATEWAY_LEASE_SEC: the session allowed to launch a gateway has this long
+    legacy_dead_sec: int = 86400     # AGENT_BRIDGE_LEGACY_DEAD_SEC: at start, a lease-less claim older than this is dead
     reaper_interval_sec: float = 15   # AGENT_BRIDGE_REAPER_SEC: how often expired leases are reclaimed in the background
     nack_backoff_sec: float = 5       # a nacked delivery is held back this long after its 1st claim (BACKOFF_STEPS)
     nack_backoff_max_sec: float = 300  # the longest a nacked delivery is held back
@@ -296,6 +302,15 @@ def _meta_of(row: Any) -> dict:
 
 def _is_gateway(meta: dict) -> bool:
     return meta.get("role") in GATEWAY_ROLES
+
+
+def gateway_name(integrity: str) -> str:
+    """The default peer name of the gateway of an integrity level: agent-bridge-gateway-medium or -high (Windows
+    mandatory labels), -il<rid> for another label, -uid1000 for "uid:1000"."""
+    match = re.fullmatch(r"S-1-16-(\d+)", integrity)
+    if match is not None:
+        return f"{GATEWAY_NAME_PREFIX}-{INTEGRITY_LEVELS.get(match.group(1), 'il' + match.group(1))}"
+    return f"{GATEWAY_NAME_PREFIX}-{re.sub('[^0-9a-zA-Z]+', '', integrity)}"
 
 
 def _pair_key(a: str, b: str) -> str:
@@ -636,6 +651,8 @@ class Bridge:
         (_compute_peer), the call fails with peer_name_taken (409) and changes nothing, unless derived (a
         suffix is given instead) or takeover=True (the caller knows it replaces the holder: the same Claude
         process after /resume, /clear or a rename). An offline holder is replaced without asking.
+        A gateway (meta.role, a known meta.integrity) that registers ends the launch lease of its level
+        (ensure_gateway).
         A holder is online (_holder_online) when a non-Claude peer was heard from within offline_sec, or a Claude
         peer has an active waiter: a Claude mod long-polls for as long as its session lives, so one without a
         waiter has exited, and must not keep its name for minutes.
@@ -690,6 +707,9 @@ class Bridge:
                 "last_seen_at": now,
                 "meta": meta_text,
             })
+            stored = json.loads(meta_text)
+            if runtime == "claude" and _is_gateway(stored) and isinstance(stored.get("integrity"), str):
+                self._db.clear_gateway_lease(stored["integrity"])  # the gateway being launched for this level is here
         self._announce_rebind(peer, old, handle)
         if fresh and old is not None and old["handle"] == handle:
             self._return_claims(peer, handle)  # a new process under the handle of one that is gone
@@ -1654,22 +1674,68 @@ class Bridge:
         if not isinstance(integrity, str) or not integrity or _is_gateway(meta):
             return None
         now = self._clock()
-        for name in sorted(self._waiters):
-            if name == target or not getattr(self._waiters[name], "only", False):
-                continue
-            gateway_row = self._db.get_peer(name)
-            if gateway_row is None or gateway_row["runtime"] != "claude":
-                continue
-            gateway_meta = _meta_of(gateway_row)
-            if not _is_gateway(gateway_meta) or gateway_meta.get("integrity") != integrity:
-                continue
+        for gateway_row in self._live_gateways(integrity, exclude=target):
             if self._relay_blocked(gateway_row, row, now):
                 continue
             # The costly check comes last and once: it reads Claude's session registry.
             if self._compute_peer(row, _stamp(now), sessions)["status"] == "offline":
                 return None
-            return name
+            return gateway_row["peer"]
         return None
+
+    def _live_gateways(self, integrity: str, exclude: str | None = None) -> list[Any]:
+        """Peer rows of the gateways of `integrity` that are online, by peer name: a Claude peer with meta.role
+        "gateway" (or the old "relay"), the same level, and an active waiter with relay=only."""
+        rows = []
+        for name in sorted(self._waiters):
+            if name == exclude or not getattr(self._waiters[name], "only", False):
+                continue
+            row = self._db.get_peer(name)
+            if row is None or row["runtime"] != "claude":
+                continue
+            meta = _meta_of(row)
+            if _is_gateway(meta) and meta.get("integrity") == integrity:
+                rows.append(row)
+        return rows
+
+    def ensure_gateway(self, peer: str, integrity: str) -> dict:
+        """A Claude session asks whether it should start the gateway of its integrity level. One caller per level
+        gets {"launch": True, "name", "cwd", "lease_sec"}: the gateway name to start, the working folder to start it
+        in, and how long it has. Nobody else is answered {"launch": False, "reason"} until the gateway registers
+        (register_peer clears the lease) or the lease runs out (settings.gateway_lease_sec), and then another caller
+        may try again. "online": a gateway of that level has an active waiter. "lease": the lease is held.
+        The grant is one SQLite statement, so two callers never both get it. While the lease runs, the Claude
+        sessions of that level are not handed their own messages (_launch_hold): the gateway forwards them."""
+        _peer_name(peer)
+        integrity = _text(integrity, "integrity")
+        if self._live_gateways(integrity):
+            return {"launch": False, "reason": "online"}
+        now = self._clock()
+        until = _stamp(now + timedelta(seconds=max(int(self.settings.gateway_lease_sec), 1)))
+        if not self._db.grant_gateway_lease(integrity, peer, _stamp(now), until):
+            return {"launch": False, "reason": "lease"}
+        return {"launch": True, "name": gateway_name(integrity),
+                "cwd": os.path.join(os.path.dirname(os.path.abspath(self.settings.db_path)), "gateway"),
+                "lease_sec": max(int(self.settings.gateway_lease_sec), 1)}
+
+    def _launch_hold(self, peer: str) -> float | None:
+        """Seconds left of the gateway launch lease that holds back `peer`'s own messages, or None when it is not
+        held. This is the only place of that rule: a Claude session of a level whose gateway is being launched
+        leaves its messages pending, so they go through the gateway once it is up instead of showing as a prompt
+        of the plugin; when the lease runs out without a gateway the session takes them itself again. Applies to an
+        ordinary Claude peer whose level is known (the one _route_for needs too)."""
+        row = self._db.get_peer(peer)
+        if row is None or row["runtime"] != "claude":
+            return None
+        meta = _meta_of(row)
+        integrity = meta.get("integrity")
+        if not isinstance(integrity, str) or not integrity or _is_gateway(meta):
+            return None
+        now = self._clock()
+        until = self._db.gateway_lease_until(integrity, _stamp(now))
+        if until is None:
+            return None
+        return max((_parse_stamp(until) - now).total_seconds(), 0.05)
 
     def _routed_to(self, gateway: str) -> list[tuple[str, str]]:
         """(peer, handle) of the Claude peers with pending messages that are routed to `gateway`."""
@@ -1711,7 +1777,8 @@ class Bridge:
           before looking).
         - A Claude peer's waiter (relay=True or not: the flag is accepted from older mods and means nothing
           more) leaves its messages to the gateway _route_for picks, when there is one, and takes them itself
-          otherwise. It never takes another peer's messages.
+          otherwise, except while a gateway launch lease holds them back (_launch_hold). It never takes another
+          peer's messages.
         - relay="only" (a gateway's waiter): takes nothing of its own. It claims, as "gw:<peer>", the pending
           messages of the Claude peers routed to it and returns them under
           "relay": [{"peer", "handle", "message"}]; the caller forwards each to that session, then acks it
@@ -1750,6 +1817,7 @@ class Bridge:
                 waiter.event.clear()
                 if waiter.superseded:
                     return {"status": "superseded", "messages": []}
+                hold = None  # seconds a gateway launch holds this peer's own messages back
                 self.reclaim_expired()
                 routed = self._routed_to(peer) if waiter.only else []
                 mine = [] if waiter.only else self._due_ids(peer)
@@ -1758,6 +1826,10 @@ class Bridge:
                     if gateway is not None:
                         self._waiters[gateway].wake()
                         mine = []  # a gateway of this peer's integrity level forwards them natively
+                    else:
+                        hold = self._launch_hold(peer)
+                        if hold is not None:
+                            mine = []  # one is being launched: they stay pending for it (_launch_hold)
                 if mine or routed:
                     gone = is_disconnected() if is_disconnected is not None else False
                     if inspect.isawaitable(gone):
@@ -1787,6 +1859,8 @@ class Bridge:
                 # A delivery a nack holds back is not woken for by anything the waiter can rely on (the timer of
                 # _renotify_when_due runs on real time, the hold on the Bridge clock): sleep no longer than to it.
                 held = self._until_due(None if waiter.only else peer)
+                if hold is not None:  # and when the launch lease runs out, the peer takes its messages itself
+                    held = hold if held is None else min(held, hold)
                 try:
                     await asyncio.wait_for(waiter.event.wait(), remaining if held is None else min(remaining, held))
                 except TimeoutError:

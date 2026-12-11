@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-11
+
+### Added
+- The gateway starts on demand; it no longer has to be started at boot (or by a scheduled task). The Claude mod of an ordinary session asks the Bridge (`POST /api/gateways/ensure` with `{peer, integrity}`) at registration, and again when it finds itself taking its own messages, at most every 30 s. The Bridge answers `{launch: true, name, cwd, lease_sec}` to one session per integrity level and `{launch: false, reason}` to the others: `online` when a gateway of that level has an active waiter, `lease` while another session holds the launch lease. The lease is kept in SQLite, granted in one statement, and lasts 90 s (`AGENT_BRIDGE_GATEWAY_LEASE_SEC`); it ends when a gateway of that level registers or when it runs out, and then another session may try.
+- On `launch: true` the mod runs `agent-bridge-session start --runtime claude --name agent-bridge-gateway-<level> --cwd <Bridge data folder>/gateway --model haiku --permission-mode bypassPermissions` (found on `PATH`, like everywhere else; `AGENT_BRIDGE_GATEWAY=1` in the child environment), in the background and without a retry inside the lease. A failure is only logged. A gateway you start yourself still works and ends the question.
+
+### Changed
+- While a launch lease of a level runs, the Bridge keeps the messages of that level's Claude sessions pending instead of letting each session inject them for itself, so messages that arrive during the gateway's start go through the gateway and do not show up as "Prompt from the agent-bridge plugin". When the lease runs out without a gateway, sessions take their messages themselves again, as before.
+- A gateway whose name another online gateway holds no longer asks again every minute: it registers nothing, stays idle, tells its session once and can be closed.
+
 ## [0.2.0] - 2026-12-11
 
 Delivery-chain redesign. Messages sent to a Claude session could be silently stuck as delivered but never acked, mostly when an elevated and a non-elevated Claude session were involved. Every delivery now has a lease, failures are reported back, and nothing stays stuck forever.

@@ -55,7 +55,11 @@ def play(live: LiveServer, steps: list[dict], clock: FakeClock) -> list[dict | N
             request = step["request"]
             response = client.request(request["method"], request["path"], params=request.get("query"),
                                       json=request.get("body"))
-            answers.append({"status": response.status_code, "body": response.json()})
+            answer = {"status": response.status_code, "body": response.json()}
+            gateway_folder = os.path.join(os.path.dirname(os.path.abspath(live.bridge.settings.db_path)), "gateway")
+            if answer["body"].get("cwd") == gateway_folder:  # a folder of the test's tmp dir: not the same on every run
+                answer["body"]["cwd"] = "<bridge data folder>/gateway"
+            answers.append(answer)
     return answers
 
 
@@ -87,6 +91,7 @@ def test_the_snapshot_has_every_call_the_mod_makes():
         "self_inject_busy": ["register", "wait", "renew", "ack"],
         "name_clash": ["register_taken", "register_rebind", "register_takeover"],
         "gateway": ["register", "wait", "ack", "reply_for_target", "wait_again", "nack", "unroutable", "peers"],
+        "gateway_launch": ["ensure", "ensure_again", "ensure_after_expiry"],
     }
     recorded = [s for steps in SCENES.values() for s in steps if s["actor"] != "clock"]
     assert all(s["response"] is not None for s in recorded)

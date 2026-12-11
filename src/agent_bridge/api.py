@@ -121,6 +121,14 @@ async def register_peer(request: Request) -> JSONResponse:
     return JSONResponse(view)
 
 
+async def ensure_gateway(request: Request) -> JSONResponse:
+    """Body {"peer": <the asking session>, "integrity": <its integrity level>}. Answers {"launch": true, "name",
+    "cwd", "lease_sec"} to the one session that should start the gateway of that level, {"launch": false, "reason"}
+    to everybody else (a gateway is online, or another session holds the launch lease)."""
+    payload = await _json_object(request)
+    return JSONResponse(_bridge(request).ensure_gateway(payload.get("peer"), payload.get("integrity")))
+
+
 async def update_peer_status(request: Request) -> JSONResponse:
     payload = await _json_object(request)
     view = _bridge(request).update_status(
@@ -440,6 +448,7 @@ def create_app(settings: Settings | None = None) -> Starlette:
         Route("/api/peers", list_peers),
         Route("/api/peers/register", register_peer, methods=["POST"]),
         Route("/api/peers/{peer}/status", update_peer_status, methods=["POST"]),
+        Route("/api/gateways/ensure", ensure_gateway, methods=["POST"]),
         Route("/api/peers/{peer}/wait", wait_for_peer),
         Route("/api/messages", send_message, methods=["POST"]),
         Route("/api/messages", list_messages),

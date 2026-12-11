@@ -1598,6 +1598,74 @@ export default {
           }
         }
       }
+    ],
+    "gateway_launch": [
+      {
+        "name": "ensure",
+        "actor": "mod",
+        "request": {
+          "method": "POST",
+          "path": "/api/gateways/ensure",
+          "body": {
+            "peer": "claude-app",
+            "integrity": "S-1-16-12288"
+          }
+        },
+        "response": {
+          "status": 200,
+          "body": {
+            "launch": true,
+            "name": "agent-bridge-gateway-high",
+            "cwd": "<bridge data folder>/gateway",
+            "lease_sec": 90
+          }
+        }
+      },
+      {
+        "name": "ensure_again",
+        "actor": "mod",
+        "request": {
+          "method": "POST",
+          "path": "/api/gateways/ensure",
+          "body": {
+            "peer": "claude-app",
+            "integrity": "S-1-16-12288"
+          }
+        },
+        "response": {
+          "status": 200,
+          "body": {
+            "launch": false,
+            "reason": "lease"
+          }
+        }
+      },
+      {
+        "name": "the launch lease runs out without a gateway",
+        "actor": "clock",
+        "advance_sec": 100
+      },
+      {
+        "name": "ensure_after_expiry",
+        "actor": "mod",
+        "request": {
+          "method": "POST",
+          "path": "/api/gateways/ensure",
+          "body": {
+            "peer": "claude-app",
+            "integrity": "S-1-16-12288"
+          }
+        },
+        "response": {
+          "status": 200,
+          "body": {
+            "launch": true,
+            "name": "agent-bridge-gateway-high",
+            "cwd": "<bridge data folder>/gateway",
+            "lease_sec": 90
+          }
+        }
+      }
     ]
   }
 }

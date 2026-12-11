@@ -29,8 +29,12 @@ The two **Peers** of a conversation, unordered (a broadcast from X is the pair X
 _Avoid_: thread, channel, room, topic, session
 
 **Gateway**:
-A dedicated, always-on Claude session that runs zero model turns, consumes all inbound native messages, and only forwards **Messages** to Claude sessions of the same **Integrity level**. Formerly called the relay (the Claude-side relay is renamed; the Antigravity `bridge_relay` sidecar keeps its name, it is the Antigravity App's push delivery and unrelated).
+A dedicated Claude session that runs zero model turns, consumes all inbound native messages, and only forwards **Messages** to Claude sessions of the same **Integrity level**. Formerly called the relay (the Claude-side relay is renamed; the Antigravity `bridge_relay` sidecar keeps its name, it is the Antigravity App's push delivery and unrelated). It is started on demand by an ordinary session holding the **Launch lease**, not at boot; one started by hand works as well.
 _Avoid_: relay (for the Claude side), forwarder
+
+**Launch lease**:
+The right, held by one Claude session per **Integrity level** for 90 s, to start the **Gateway** of that level. A session asks for it (`POST /api/gateways/ensure`) at registration and when it finds itself on the **Self-inject** path; the **Bridge** refuses while a gateway of the level is online or another session holds the lease. The lease ends when a gateway of that level registers or when it runs out. While it runs, the **Messages** of that level's Claude sessions stay pending instead of being **Self-injected**, so they go through the gateway once it is up.
+_Avoid_: gateway lock
 
 **Self-inject**:
 Delivery where the receiving session's own waiter takes the **Message** and the plugin injects it into that session (`prompt.submit` when idle, `session.append` while a turn runs). It is the path whenever no same-level **Gateway** is available.

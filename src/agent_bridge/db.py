@@ -81,6 +81,12 @@ CREATE TABLE IF NOT EXISTS launches (
     status           TEXT NOT NULL,
     task_message_id  TEXT
 );
+CREATE TABLE IF NOT EXISTS gateway_leases (
+    integrity   TEXT PRIMARY KEY,       -- the integrity level a gateway is being launched for: one lease per level
+    holder      TEXT NOT NULL,          -- the peer that was allowed to launch it
+    granted_at  TEXT NOT NULL,
+    expires_at  TEXT NOT NULL
+);
 """
 
 # Columns added after the first release. An older database gets them through ALTER TABLE at start
@@ -149,6 +155,28 @@ class Store:
             self.conn.execute("ROLLBACK")
             raise
         self.conn.execute("COMMIT")
+
+    # -------------------------------------------------------- gateway leases
+    def grant_gateway_lease(self, integrity: str, holder: str, now: str, expires_at: str) -> bool:
+        """Take the launch lease of `integrity` for `holder`, in one statement: it is granted when nobody holds the
+        level or the earlier lease ran out (expires_at <= now), and refused otherwise. True when granted."""
+        cursor = self.conn.execute(
+            "INSERT INTO gateway_leases (integrity, holder, granted_at, expires_at) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(integrity) DO UPDATE SET holder = excluded.holder, granted_at = excluded.granted_at, "
+            "expires_at = excluded.expires_at WHERE gateway_leases.expires_at <= excluded.granted_at",
+            (integrity, holder, now, expires_at),
+        )
+        return cursor.rowcount == 1
+
+    def gateway_lease_until(self, integrity: str, now: str) -> str | None:
+        """When the lease of `integrity` ends, or None when none is running."""
+        row = self.conn.execute(
+            "SELECT expires_at FROM gateway_leases WHERE integrity = ? AND expires_at > ?", (integrity, now)
+        ).fetchone()
+        return None if row is None else row[0]
+
+    def clear_gateway_lease(self, integrity: str) -> None:
+        self.conn.execute("DELETE FROM gateway_leases WHERE integrity = ?", (integrity,))
 
     # ----------------------------------------------------------------- peers
     def get_peer(self, peer: str) -> sqlite3.Row | None:

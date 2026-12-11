@@ -1,6 +1,6 @@
 {
   "name": "agent-bridge-dsh",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Agent Bridge for DeepSeek Harness: dsh sessions become Bridge peers, and the Bridge can open sessions in a running dsh.",
   "license": "MIT",
   "type": "module",

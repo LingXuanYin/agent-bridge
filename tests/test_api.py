@@ -54,7 +54,7 @@ def test_health_reports_ok_version_and_uptime(live):
     assert response.status_code == 200
     body = response.json()
     assert body["ok"] is True
-    assert body["version"] == "0.2.0"
+    assert body["version"] == "0.2.1"
     assert isinstance(body["uptime_sec"], int) and body["uptime_sec"] >= 0
 
 
@@ -721,3 +721,18 @@ def test_ack_nack_and_renew_take_attempt_and_register_takes_fresh_over_http(live
     assert bad.status_code == 400 and bad.json()["error"] == "invalid_argument"
     assert renewed.status_code == 200 and "ignored" not in renewed.json()
     assert fresh.status_code == 200
+
+
+def test_gateways_ensure_grants_once_and_rejects_bad_bodies(live):
+    with live.client() as client:
+        body = {"peer": CLAUDE, "integrity": "S-1-16-12288"}
+        first = client.post("/api/gateways/ensure", json=body)
+        assert first.status_code == 200
+        assert first.json()["launch"] is True
+        assert first.json()["name"] == "agent-bridge-gateway-high"
+        assert first.json()["lease_sec"] == 90
+        again = client.post("/api/gateways/ensure", json={**body, "peer": "someone-else"})
+        assert again.json() == {"launch": False, "reason": "lease"}
+        bad = client.post("/api/gateways/ensure", json={"peer": CLAUDE})
+        assert bad.status_code == 400
+        assert bad.json()["error"] == "invalid_argument"

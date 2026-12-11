@@ -40,6 +40,13 @@ const WATCHDOG_MS = 60_000
 const WAKE_RETRY_MS = [5_000, 15_000] as const
 const WAKE_TRIES = 3
 const OFFLINE_WAIT_MS = 3_000 // session.end waits this long at most for the Bridge to take the offline report
+// An ordinary session asks the Bridge whether the gateway of its level has to be started (ensureGateway) at most this often.
+const ENSURE_MS = 30_000
+// The launcher is the Bridge's own `agent-bridge-session` command, found on PATH by name (the README already tells
+// every agent to put it there). `--wait` is how long it waits for the gateway to register; the process timeout is longer.
+const LAUNCHER = 'agent-bridge-session'
+const LAUNCH_WAIT_SEC = 60
+const LAUNCH_TIMEOUT_MS = 120_000
 
 // `derived`: the name is the folder-based default (claude-<dir>); the Bridge may give it a suffix at register.
 // `native`: the session's own name, when the peer name was looked up there.
@@ -72,6 +79,8 @@ type Ctx = {
   pending: Map<string, string> // sender -> id of the last message received from it; the next send to it replies to that
   peers?: { at: number; list: Peer[]; sessions: SessionRow[] }
   freshPending: boolean // the first registration of this process has not been accepted yet: it carries `fresh`
+  ensureAt?: number // when ensureGateway last asked the Bridge (ENSURE_MS)
+  ensuring: boolean // a gateway check is under way
   // Self-inject.
   turnRunning: boolean // the main conversation has a turn under way (turn.start seen, turn.complete not yet)
   turnAt: number // when a turn.* event was last seen; turnRunning is only believed for TURN_TTL_MS after it
@@ -110,6 +119,8 @@ const TEXT = {
       `[agent-bridge] peer name "${peer}" is held by another online session, so this session receives no Bridge messages; rename this session or close the other one.`,
     restored: (peer: string) => `[agent-bridge] peer name "${peer}" is free again; this session receives Bridge messages.`,
     undelivered: (ids: string, why: string) => `[agent-bridge] not delivered to the session, returned to the Bridge: ${ids} (${why})`,
+    gatewayTwice: (peer: string) =>
+      `[agent-bridge] a gateway named "${peer}" is already online, so this second gateway stays idle and registers nothing; close this session.`,
   },
   zh: {
     expand: '  (Ctrl+O 展开)',
@@ -122,6 +133,7 @@ const TEXT = {
     taken: (peer: string) => `[agent-bridge] peer 名 "${peer}" 被另一个在线会话占用，本会话收不到 Bridge 消息；请改名或关闭对方`,
     restored: (peer: string) => `[agent-bridge] peer 名 "${peer}" 已可用，本会话恢复接收 Bridge 消息`,
     undelivered: (ids: string, why: string) => `[agent-bridge] 未能送入本会话，已退回 Bridge：${ids}（${why}）`,
+    gatewayTwice: (peer: string) => `[agent-bridge] 已有同名网关 "${peer}" 在线，本网关保持空闲、不注册；请关闭本会话`,
   },
 } as const
 async function langOf($: EngineInterface): Promise<Lang> {
@@ -305,6 +317,58 @@ async function goOffline($: EngineInterface, me: Identity, handle: string): Prom
   const report = http($, me.url, 'POST', `/api/peers/${enc(me.peer)}/status`, { status: 'offline', handle }).catch(err => debug($, `offline: ${String(err)}`))
   const limit = $.clock.sleep(OFFLINE_WAIT_MS).catch(() => undefined)
   await Promise.race([report, limit])
+}
+
+// Is the gateway of this session's integrity level there? Asked of the Bridge, which answers `launch: true` to one session
+// at a time per level (a lease of about 90 s) and false to everyone else, so two sessions never start two gateways.
+// Not for a gateway itself, and only with a known level (the Bridge pairs by level). Throttled to one ask per ENSURE_MS.
+// The answer true starts the gateway; nothing waits for it, and nothing is retried inside the lease.
+async function ensureGateway($: EngineInterface, ctx: Ctx, me: Identity): Promise<void> {
+  if (me.gateway || me.integrity === undefined || ctx.ensuring) return
+  const now = await $.clock.now()
+  if (ctx.ensureAt !== undefined && now - ctx.ensureAt < ENSURE_MS) return
+  ctx.ensureAt = now
+  ctx.ensuring = true
+  try {
+    const r = await http($, me.url, 'POST', '/api/gateways/ensure', { peer: me.peer, integrity: me.integrity })
+    if (r.status !== 200) {
+      debug($, `gateway check: HTTP ${r.status}`)
+      return
+    }
+    if (field(r.text, 'launch') !== true) return
+    const name = str(field(r.text, 'name'))
+    const cwd = str(field(r.text, 'cwd'))
+    if (name === undefined || cwd === undefined) {
+      debug($, `gateway check: the Bridge granted a launch without a name or folder: ${r.text.slice(0, 200)}`)
+      return
+    }
+    void launchGateway($, me, name, cwd)
+  } catch (err) {
+    debug($, `gateway check: ${String(err)}`)
+  } finally {
+    ctx.ensuring = false
+  }
+}
+
+// Starts the gateway as `agent-bridge-session start` starts any session: a new visible Windows Terminal session at the
+// caller's integrity level (so it matches the level of the session that was asked), with AGENT_BRIDGE_GATEWAY=1 in its
+// environment (the launcher passes it on and drops only the caller's own session variables). Runs in the background;
+// a failure is only logged. The working folder is made when it is missing.
+async function launchGateway($: EngineInterface, me: Identity, name: string, cwd: string): Promise<void> {
+  try {
+    if (!(await $.fs.exists(cwd))) await $.fs.write(`${cwd}/README.txt`, 'Working folder of the Agent Bridge gateway session. It holds nothing.')
+    const argv = [
+      LAUNCHER, 'start', '--runtime', 'claude', '--name', name, '--cwd', cwd, '--from', me.peer,
+      '--model', 'haiku', '--permission-mode', 'bypassPermissions', '--wait', String(LAUNCH_WAIT_SEC), '--url', me.url,
+    ]
+    debug($, `starting the gateway ${name} in ${cwd}`)
+    const r = await $.process.run(argv, { env: { AGENT_BRIDGE_GATEWAY: '1' }, timeoutMs: LAUNCH_TIMEOUT_MS })
+    if (r.exitCode === 0) debug($, `gateway ${name} started`)
+    else if (r.exitCode === 3) debug($, `gateway ${name} is online already`)
+    else debug($, `gateway ${name} not started (exit ${r.exitCode}): ${(r.stderr || r.stdout).trim().slice(-300)}`)
+  } catch (err) {
+    debug($, `gateway ${name} not started: ${String(err)}`)
+  }
 }
 
 // Cached for a few seconds: GET /api/peers on every send would be wasteful. Bridge unreachable = no peers.
@@ -825,6 +889,7 @@ async function bind($: EngineInterface, ctx: Ctx, cwd: string, rebind: boolean):
   // The loop handles its own errors; what can still end it is a sleep cut short because the session is closing
   // (the pause of a name-taken loop, or the pause after an error): nothing to do then, and nothing to report to.
   void receive($, ctx, me, gen, taken).catch(() => undefined)
+  if (!taken) void ensureGateway($, ctx, me).catch(err => debug($, `gateway check: ${String(err)}`))
 }
 
 // The loop never ends on its own while the session lives:
@@ -850,7 +915,18 @@ async function receive($: EngineInterface, ctx: Ctx, me: Identity, gen: number, 
     const name = await nativeName($, ctx.handle)
     return name !== undefined && name !== (me.native ?? me.peer)
   }
-  if (taken) await held()
+  // A gateway whose name another online session holds does not take another name and does not retry: a gateway of
+  // this name is there, which is all that is needed. It stays unregistered and idle (the plugin API cannot end the process).
+  const twice = (): boolean => {
+    if (!me.gateway) return false
+    debug($, `gateway ${me.peer}: the name is held by another online session; this gateway registers nothing`)
+    $.ui.log(TEXT[ctx.lang].gatewayTwice(me.peer), { to: 'transcript' })
+    return true
+  }
+  if (taken) {
+    if (twice()) return
+    await held()
+  }
   while (ctx.gen === gen) {
     try {
       const liveHandle = await $.session.id()
@@ -867,6 +943,7 @@ async function receive($: EngineInterface, ctx: Ctx, me: Identity, gen: number, 
         const reg = await registerPeer($, ctx, me, false)
         if (ctx.gen !== gen) return
         if (reg.taken) {
+          if (twice()) return
           await held()
           continue
         }
@@ -923,7 +1000,11 @@ async function receive($: EngineInterface, ctx: Ctx, me: Identity, gen: number, 
         for (const m of mine) await nack($, me, m.id, { peer: me.peer, reason: 'the gateway takes no messages of its own', attempt: m.attempts })
         await forward($, ctx, me, relays)
       } else {
-        if (mine.length > 0) inject($, ctx, me, mine, long)
+        if (mine.length > 0) {
+          inject($, ctx, me, mine, long)
+          // This session takes its own messages, so no gateway of its level is serving it. Start one if the Bridge says so.
+          void ensureGateway($, ctx, me).catch(err => debug($, `gateway check: ${String(err)}`))
+        }
         // Only a gateway forwards. Should the Bridge hand an ordinary session someone else's message, it goes back,
         // marked so that the Bridge does not try this session for that target again.
         for (const item of relays) {
@@ -972,7 +1053,7 @@ async function reroute($: EngineInterface, ctx: Ctx, me: Identity, text: string)
 
 export const register: Register = (on) => {
   const ctx: Ctx = {
-    handle: '', gen: 0, epoch: 0, lang: 'en', pending: new Map(), freshPending: false,
+    handle: '', gen: 0, epoch: 0, lang: 'en', pending: new Map(), freshPending: false, ensuring: false,
     turnRunning: false, turnAt: 0, appended: [], wakeFailures: 0, inflight: new Map(), seen: new Map(), waking: false,
     gatewayAddrs: new Set(), gatewayNames: new Set(), recent: [],
     forwarded: new Map(), addrToSession: new Map(),

@@ -2865,3 +2865,176 @@ def test_an_offline_report_of_a_handle_that_no_longer_holds_the_name_changes_not
     assert (peer_view(bridge, "p")["handle"], peer_view(bridge, "p")["closed"]) == ("h2", False)
     assert bridge.update_status("p", "offline", handle="h2")["closed"] is True  # its own: closes
     assert bridge.register_peer("p", "claude", "h3", "ws")["handle"] == "h3"  # and the name is free at once
+
+
+# ------------------------------------------- gateway on demand: ensure_gateway and the launch lease
+
+def test_the_gateway_name_follows_the_level_as_the_claude_mod_spells_it():
+    # Red when: the table drifts from gatewayName() in integrations/claude-mod/hooks/index.ts.
+    assert [service.gateway_name(level) for level in (MEDIUM, HIGH, "S-1-16-4096", "S-1-16-16384", "S-1-16-99", "uid:1000")] == [
+        "agent-bridge-gateway-medium", "agent-bridge-gateway-high", "agent-bridge-gateway-low",
+        "agent-bridge-gateway-system", "agent-bridge-gateway-il99", "agent-bridge-gateway-uid1000"]
+
+
+def test_ensure_grants_the_launch_to_one_caller_per_level(bridge, tmp_path):
+    # Red when: the lease is not kept, or is kept for all levels together.
+    first = bridge.ensure_gateway("ca", HIGH)
+    assert first == {"launch": True, "name": "agent-bridge-gateway-high",
+                     "cwd": str(tmp_path / "data" / "gateway"), "lease_sec": 90}
+    assert bridge.ensure_gateway("cb", HIGH) == {"launch": False, "reason": "lease"}
+    assert bridge.ensure_gateway("ca", HIGH) == {"launch": False, "reason": "lease"}  # not even the holder again
+    assert bridge.ensure_gateway("cm", MEDIUM)["launch"] is True  # another level has its own lease
+    assert bridge.ensure_gateway("cm2", MEDIUM)["launch"] is False
+
+
+def test_two_bridge_connections_never_both_get_the_lease(make_bridge):
+    # Red when: the grant is a read followed by a write instead of one statement. Two Bridge objects on one database
+    # file stand for two connections racing for the level.
+    one, two = make_bridge(), make_bridge()
+    answers = [one.ensure_gateway("ca", HIGH)["launch"], two.ensure_gateway("cb", HIGH)["launch"]]
+    assert answers == [True, False]
+    assert two.ensure_gateway("cb", MEDIUM)["launch"] is True
+
+
+@pytest.mark.anyio
+async def test_ensure_denies_while_a_gateway_of_that_level_waits(bridge):
+    # Red when: an online gateway no longer ends the question: a second gateway would be started.
+    claude(bridge, "gw", HIGH, role="gateway")
+    assert bridge.ensure_gateway("ca", HIGH)["launch"] is True  # registered but not waiting: not online
+    bridge._db.clear_gateway_lease(HIGH)
+    async with waiting(bridge, ("gw", "only")):
+        assert bridge.ensure_gateway("ca", HIGH) == {"launch": False, "reason": "online"}
+        assert bridge.ensure_gateway("ca", MEDIUM)["launch"] is True  # the gateway is of another level
+    assert bridge.ensure_gateway("cb", HIGH)["launch"] is True  # it stopped waiting
+
+
+@pytest.mark.anyio
+async def test_a_waiting_peer_that_is_no_gateway_does_not_count(bridge):
+    claude(bridge, "other", HIGH)
+    async with waiting(bridge, ("other", "only")):
+        assert bridge.ensure_gateway("ca", HIGH)["launch"] is True
+
+
+def test_the_lease_ends_at_its_expiry_and_another_caller_may_try(make_bridge, clock):
+    bridge = make_bridge(gateway_lease_sec=90)
+    assert bridge.ensure_gateway("ca", HIGH)["launch"] is True
+    clock.advance(89)
+    assert bridge.ensure_gateway("cb", HIGH)["launch"] is False
+    clock.advance(1)
+    again = bridge.ensure_gateway("cb", HIGH)
+    assert again["launch"] is True
+    assert bridge._db.gateway_lease_until(HIGH, "2026-11-29T08:01:30Z") == "2026-11-29T08:03:00Z"  # the new holder's term
+
+
+def test_the_lease_length_is_a_setting(make_bridge, clock, tmp_path):
+    loaded = config.load_settings({"AGENT_BRIDGE_DB": str(tmp_path / "b.db"), "AGENT_BRIDGE_GATEWAY_LEASE_SEC": "20"})
+    assert loaded.gateway_lease_sec == 20
+    assert config.load_settings({"AGENT_BRIDGE_DB": str(tmp_path / "b.db")}).gateway_lease_sec == 90
+    bridge = make_bridge(gateway_lease_sec=20)
+    assert bridge.ensure_gateway("ca", HIGH)["lease_sec"] == 20
+    clock.advance(20)
+    assert bridge.ensure_gateway("cb", HIGH)["launch"] is True
+
+
+def test_a_gateway_that_registers_ends_the_lease_of_its_level_only(bridge):
+    # Red when: register_peer leaves the lease behind: messages would stay held for the rest of its term.
+    bridge.ensure_gateway("ca", HIGH)
+    bridge.ensure_gateway("ca", MEDIUM)
+    claude(bridge, "ordinary", HIGH)  # an ordinary session of the level ends nothing
+    assert bridge._db.gateway_lease_until(HIGH, "2026-11-29T08:00:00Z") is not None
+    claude(bridge, "gw", HIGH, role="gateway")
+    assert bridge._db.gateway_lease_until(HIGH, "2026-11-29T08:00:00Z") is None
+    assert bridge._db.gateway_lease_until(MEDIUM, "2026-11-29T08:00:00Z") is not None
+
+
+def test_ensure_checks_its_arguments(bridge):
+    for peer, integrity in ((None, HIGH), ("ca", None), ("ca", ""), ("a/b", HIGH)):
+        with pytest.raises(BridgeError) as err:
+            bridge.ensure_gateway(peer, integrity)
+        assert_error(err, "invalid_argument", 400)
+
+
+@pytest.mark.anyio
+async def test_messages_of_a_level_stay_pending_while_its_gateway_is_launched(bridge, clock):
+    # Red when: the hold is gone: the first message would be self-injected (a plugin prompt) while the gateway starts.
+    pair(bridge, "agy")
+    claude(bridge, "cb", HIGH)
+    assert bridge.ensure_gateway("cb", HIGH)["launch"] is True
+    msg, _ = bridge.send_message("agy", "cb", "x")
+    assert await bridge.wait("cb", "cb-sess", timeout=0) == {"status": "timeout", "messages": []}
+    d = delivery(bridge, msg["id"])
+    assert (d["state"], d["attempts"]) == ("pending", 0)
+
+
+@pytest.mark.anyio
+async def test_the_held_messages_go_through_the_gateway_once_it_is_up(bridge):
+    pair(bridge, "agy")
+    claude(bridge, "cb", HIGH)
+    bridge.ensure_gateway("cb", HIGH)
+    msg, _ = bridge.send_message("agy", "cb", "x")
+    assert (await bridge.wait("cb", "cb-sess", timeout=0))["messages"] == []
+    claude(bridge, "agent-bridge-gateway-high", HIGH, role="gateway")  # the gateway registers: the lease is over
+    taken = await bridge.wait("agent-bridge-gateway-high", "agent-bridge-gateway-high-sess", timeout=0, relay="only")
+    assert [(f["peer"], f["message"]["id"]) for f in taken["relay"]] == [("cb", msg["id"])]
+    assert delivery(bridge, msg["id"])["claimed_by"] == "gw:agent-bridge-gateway-high"
+
+
+@pytest.mark.anyio
+async def test_self_inject_resumes_when_the_lease_runs_out_without_a_gateway(make_bridge, clock):
+    # Red when: the hold has no end: with the gateway never coming, the messages would wait for ever.
+    bridge = make_bridge(gateway_lease_sec=90)
+    pair(bridge, "agy")
+    claude(bridge, "cb", HIGH)
+    bridge.ensure_gateway("cb", HIGH)
+    msg, _ = bridge.send_message("agy", "cb", "x")
+    clock.advance(89)
+    assert (await bridge.wait("cb", "cb-sess", timeout=0))["messages"] == []
+    clock.advance(1)
+    result = await bridge.wait("cb", "cb-sess", timeout=0)
+    assert [(m["id"], m["attempts"]) for m in result["messages"]] == [(msg["id"], 1)]
+    assert delivery(bridge, msg["id"])["claimed_by"] == "cb-sess"
+
+
+@pytest.mark.anyio
+async def test_a_parked_waiter_wakes_when_the_lease_runs_out(make_bridge, clock):
+    # Red when: a waiter sleeping on held messages is not timed to the end of the lease: it would sleep through
+    # its whole long poll before taking them.
+    bridge = make_bridge(gateway_lease_sec=1)
+    pair(bridge, "agy")
+    claude(bridge, "cb", HIGH)
+    bridge.ensure_gateway("cb", HIGH)
+    msg, _ = bridge.send_message("agy", "cb", "x")
+    async with waiting(bridge, ("cb", True)) as results:
+        await anyio.sleep(0.2)
+        assert results == {}  # held
+        clock.advance(2)
+        await until(lambda: "cb" in results, timeout=3.0)
+    assert [m["id"] for m in results["cb"]["messages"]] == [msg["id"]]
+
+
+@pytest.mark.anyio
+async def test_the_hold_is_for_ordinary_claude_sessions_of_that_level_only(bridge):
+    pair(bridge, "agy")
+    claude(bridge, "same", HIGH)
+    claude(bridge, "other", MEDIUM)
+    claude(bridge, "unknown", None)
+    bridge.register_peer("codex-app", "codex", "cx", "ws")
+    bridge.ensure_gateway("same", HIGH)
+    for name in ("same", "other", "unknown", "codex-app"):
+        bridge.send_message("agy", name, "x")
+    assert (await bridge.wait("same", "same-sess", timeout=0))["messages"] == []
+    for name, handle in (("other", "other-sess"), ("unknown", "unknown-sess"), ("codex-app", "cx")):
+        assert len((await bridge.wait(name, handle, timeout=0))["messages"]) == 1, name
+
+
+@pytest.mark.anyio
+async def test_a_gateway_that_is_up_beats_the_hold(bridge):
+    # The lease is gone once a gateway registers, but even a stale one never holds a message a live gateway routes.
+    pair(bridge, "agy")
+    claude(bridge, "cb", HIGH)
+    claude(bridge, "gw", HIGH, role="gateway")
+    bridge._db.grant_gateway_lease(HIGH, "cb", "2026-11-29T08:00:00Z", "2026-11-29T08:10:00Z")  # set after the register
+    async with waiting(bridge, ("cb", True), ("gw", "only")) as results:
+        msg, _ = bridge.send_message("agy", "cb", "x")
+        await until(lambda: "gw" in results)
+    assert [f["message"]["id"] for f in results["gw"]["relay"]] == [msg["id"]]

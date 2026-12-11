@@ -44,11 +44,21 @@ At registration the mod reports the integrity level of its own process: on Windo
 
 ## Gateway sessions
 
-A gateway is a Claude session that runs no model turns. While one is online, the Bridge hands it the messages for the Claude sessions of the same integrity level, and the gateway sends each one natively (`$.session.send`), so the receiving session shows it as a message from a session. A native message cannot cross integrity levels, so run one gateway per level, each started at that level. A session with no gateway of its level takes its messages itself, as described above. An ordinary session never forwards.
+A gateway is a Claude session that runs no model turns. While one is online, the Bridge hands it the messages for the Claude sessions of the same integrity level, and the gateway sends each one natively (`$.session.send`), so the receiving session shows it as a message from a session. A native message cannot cross integrity levels, so there is one gateway per level. A session with no gateway of its level takes its messages itself, as described above. An ordinary session never forwards.
+
+### Started on demand
+
+Nobody has to start a gateway at boot or by hand. An ordinary session (never a gateway itself, and only when it could read its integrity level) asks the Bridge, `POST /api/gateways/ensure` with its peer name and level, at registration and whenever it finds itself taking its own messages, at most once every 30 s. The Bridge answers `launch: true` to one session per level and `launch: false` to the others (a gateway of that level is online, or another session holds the launch lease). The lease lasts 90 s (`AGENT_BRIDGE_GATEWAY_LEASE_SEC` on the Bridge) and ends when the gateway registers or runs out; then another session may try again. While it runs, the Bridge keeps that level's Claude messages pending, so they go through the gateway once it is up instead of showing as "Prompt from the agent-bridge plugin"; if no gateway comes, sessions take their messages themselves again.
+
+The session that is told to launch runs, in the background:
+
+    agent-bridge-session start --runtime claude --name agent-bridge-gateway-<level> --cwd <Bridge data folder>/gateway --from <its peer> --model haiku --permission-mode bypassPermissions --wait 60 --url <Bridge URL>
+
+with `AGENT_BRIDGE_GATEWAY=1` in its environment. The mod finds the launcher by name on `PATH`, the way every agent already runs `agent-bridge-session` (the root README tells you to put the Bridge's `Scripts` or `bin` folder there; pipx does it for you); it does not guess a Python path. The gateway opens as a new Windows Terminal session at the caller's integrity level, in the Bridge's `gateway` folder (made if missing). A failure (launcher not on `PATH`, no Windows Terminal, the session never registers) is only written to the mod's debug log and is not retried inside the lease. The launcher also refuses a name that is online (exit 3), and a gateway refused with `peer_name_taken` stays idle, tells its session once and registers nothing, so a second gateway never takes a suffixed name. A gateway you start yourself works the same and ends the question.
 
 - `AGENT_BRIDGE_GATEWAY=1` makes a session a gateway (`AGENT_BRIDGE_RELAY_ONLY=1` still works). So does a session name that starts with `agent-bridge-gateway` (`claude -n agent-bridge-gateway`), for a session that does not get the environment variable.
 - Its peer name is `AGENT_BRIDGE_GATEWAY_NAME` if set, else `agent-bridge-gateway-<level>`: `medium`, `high` (elevated), or `uid<n>` outside Windows.
-- Start it as a visible interactive session, outside any folder that has `.agent-bridge*.json`, and in the same permission mode as the sessions it serves.
+- To start one by hand instead, open a visible interactive session outside any folder that has `.agent-bridge*.json`, in the same permission mode as the sessions it serves (the on-demand one runs in `bypassPermissions`).
 - A forward that fails is handed back to the Bridge (nack). The Bridge then lets that session take its own messages for a while.
 - A gateway consumes every native message sent to it; none starts a turn. When the model answers a forwarded message at the gateway's address, the answering session's mod sends the answer to the Bridge peer instead. With two Bridge peers waiting for an answer it refuses the send and lists their names. A session with an older mod answers the gateway itself: the gateway passes that answer to the most likely sender, and what it cannot place shows on the dashboard as `[unroutable reply from ...]`.
 

@@ -70,6 +70,8 @@ type Opts = {
   submits?: ('ok' | 'drop' | 'throw')[] // scripted answers of prompt.submit, before `submit` applies
   sessions?: object[] // the claude_sessions of GET /api/peers
   finalName?: string // the name a derived registration is answered with (the Bridge suffixes a taken default)
+  ensures?: (object | number)[] // scripted answers of POST /api/gateways/ensure (a number: that HTTP status); 404 once they run out
+  launchExit?: number | 'throw' // what the launcher (agent-bridge-session) does when run; 0 by default
 }
 
 function fake(on: On, opts: Opts = {}) {
@@ -89,7 +91,10 @@ function fake(on: On, opts: Opts = {}) {
   const sent: string[] = [] // recipients that reached the native session.send
   const sentTexts: string[] = []
   const received: string[] = [] // deliveries that reached the session's queue (not consumed)
-  const ran: string[][] = [] // argv of each process.run
+  const ran: string[][] = [] // argv of each process.run, the launcher's excepted
+  const launched: { argv: string[]; env?: Record<string, string>; timeoutMs?: number }[] = [] // the launcher's runs
+  const written: string[] = [] // paths of fs.write
+  const ensures = [...(o.ensures ?? [])]
   let n = 0
   let sessionId = ME
   let release = () => {}
@@ -109,7 +114,16 @@ function fake(on: On, opts: Opts = {}) {
       .map(p => ({ name: p.slice(prefix.length), kind: 'file' as const, size: 0, mtimeMs: 0, isLink: false }))
     return { value }
   })
+  on('fs.write', (_, e) => {
+    written.push(norm(e.path))
+    return { value: undefined }
+  })
   on('process.run', (_, e) => {
+    if (e.argv[0] === 'agent-bridge-session') {
+      launched.push({ argv: [...e.argv], env: e.init?.env, timeoutMs: e.init?.timeoutMs })
+      if (o.launchExit === 'throw') throw new Error('agent-bridge-session was not found in the test')
+      return { value: { exitCode: o.launchExit ?? 0, stdout: '', stderr: o.launchExit ? 'launch failed in the test' : '', isStdoutTruncated: false, isStderrTruncated: false } }
+    }
     ran.push([...e.argv])
     const out = /whoami\.exe$/i.test(e.argv[0] ?? '') ? o.whoami : e.argv[0] === 'id' ? o.uid : undefined
     // No such program: it exits non-zero with nothing on stdout.
@@ -206,11 +220,17 @@ function fake(on: On, opts: Opts = {}) {
       return reply(200, { id: verb[1] })
     }
     if (method === 'POST' && path === '/api/messages') return reply(201, { id: `msg_out_${++n}` })
+    if (method === 'POST' && path === '/api/gateways/ensure') {
+      log.push('ensure')
+      const next = ensures.shift()
+      if (typeof next === 'number') return reply(next, { error: 'internal', detail: 'scripted' })
+      return next === undefined ? reply(404, 'not found') : reply(200, next)
+    }
     return reply(404, 'not found')
   }
 
   return {
-    o, reqs, log, submitted, appended, transcript, sent, sentTexts, received, ran, clock, listed,
+    o, reqs, log, submitted, appended, transcript, sent, sentTexts, received, ran, launched, written, clock, listed,
     release() { release() },
     setSession(id: string) { sessionId = id },
     setFile(path: string, content: string) { files[norm(path)] = content },
@@ -1280,7 +1300,8 @@ test('contract: registration with the integrity level, an idle wait, the ack, an
   await $.session.send({ to: 'agy-lead', text: 'the schema is fine', origin: { kind: 'model' } })
   const calls = made(reqs)
   for (const name of ['register', 'wait', 'ack', 'peers', 'reply']) expect(calls).toContainEqual(step(scene, name).request)
-  expect(calls.slice(0, 2)).toEqual([step(scene, 'register').request, step(scene, 'wait').request])
+  // The gateway check (its own scene, gateway_launch) is made right after the registration, beside the first wait.
+  expect(calls.filter(r => r.path !== '/api/gateways/ensure').slice(0, 2)).toEqual([step(scene, 'register').request, step(scene, 'wait').request])
 })
 
 test('contract: a refused prompt is nacked as the Bridge takes it', async ($: Engine, on) => {
@@ -1627,4 +1648,148 @@ test('dedup: a forwarded copy of a message this session is injecting for itself 
   const again = await $.session.receive({ ...PEER, text: WRAP(GW_ADDR, 'agent-bridge-gateway', ENV_MSG) })
   expect(again).toMatchObject({ consumed: expect.any(String) })
   expect(received).toEqual([])
+})
+
+// ---------------------------------------------------------------------------------------------------------------
+// Gateway on demand: the Bridge says who starts the gateway of a level; the mod starts it through agent-bridge-session
+// ---------------------------------------------------------------------------------------------------------------
+
+const GW_GRANT = { launch: true, name: 'agent-bridge-gateway-high', cwd: '/data/gateway', lease_sec: 90 }
+const GW_DENY = { launch: false, reason: 'lease' }
+const LAUNCH_ARGV = [
+  'agent-bridge-session', 'start', '--runtime', 'claude', '--name', 'agent-bridge-gateway-high', '--cwd', '/data/gateway',
+  '--from', SELF, '--model', 'haiku', '--permission-mode', 'bypassPermissions', '--wait', '60', '--url', 'http://127.0.0.1:7788',
+]
+const ensured = (reqs: Req[]) => posts(reqs, '/api/gateways/ensure').map(r => r.body)
+
+test('gateway on demand: registration asks the Bridge with its own name and level, and a refusal starts nothing', async ($: Engine, on) => {
+  const { reqs, launched, log, clock } = fake(on, { env: WIN, whoami: HIGH, ensures: [GW_DENY] })
+  await $.session.start(START)
+  await clock.settle()
+  expect(ensured(reqs)).toEqual([{ peer: SELF, integrity: 'S-1-16-12288' }])
+  expect(count(log, 'ensure')).toBe(1)
+  expect(launched).toEqual([])
+})
+
+test('gateway on demand: launch true starts `agent-bridge-session start` with AGENT_BRIDGE_GATEWAY=1, and makes the folder when it is missing', async ($: Engine, on) => {
+  const { launched, written, clock, submitted } = fake(on, { env: WIN, whoami: HIGH, ensures: [GW_GRANT] })
+  await $.session.start(START)
+  await clock.settle()
+  expect(launched.length).toBe(1)
+  expect(launched[0]!.argv).toEqual(LAUNCH_ARGV)
+  expect(launched[0]!.env).toEqual({ AGENT_BRIDGE_GATEWAY: '1' })
+  expect(launched[0]!.timeoutMs).toBeGreaterThan(60_000) // longer than the launcher's own --wait
+  expect(written).toEqual(['/data/gateway/README.txt'])
+  expect(submitted).toEqual([]) // nothing was prompted into this session
+})
+
+test('gateway on demand: a folder that exists is left alone', async ($: Engine, on) => {
+  const { launched, written, clock } = fake(on, { env: WIN, whoami: HIGH, ensures: [GW_GRANT], files: { '/data/gateway': '' } })
+  await $.session.start(START)
+  await clock.settle()
+  expect(launched.length).toBe(1)
+  expect(written).toEqual([])
+})
+
+test('gateway on demand: a level that could not be read asks nothing, and a gateway never asks', async ($: Engine, on) => {
+  const first = fake(on, { env: WIN, ensures: [GW_GRANT] }) // whoami prints nothing
+  await $.session.start(START)
+  await first.clock.settle()
+  expect(first.log.includes('ensure')).toBe(false)
+  expect(first.launched).toEqual([])
+})
+
+test('gateway on demand: a session in gateway mode does not ask', async ($: Engine, on) => {
+  const { log, launched, clock } = fake(on, { env: GATEWAY, whoami: HIGH, ensures: [GW_GRANT] })
+  await $.session.start(START)
+  await clock.settle()
+  expect(log.includes('ensure')).toBe(false)
+  expect(launched).toEqual([])
+})
+
+test('gateway on demand: a session that takes its own message asks again, at most once in 30 s', async ($: Engine, on) => {
+  const { log, launched, submitted, clock, pushWait } = fake(on, {
+    env: WIN, whoami: HIGH, ensures: [GW_DENY, GW_GRANT], waits: [{ status: 'messages', messages: [MSG] }],
+  })
+  await $.session.start(START)
+  await clock.settle()
+  expect(submitted).toEqual([ENV_MSG]) // self-injected
+  expect(count(log, 'ensure')).toBe(1) // the registration's ask; the self-inject's was within the 30 s
+  pushWait({ status: 'messages', messages: [NOTE] })
+  await clock.advance(25_000) // 25 s after the first ask: still throttled
+  expect(submitted.length).toBe(2)
+  expect(count(log, 'ensure')).toBe(1)
+  pushWait({ status: 'messages', messages: [FROM_CODEX] })
+  await clock.advance(25_000) // 50 s: asks again, and this time is told to start it
+  expect(submitted.length).toBe(3)
+  expect(count(log, 'ensure')).toBe(2)
+  expect(launched.length).toBe(1)
+})
+
+test('gateway on demand: a launcher that fails or is missing is logged, nothing is retried inside the lease, and the session carries on', async ($: Engine, on) => {
+  const { launched, submitted, transcript, clock } = fake(on, {
+    env: WIN, whoami: HIGH, ensures: [GW_GRANT, GW_GRANT], launchExit: 'throw', waits: [{ status: 'messages', messages: [MSG] }],
+  })
+  await $.session.start(START)
+  await clock.settle()
+  expect(launched.length).toBe(1)
+  expect(submitted).toEqual([ENV_MSG])
+  expect(transcript).toEqual([])
+})
+
+test('gateway on demand: a launcher that exits non-zero (exit 5) is not started again either', async ($: Engine, on) => {
+  const { launched, clock } = fake(on, { env: WIN, whoami: HIGH, ensures: [GW_GRANT, GW_GRANT], launchExit: 5 })
+  await $.session.start(START)
+  await clock.settle()
+  await clock.advance(25_000)
+  expect(launched.length).toBe(1)
+})
+
+test('gateway on demand: a refused or failing check (HTTP 500) starts nothing and is not hammered', async ($: Engine, on) => {
+  const { log, launched, clock } = fake(on, { env: WIN, whoami: HIGH, ensures: [500, GW_GRANT] })
+  await $.session.start(START)
+  await clock.settle()
+  await clock.advance(25_000)
+  expect(count(log, 'ensure')).toBe(1)
+  expect(launched).toEqual([])
+})
+
+test('gateway on demand: a gateway whose name another online gateway holds registers once, stays idle, takes no suffix, tells its session, and does not retry', async ($: Engine, on) => {
+  const { reqs, log, transcript, clock } = fake(on, { env: GATEWAY, whoami: HIGH, registers: ['taken', 'ok'] })
+  await $.session.start(START)
+  await clock.settle()
+  await clock.advance(120_000)
+  expect(registered(reqs).map(b => b.peer)).toEqual(['agent-bridge-gateway-high'])
+  expect(registered(reqs).some(b => 'derived' in b)).toBe(false)
+  expect(count(log, 'wait')).toBe(0)
+  expect(transcript.length).toBe(1)
+  expect(transcript[0]!).toContain('"agent-bridge-gateway-high"')
+  expect(transcript[0]!).toContain('already online')
+})
+
+test('gateway on demand: a gateway refused after a superseded wait gives up the same way', async ($: Engine, on) => {
+  const { reqs, log, transcript, clock } = fake(on, {
+    env: GATEWAY, whoami: HIGH, waits: [{ status: 'superseded', messages: [] }], registers: ['ok', 'taken', 'ok'],
+  })
+  await $.session.start(START)
+  await clock.settle()
+  await clock.advance(10_000)
+  await clock.advance(120_000)
+  expect(registered(reqs).length).toBe(2)
+  expect(count(log, 'wait')).toBe(1)
+  expect(transcript.length).toBe(1)
+})
+
+test('contract: the gateway check is the request the Bridge takes, and its answer names the gateway and the folder', async ($: Engine, on) => {
+  const scene = 'gateway_launch'
+  const grant = step(scene, 'ensure').response.body
+  const { reqs, launched, clock } = fake(on, { env: WIN, whoami: HIGH, ensures: [grant] })
+  await $.session.start(START)
+  await clock.settle()
+  expect(made(reqs).filter(r => r.path === '/api/gateways/ensure')).toEqual([step(scene, 'ensure').request])
+  expect(step(scene, 'ensure_again').request).toEqual(step(scene, 'ensure').request)
+  expect(grant).toMatchObject({ launch: true, name: 'agent-bridge-gateway-high' })
+  expect(launched[0]!.argv).toContain(grant.name)
+  expect(launched[0]!.argv).toContain(grant.cwd)
+  expect(step(scene, 'ensure_again').response.body.launch).toBe(false)
 })
