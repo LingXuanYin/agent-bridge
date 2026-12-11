@@ -11,6 +11,7 @@ import json
 import os
 import socket
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -50,6 +51,9 @@ def isolated(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     monkeypatch.setattr(session_cli, "windows_terminal_found", lambda: True)
     monkeypatch.setattr(session_cli, "persistent_env", lambda: {})
     monkeypatch.setattr(session_cli, "POLL_SECONDS", 0.05)
+    monkeypatch.setattr(session_cli, "session_process_alive", lambda runtime, name: None)  # no real PowerShell
+    monkeypatch.setattr(session_cli, "START_GRACE_SEC", 0.3)
+    monkeypatch.setattr(session_cli, "ALIVE_CHECK_SEC", 0.05)
     return claude_config
 
 
@@ -391,6 +395,61 @@ def test_timeout_exits_4_and_marks_launch_timeout(live, tmp_path, fake_start, ca
     assert out["registered"] is False and out["handle"] is None and out["pid"] is None
     records = ledger(live, opened_by=OPENER)
     assert [r["status"] for r in records] == ["timeout"]
+
+
+def test_no_session_process_fails_fast_with_exit_5(live, tmp_path, fake_start, monkeypatch, capsys):
+    monkeypatch.setattr(session_cli, "session_process_alive", lambda runtime, name: False)
+    started = time.monotonic()
+    code = run(live, *start_args(tmp_path, wait="30"))
+    assert code == session_cli.EXIT_FAILED == 5
+    assert time.monotonic() - started < 10
+    captured = capsys.readouterr()
+    out = json.loads(captured.out.strip().splitlines()[-1])
+    assert out["registered"] is False and out["pid"] is None
+    assert "elevate" in captured.err
+    assert [r["status"] for r in ledger(live, opened_by=OPENER)] == ["failed"]
+
+
+def test_process_seen_then_gone_before_registration_exits_5(live, tmp_path, fake_start, monkeypatch, capsys):
+    answers = iter([True, True])
+    monkeypatch.setattr(session_cli, "session_process_alive", lambda runtime, name: next(answers, False))
+    assert run(live, *start_args(tmp_path, wait="30")) == 5
+    assert "exited" in capsys.readouterr().err
+    assert [r["status"] for r in ledger(live)] == ["failed"]
+
+
+def test_process_appears_then_registers_succeeds(live, tmp_path, fake_start, monkeypatch, capsys):
+    monkeypatch.setattr(session_cli, "session_process_alive", lambda runtime, name: True)
+    fake_start.on_start = register_as_session(live, tmp_path)
+    assert run(live, *start_args(tmp_path)) == 0
+    assert [r["status"] for r in ledger(live)] == ["registered"]
+
+
+def test_unknown_process_state_falls_back_to_plain_timeout(live, tmp_path, fake_start, capsys):
+    assert run(live, *start_args(tmp_path, wait="1")) == 4  # the fixture's helper answers None
+    assert [r["status"] for r in ledger(live)] == ["timeout"]
+
+
+def test_live_process_that_never_registers_is_a_timeout(live, tmp_path, fake_start, monkeypatch, capsys):
+    monkeypatch.setattr(session_cli, "session_process_alive", lambda runtime, name: True)
+    assert run(live, *start_args(tmp_path, wait="1")) == 4
+    assert [r["status"] for r in ledger(live)] == ["timeout"]
+
+
+@pytest.mark.parametrize("runtime, cmdline, expected", [
+    ("claude", "C:/bin/claude.exe -n beta --model x", True),
+    ("claude", 'node cli.js -n "beta"', True),
+    ("claude", "claude -n beta2", False),
+    ("claude", "agent-bridge-session start --runtime claude --cwd C:/w --name beta --wait 90", False),
+    ("claude", "python -m agent_bridge.session_cli start --runtime claude --name beta -n beta", False),
+    ("claude", "claude --resume", False),
+    ("codex", "python -m agent_bridge.session_cli codex --codex codex.exe --name beta -- -C C:/w", True),
+    ("codex", "python -m agent_bridge.session_cli codex --name beta2 -- x", False),
+    ("codex", "python -m agent_bridge.session_cli start --runtime codex --name beta", False),
+    ("codex", "claude -n beta", False),
+])
+def test_cmdline_matches_session(runtime, cmdline, expected):
+    assert session_cli.cmdline_matches_session(runtime, "beta", cmdline) is expected
 
 
 def test_failed_window_start_marks_launch_failed(live, tmp_path, monkeypatch, capsys):

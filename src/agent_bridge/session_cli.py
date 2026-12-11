@@ -12,7 +12,8 @@ environment, and waits for the session to register. `list` prints the ledger. Th
 in docs/adr/0002-session-launch-and-relay-boundaries.md and skills/agent-bridge-sessions/SKILL.md.
 
 Exit codes: 0 registered, 2 bad input / Bridge unreachable / launch failed, 3 name already online,
-4 the session did not register in time.
+4 the session process is alive but did not register in time, 5 the session process never started or exited
+before registering (usually a non-elevated caller with a Windows Terminal profile set to `elevate: true`).
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ import http.client
 import json
 import locale
 import os
+import re
 import secrets
 import shlex
 import shutil
@@ -57,6 +59,10 @@ EXIT_OK = 0
 EXIT_USAGE = 2
 EXIT_ONLINE = 3
 EXIT_TIMEOUT = 4
+EXIT_FAILED = 5
+START_GRACE_SEC = 15.0  # how long a cold Windows Terminal start may take to show the session process
+ALIVE_CHECK_SEC = 2.5  # the process query is slow (a PowerShell start); ask this often at most
+ALIVE_QUERY_TIMEOUT = 20
 POLL_SECONDS = 1.0
 REQUEST_TIMEOUT = 10
 # The Bridge answers a Bridge-opened launch only after the host has answered (dsh: up to 30 s), so it gets more.
@@ -334,14 +340,72 @@ def registration_marker(row: dict | None) -> tuple[Any, Any] | None:
     return None if row is None else (row.get("last_seen_at"), row.get("handle"))
 
 
+def cmdline_matches_session(runtime: str, name: str, cmdline: str) -> bool:
+    """Whether a process command line is the session process of `runtime` named `name` (never `start` itself)."""
+    if "session_cli start" in cmdline or "agent-bridge-session start" in cmdline:
+        return False
+    quoted = re.escape(name)
+    if runtime == "claude":  # build_session_command: claude -n NAME ...
+        return re.search(rf'(?<!\S)-n\s+"?{quoted}"?(?!\S)', cmdline) is not None
+    if runtime == "codex":  # python -m agent_bridge.session_cli codex ... --name NAME
+        return ("agent_bridge.session_cli codex" in cmdline
+                and re.search(rf'(?<!\S)--name\s+"?{quoted}"?(?!\S)', cmdline) is not None)
+    return False
+
+
+def session_process_alive(runtime: str, name: str) -> bool | None:
+    """Whether a process of the session started for `name` exists; None when that cannot be told (not Windows, the
+    query failed). One PowerShell CIM query. Tests replace this."""
+    if not _windows():
+        return None
+    script = 'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId)`t$($_.CommandLine)" }'
+    try:
+        done = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+                              capture_output=True, timeout=ALIVE_QUERY_TIMEOUT, encoding="utf-8", errors="replace")
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if done.returncode != 0 or not done.stdout.strip():
+        return None
+    own = str(os.getpid())
+    for line in done.stdout.splitlines():
+        pid, _, cmdline = line.partition("\t")
+        if pid.strip() != own and cmdline_matches_session(runtime, name, cmdline):
+            return True
+    return False
+
+
+class SessionGone(Exception):
+    """The session process never appeared, or died before it registered."""
+
+    def __init__(self, exited: bool) -> None:
+        super().__init__("exited" if exited else "never started")
+        self.exited = exited
+
+
 def wait_for_registration(bridge: BridgeClient, name: str, seen_before: tuple[Any, Any] | None,
-                          wait: float) -> dict | None:
-    """The peer row once it is online with a registration newer than `seen_before`; None on timeout."""
-    deadline = time.monotonic() + wait
+                          wait: float, runtime: str | None = None) -> dict | None:
+    """The peer row once it is online with a registration newer than `seen_before`; None on timeout. With `runtime`,
+    also watches the session process (when session_process_alive can tell): raises SessionGone when none appears
+    within START_GRACE_SEC or the one seen is gone before registration."""
+    began = time.monotonic()
+    deadline = began + wait
+    next_check = began
+    watching = runtime is not None
+    seen_alive = False
     while True:
         row = find_peer(bridge, name)
         if row is not None and row.get("status") != "offline" and registration_marker(row) != seen_before:
             return row
+        now = time.monotonic()
+        if watching and now >= next_check:
+            alive = session_process_alive(runtime, name)
+            next_check = time.monotonic() + ALIVE_CHECK_SEC
+            if alive is None:
+                watching = False
+            elif alive:
+                seen_alive = True
+            elif seen_alive or now - began >= START_GRACE_SEC:
+                raise SessionGone(exited=seen_alive)
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return None
@@ -431,7 +495,21 @@ def start(args: argparse.Namespace) -> int:
                        f"could not open the window ({exc.strerror or exc.__class__.__name__}); "
                        f"launch {launch_id} is marked failed") from None
 
-    row = wait_for_registration(bridge, name, seen_before, args.wait)
+    try:
+        row = wait_for_registration(bridge, name, seen_before, args.wait, args.runtime)
+    except SessionGone as gone:
+        bridge.call("PATCH", launch_path, {"status": "failed"})
+        print(json.dumps({"launch_id": launch_id, "peer": name, "runtime": args.runtime, "handle": None,
+                          "pid": None, "registered": False, "task_message_id": None}))
+        if gone.exited:
+            hint = "Check the session's own output: run its command by hand in a terminal."
+        else:
+            hint = ("Likely cause: this caller is not elevated and the Windows Terminal profile has `elevate: true`, "
+                    "so wt hands the command to an admin window and the tab closes at once. Run the caller "
+                    "elevated, or remove `elevate` from the Windows Terminal profile.")
+        print(f"The session process for {name!r} {'exited before it registered' if gone.exited else 'never started'}; "
+              f"launch {launch_id} is marked failed. {hint}", file=sys.stderr)
+        return EXIT_FAILED
     handle = row.get("handle") if row is not None else None
     pid = claude_pid(name, handle, env) if row is not None and args.runtime == "claude" else None
     task_error: str | None = None
